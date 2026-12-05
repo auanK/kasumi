@@ -1,0 +1,631 @@
+{
+  "upstream": "https://github.com/PapirusDevelopmentTeam/papirus-icon-theme",
+  "theme": "Papirus-Dark",
+  "size": "48x48",
+  "license": "GPL-3.0-only",
+  "commit": "626182cfe885b7eb2dbb7bcae5cde6d8d1048f2f",
+  "version": "626182cf",
+  "count": 103,
+  "total_bytes": 169118,
+  "folder_palettes": {
+    "violet": {
+      "back": "#5d399b",
+      "paper": "#e4e4e4",
+      "front": "#7e57c2",
+      "emblem": "#2c1e44"
+    },
+    "indigo": {
+      "back": "#3f51b5",
+      "paper": "#e4e4e4",
+      "front": "#5c6bc0",
+      "emblem": "#202543"
+    },
+    "blue": {
+      "back": "#4877b1",
+      "paper": "#e4e4e4",
+      "front": "#5294e2",
+      "emblem": "#1d344f"
+    },
+    "cyan": {
+      "back": "#0096aa",
+      "paper": "#e4e4e4",
+      "front": "#00bcd4",
+      "emblem": "#00424a"
+    },
+    "teal": {
+      "back": "#12806a",
+      "paper": "#e4e4e4",
+      "front": "#16a085",
+      "emblem": "#08382e"
+    },
+    "green": {
+      "back": "#60924b",
+      "paper": "#e4e4e4",
+      "front": "#87b158",
+      "emblem": "#2f3e1f"
+    },
+    "yellow": {
+      "back": "#e19d00",
+      "paper": "#e4e4e4",
+      "front": "#f9bd30",
+      "emblem": "#594411"
+    },
+    "orange": {
+      "back": "#dd772f",
+      "paper": "#e4e4e4",
+      "front": "#ee923a",
+      "emblem": "#533314"
+    },
+    "red": {
+      "back": "#bf4b4b",
+      "paper": "#e4e4e4",
+      "front": "#e25252",
+      "emblem": "#4f1d1d"
+    },
+    "pink": {
+      "back": "#ec407a",
+      "paper": "#e4e4e4",
+      "front": "#f06292",
+      "emblem": "#542233"
+    },
+    "magenta": {
+      "back": "#b259b8",
+      "paper": "#e4e4e4",
+      "front": "#ca71df",
+      "emblem": "#47274e"
+    },
+    "grey": {
+      "back": "#727272",
+      "paper": "#e4e4e4",
+      "front": "#8e8e8e",
+      "emblem": "#323232"
+    },
+    "black": {
+      "back": "#3f3f3f",
+      "paper": "#dcdcdc",
+      "front": "#4f4f4f",
+      "emblem": "#c2c2c2"
+    },
+    "bluegrey": {
+      "back": "#4d646f",
+      "paper": "#e4e4e4",
+      "front": "#607d8b",
+      "emblem": "#222c31"
+    },
+    "brown": {
+      "back": "#957552",
+      "paper": "#e4e4e4",
+      "front": "#ae8e6c",
+      "emblem": "#3d3226"
+    },
+    "nordic": {
+      "back": "#5e81ac",
+      "paper": "#eceff4",
+      "front": "#81a1c1",
+      "emblem": "#3b4253"
+    },
+    "yaru": {
+      "back": "#973552",
+      "paper": "#ff7446",
+      "front": "#676767",
+      "emblem": "#e4e4e4"
+    }
+  },
+  "icons": {
+    "places/folder-android.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-android.svg",
+      "sha256": "4e3812025e595eb6169835cb6ff5c161b3c32e9981bd809cedb9de1856ae9d30",
+      "bytes": 1552
+    },
+    "places/folder-backup.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-backup.svg",
+      "sha256": "5cfb1ab56684c30ee4f8a1a0369f50c7e8e5e430363b5decd61cd407e74f2116",
+      "bytes": 1718
+    },
+    "places/folder-black.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-black.svg",
+      "sha256": "382a3168542a2a45ca2e7392d057fd20421acd117e7b5c9896206bc88dd2ca4f",
+      "bytes": 797
+    },
+    "places/folder-blue.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-blue.svg",
+      "sha256": "e9335dbc48f38943156b35756b16734933b303518f384b0f8e3439222402df8f",
+      "bytes": 797
+    },
+    "places/folder-bluegrey.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-bluegrey.svg",
+      "sha256": "86e77f8fd66e5c262f1750f5f08a0435eae167840d130ea56e55c2ef57e2fa65",
+      "bytes": 797
+    },
+    "places/folder-books.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-books.svg",
+      "sha256": "1f5ca2f50d4fd930295f42674da8fbf9cd5b86c6394a8348a9cb414751af5346",
+      "bytes": 1044
+    },
+    "places/folder-brown.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-brown.svg",
+      "sha256": "ea3c57dd763c9697c0eecfc102e5d76a4e82fd34b6be2c0d6069746bed9d957e",
+      "bytes": 797
+    },
+    "places/folder-cloud.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-mail-cloud.svg",
+      "sha256": "1d79a9aba61a41f8adb88e39d92516a6e8592169750e364b01524b3ccb775277",
+      "bytes": 1047
+    },
+    "places/folder-code.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-code.svg",
+      "sha256": "c3176c12975cfb7637d146529771d707ea70fbb6a5ecf68392714327c912af98",
+      "bytes": 1154
+    },
+    "places/folder-cyan.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-cyan.svg",
+      "sha256": "86ec2e5c2faff3e80cd571a8409b4d6d0d1bdc0eb4b76d5c126fcaa08f5db38c",
+      "bytes": 797
+    },
+    "places/folder-development.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-development.svg",
+      "sha256": "725c7a87f062e95f546bbfe3fd360fbcbd1138e886bc5e99096ee3e2510f8235",
+      "bytes": 1609
+    },
+    "places/folder-docker.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-docker.svg",
+      "sha256": "f3b598016d1e699f8e78b38ef9b5589bcd2cac633727b3256b925d069af17e7a",
+      "bytes": 1942
+    },
+    "places/folder-documents.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-documents.svg",
+      "sha256": "debfb1505da949cd4debabb5496d327212a7d6508b2a7ce2609245f7fa1f7960",
+      "bytes": 965
+    },
+    "places/folder-download.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-download.svg",
+      "sha256": "9866ca39febaeb27564e382841201e3725615a81c52c352f72fcd3ce7a5f89b0",
+      "bytes": 904
+    },
+    "places/folder-downloads.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-downloads.svg",
+      "sha256": "9866ca39febaeb27564e382841201e3725615a81c52c352f72fcd3ce7a5f89b0",
+      "bytes": 904
+    },
+    "places/folder-dropbox.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-dropbox.svg",
+      "sha256": "25ed2bebd2150cc60ed188eed6483303906dba9e8b221eec896657bca427a6d9",
+      "bytes": 1003
+    },
+    "places/folder-favorites.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-favorites.svg",
+      "sha256": "ae7ef5b2096817683d888e90831d05af93b17f20b0fc99ae326f8a5a55932c90",
+      "bytes": 945
+    },
+    "places/folder-games.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-games.svg",
+      "sha256": "f49d59b202ba5aea119c8386bdf0dd551dbdf0171c2090610f23454c504059bb",
+      "bytes": 2201
+    },
+    "places/folder-git.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-git.svg",
+      "sha256": "412fa7c0586591df2c959831da86272aeffd4aee252a1bdea5cd48fde32a7055",
+      "bytes": 1423
+    },
+    "places/folder-github.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-github.svg",
+      "sha256": "6359b67b1c29fe4a39a7b31f05ec8d5ed7cebbb6a8e15746f831b9d8724599be",
+      "bytes": 2034
+    },
+    "places/folder-gitlab.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-gitlab.svg",
+      "sha256": "2722eeb7539848bf7d52d099f36345155c36043fbfdb5461e410182d0812b678",
+      "bytes": 1447
+    },
+    "places/folder-google-drive.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-google-drive.svg",
+      "sha256": "c1463acf7109db273b8743c90bc5aa8b5f3020de0c82538bdc4cfff19a4ffc80",
+      "bytes": 1083
+    },
+    "places/folder-green.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-green.svg",
+      "sha256": "3d9ce1872f0e24f80fd3074bb3529a66f12d0c8cc11afdbacfb7dd8c0be03126",
+      "bytes": 797
+    },
+    "places/folder-grey.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-grey.svg",
+      "sha256": "7c33dc29b752abd903ec3a834a12e37e6f43dd8ed0c6a0ee40b8d40f2f153754",
+      "bytes": 797
+    },
+    "places/folder-important.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-important.svg",
+      "sha256": "a7b4ddfaaabe6540ed95a249737c6466008b0d6f8ae16809d063012f12bc7987",
+      "bytes": 1088
+    },
+    "places/folder-indigo.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-indigo.svg",
+      "sha256": "640478d885aa2c78ef861312101660697bdcdb874f7d5d80edd6ca9adf6c566f",
+      "bytes": 797
+    },
+    "places/folder-linux.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-linux.svg",
+      "sha256": "2a725844c79427fc6a3802dc94b2c63039d4d27bbe0cf583f7cd39fd0c55b92f",
+      "bytes": 3705
+    },
+    "places/folder-locked.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-locked.svg",
+      "sha256": "25133b6cd4aed9fdbbfda0fd1141c8c68f01d5c83ac9f4ec3c531995e54ca605",
+      "bytes": 1133
+    },
+    "places/folder-magenta.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-magenta.svg",
+      "sha256": "ff941a78df8a6557133ad042646855e9518f1caf7c9a0844ac4b75b5db85556d",
+      "bytes": 797
+    },
+    "places/folder-music.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-music.svg",
+      "sha256": "f4cb8afad66a9d342d52904583c701370f717268ddc2360a539dacc6c82f228e",
+      "bytes": 1160
+    },
+    "places/folder-network.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-network.svg",
+      "sha256": "bb0516aca96c13ec94357b485b3b3fc19f06e7d3f158b2a5805f7404da82551b",
+      "bytes": 2423
+    },
+    "places/folder-nextcloud.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-nextcloud.svg",
+      "sha256": "b90e7d3e600feec3fa92ce48032358f90144c5f7b09959f9e204933772930b4f",
+      "bytes": 1286
+    },
+    "places/folder-nordic.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-nordic.svg",
+      "sha256": "20777a8de9e19dc10e7e3bcc2e41352e500dd51d19446883c04453c6fc4070fb",
+      "bytes": 797
+    },
+    "places/folder-notes.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-notes.svg",
+      "sha256": "b5f127690011662c56b8f187f84488ef8b4382996d02a588a0c3ec216b4bf2a5",
+      "bytes": 1011
+    },
+    "places/folder-obsidian.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-obsidian.svg",
+      "sha256": "d30d3330da9cbba3d465ebe340f3bf64a2a5f27e0001c4a46f2ff72b07f52eb6",
+      "bytes": 2131
+    },
+    "places/folder-onedrive.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-onedrive.svg",
+      "sha256": "a2741c2d57f8eb1f6f67b99b6ecf8cbad546f9385d8e321bdadf7cac3d4476ad",
+      "bytes": 1724
+    },
+    "places/folder-open.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-open.svg",
+      "sha256": "95b965ca5294f5de669bc2fc5a72d89b988537f9252c1e0da79a2655aef8052d",
+      "bytes": 797
+    },
+    "places/folder-orange.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-orange.svg",
+      "sha256": "6c29cf371c53dc345244380399ebc472d3b65e179a66149e1596fd095dc4e6a9",
+      "bytes": 797
+    },
+    "places/folder-pictures.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-pictures.svg",
+      "sha256": "5db534cd631838d4f0bd9442f0340647d7ee6e3aff181e7ef096f2abfc0e1920",
+      "bytes": 988
+    },
+    "places/folder-pink.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-pink.svg",
+      "sha256": "dd01fdfb5c308832891058933e15d69ad7951b5cfa2a93b9377c6bf075e4493e",
+      "bytes": 797
+    },
+    "places/folder-private.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-private.svg",
+      "sha256": "6c0251c20d26a017874e2325442b21ac7f9cfffc66a640087db020a81eaa3556",
+      "bytes": 1142
+    },
+    "places/folder-projects.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-projects.svg",
+      "sha256": "96ad11f2d0610efa13baf6ee0dbb082ade1862f09d5f5466bb311e72a20f2720",
+      "bytes": 1481
+    },
+    "places/folder-red.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-red.svg",
+      "sha256": "e173a2f1cdbb705a2f911cc061e08fd2f40eb811ded587388f567a59951f6890",
+      "bytes": 797
+    },
+    "places/folder-remote.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-remote.svg",
+      "sha256": "15acee388cfe5378cf89b94739905407a5af30c8c068ed234ca05040d0634bf4",
+      "bytes": 1030
+    },
+    "places/folder-script.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-script.svg",
+      "sha256": "f45ef59d75a61634fea91cbafa00b93a6bd8a8f75563cb99fb16c5f016d7be5b",
+      "bytes": 1407
+    },
+    "places/folder-steam.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-steam.svg",
+      "sha256": "36c02f3a5826d75821392a381a9393cbcc39a23a6b32f8828ba40fafbeea7b86",
+      "bytes": 1564
+    },
+    "places/folder-sync.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-sync.svg",
+      "sha256": "e305d1ea025cf654dda883e7f439e6279658e267e52e423cae2819b5d27682bd",
+      "bytes": 1357
+    },
+    "places/folder-syncthing.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-syncthing.svg",
+      "sha256": "f2e7cec8a8efddce9c17bf2fec07ef38ec173efc9a8b2d18438d245b477daa86",
+      "bytes": 1537
+    },
+    "places/folder-tar.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-tar.svg",
+      "sha256": "5e33e2582ede4e1e04869c8ebb35d8d8428bc88f8080694c6375dbf20e01c21b",
+      "bytes": 1516
+    },
+    "places/folder-teal.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-teal.svg",
+      "sha256": "23360cecc6f136d4ddb14d909e0cc5027e426c42dcf82ae437e0af5aafac2691",
+      "bytes": 797
+    },
+    "places/folder-templates.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-templates.svg",
+      "sha256": "bea701db2d40a92c23afeb3f7baab1d330aac34602c66cb2213fd143d0357e89",
+      "bytes": 1295
+    },
+    "places/folder-torrent.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-torrent.svg",
+      "sha256": "24cfefc4fdd40975fed65715014ac7259e715be1832f421c0c4fb55b6dc39615",
+      "bytes": 1581
+    },
+    "places/folder-unlocked.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-unlocked.svg",
+      "sha256": "42248a40e5aadc473315c6f682d1d02831e460704ec9a4862c5113a667f07854",
+      "bytes": 1161
+    },
+    "places/folder-videos.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-videos.svg",
+      "sha256": "3661b1464bf77660657c5a3a6ed3ac19ee8f103e0f1b31c1816a3c386a2b7216",
+      "bytes": 1029
+    },
+    "places/folder-violet.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet.svg",
+      "sha256": "197e937e06b071ec6ae0d285c7baeeb9591a1025429cc27003de1b1a72cf9618",
+      "bytes": 797
+    },
+    "places/folder-wine.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet-wine.svg",
+      "sha256": "8ee30f403fbdefa6ed1c01ef686bb61ee8c8dc40e8225963c38a47efb09189bd",
+      "bytes": 1039
+    },
+    "places/folder-yaru.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-yaru.svg",
+      "sha256": "64582388341c6e206ed4c12e3d4e7e171d4a24f31cc12f474d08419aead51621",
+      "bytes": 797
+    },
+    "places/folder-yellow.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-yellow.svg",
+      "sha256": "65a5c43ff52fca417e1bb26366d1e5daf04745fefa224876d82ff8080e5961da",
+      "bytes": 797
+    },
+    "places/folder.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/folder-violet.svg",
+      "sha256": "197e937e06b071ec6ae0d285c7baeeb9591a1025429cc27003de1b1a72cf9618",
+      "bytes": 797
+    },
+    "places/user-desktop.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/user-violet-desktop.svg",
+      "sha256": "991ee6e784adaa153342499d2035439e95d79d720fc6bf3df02b11803595ade4",
+      "bytes": 632
+    },
+    "places/user-home.svg": {
+      "upstream_path": "Papirus-Dark/48x48/places/user-violet-home.svg",
+      "sha256": "77acefde32355daa85d43a3d901ae9793964f00a3e154eeb16660d6a16c6b9e9",
+      "bytes": 900
+    },
+    "mimetypes/application-7zip.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-7zip.svg",
+      "sha256": "d7c8dcbd854c7bd2186b94060eb3b17322576bd083f9c3d0c1fc24ef89c2542d",
+      "bytes": 2176
+    },
+    "mimetypes/application-certificate.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-certificate.svg",
+      "sha256": "c61507b9933be86f17afe853c43e79b1b1e763986d447a454683809848c62221",
+      "bytes": 2966
+    },
+    "mimetypes/application-epub+zip.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-epub+zip.svg",
+      "sha256": "560a9fae2742e69482b58032695cac1d538aa77c28384954217b59cefec11bdf",
+      "bytes": 1527
+    },
+    "mimetypes/application-java.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-java.svg",
+      "sha256": "b6f709b74e59a2ff5e43cdbc30d083908862d2d51c2dfa26d9aaf9860427f573",
+      "bytes": 3272
+    },
+    "mimetypes/application-javascript.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-javascript.svg",
+      "sha256": "765ee8e6d645537f8666120f67a041468fea5486cdeabc844c25e70e36010654",
+      "bytes": 5941
+    },
+    "mimetypes/application-json.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-json.svg",
+      "sha256": "591b8113fa04f7435ed6aa93376b9bd912474f7880b123cfe4f8f5cc162741ba",
+      "bytes": 1056
+    },
+    "mimetypes/application-msexcel.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-msexcel.svg",
+      "sha256": "541bd33df1b2d7ea84567196128b11b75a14be43bcac38e875bc04466858f1eb",
+      "bytes": 1020
+    },
+    "mimetypes/application-mspowerpoint.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-mspowerpoint.svg",
+      "sha256": "37348c2b44ee459bed9824a8677ddb1431fc516e502dd3d3d06592afb97879c4",
+      "bytes": 903
+    },
+    "mimetypes/application-msword.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-msword.svg",
+      "sha256": "a2c8bb37f062044c20db84cd52f6ec150463b7a0e2a094604403cdf784c92faa",
+      "bytes": 1786
+    },
+    "mimetypes/application-octet-stream.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-octet-stream.svg",
+      "sha256": "ec3411f3ec495fea1e342a151e352dd9b275c134bc0477b8e268f2e3496420e5",
+      "bytes": 1008
+    },
+    "mimetypes/application-pdf.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-pdf.svg",
+      "sha256": "65f900ad2e4f0a478c4aa5e9bf443d96f7fde33db26fa70d86b50fd0450bdf0a",
+      "bytes": 4616
+    },
+    "mimetypes/application-rtf.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-rtf.svg",
+      "sha256": "235a2b7c790238df6a6d28170c14f041d50aa2c4374629b0e1dfe1e9ee4e8113",
+      "bytes": 845
+    },
+    "mimetypes/application-sql.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-sql.svg",
+      "sha256": "11ca1cd4395fc5fc9c2ba2f7b4e6f396f27ff66c0b44820d9e06563e10125d8f",
+      "bytes": 1667
+    },
+    "mimetypes/application-toml.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-toml.svg",
+      "sha256": "a92ea033b06b2a19dee5927608d89c1bfe2ed95f365dad41c37d68ef4c841d46",
+      "bytes": 1189
+    },
+    "mimetypes/application-vnd.debian.binary-package.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-vnd.debian.binary-package.svg",
+      "sha256": "42b36f89418d9a8d3c252bc93984cf65a80cf486d1f29d427ae39b4b4de135b4",
+      "bytes": 8031
+    },
+    "mimetypes/application-x-executable.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-x-executable.svg",
+      "sha256": "abb41899d8125cd44dd5d78779f1c71b256b045d53abd22100217e0375c6d09a",
+      "bytes": 5921
+    },
+    "mimetypes/application-x-rpm.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-x-rpm.svg",
+      "sha256": "b529f89ab28173ab4e663aa9b4d8c44517e8dc7bc444f2e06f82a948abf620c6",
+      "bytes": 3561
+    },
+    "mimetypes/application-x-shellscript.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-x-shellscript.svg",
+      "sha256": "f0838a1af3bd10cf07997cf8c176726cecd42182fc56c6d157c381268bfe74c6",
+      "bytes": 3107
+    },
+    "mimetypes/application-yaml.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-yaml.svg",
+      "sha256": "bf7e16ae75cfba712dc5ba00ff9dc0a0414245602d24806b7bff62f186da27e8",
+      "bytes": 810
+    },
+    "mimetypes/application-zip.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/application-zip.svg",
+      "sha256": "d7c8dcbd854c7bd2186b94060eb3b17322576bd083f9c3d0c1fc24ef89c2542d",
+      "bytes": 2176
+    },
+    "mimetypes/audio-x-generic.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/audio-x-generic.svg",
+      "sha256": "f598b5709100efedb9d96dc9b2d157513cc29d3cd46d5a84f1e5537b2854201a",
+      "bytes": 1868
+    },
+    "mimetypes/font-x-generic.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/font-x-generic.svg",
+      "sha256": "a9a5ec570be4caaf839cb99350478a60b0afd78fb4ba2f1103572234a981c715",
+      "bytes": 1701
+    },
+    "mimetypes/image-svg+xml.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/image-svg+xml.svg",
+      "sha256": "e70bba4a9144f7e2ee2c0952b5d429ef9e7e48e3b4bc6160dd69ce9a550a3f7a",
+      "bytes": 1718
+    },
+    "mimetypes/image-x-generic.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/image-x-generic.svg",
+      "sha256": "79a77517cd533d9e99dbaa3f0384d8134e604d07319cdeb65198f040da456b60",
+      "bytes": 699
+    },
+    "mimetypes/text-css.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-css.svg",
+      "sha256": "970c91c930a0fad222d55a8d1936173011fea07a47615aa3e0ed9da232f37351",
+      "bytes": 2833
+    },
+    "mimetypes/text-csv.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-csv.svg",
+      "sha256": "541bd33df1b2d7ea84567196128b11b75a14be43bcac38e875bc04466858f1eb",
+      "bytes": 1020
+    },
+    "mimetypes/text-html.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-html.svg",
+      "sha256": "b7f72c93dc70126e12388b72072315dcb02d411a058fa36f2391e1025bf63c2c",
+      "bytes": 4837
+    },
+    "mimetypes/text-markdown.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-markdown.svg",
+      "sha256": "d2cd8bfa492b691013df1173fae865599e4433a41f13f3e89f08cdf4c4773313",
+      "bytes": 946
+    },
+    "mimetypes/text-plain.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-plain.svg",
+      "sha256": "17a03f8633162704aae25ca627b96544348c3c5af3140db38cdc90c88187a9ab",
+      "bytes": 718
+    },
+    "mimetypes/text-x-c++src.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-c++src.svg",
+      "sha256": "26cd4f7d40d45140ecf5e8da38011934aa864facc75bcfe8c5d8136147d682af",
+      "bytes": 871
+    },
+    "mimetypes/text-x-cmake.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-cmake.svg",
+      "sha256": "355decb98d108b7634726fae060219442603a43010dc94f0d62944687b0b1fd1",
+      "bytes": 1205
+    },
+    "mimetypes/text-x-copying.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-copying.svg",
+      "sha256": "7e86a038e00d7e2c0dc767f8dd9db1a504678297fc130702f500663b7dc3273f",
+      "bytes": 1047
+    },
+    "mimetypes/text-x-csrc.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-csrc.svg",
+      "sha256": "51d5be8c4d99f8027fdbe5eb26e48706fdb1f56e650d49afc6eb7f059244fede",
+      "bytes": 734
+    },
+    "mimetypes/text-x-go.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-go.svg",
+      "sha256": "94ce461785cf7de3d4bfdb7ab46b3766cb614c310d26be4865eaa8eea74f8785",
+      "bytes": 2175
+    },
+    "mimetypes/text-x-makefile.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-makefile.svg",
+      "sha256": "355decb98d108b7634726fae060219442603a43010dc94f0d62944687b0b1fd1",
+      "bytes": 1205
+    },
+    "mimetypes/text-x-patch.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-patch.svg",
+      "sha256": "6bfb808c8c2d8e43d731334aea8091c78b1c6c3414a9ee531aeda0c9fd0324ea",
+      "bytes": 12527
+    },
+    "mimetypes/text-x-python.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-python.svg",
+      "sha256": "257b288fdf514a144cc3cd593e09a760ef18c7550aafa8c100d1f875868dae9f",
+      "bytes": 1364
+    },
+    "mimetypes/text-x-readme.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-readme.svg",
+      "sha256": "04fb8d6b884e84f662c1aac2f1340f19d5d2a4c14f45f6e8af294686e2bba7c2",
+      "bytes": 731
+    },
+    "mimetypes/text-x-rust.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-rust.svg",
+      "sha256": "89efe9c1e552673cee20322cdea5b12efa9a002b8139b14713c5c271e58aa9d5",
+      "bytes": 1202
+    },
+    "mimetypes/text-x-vue.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-x-vue.svg",
+      "sha256": "06f6e2a8edf66cab0cf00329a345560294ffc7296431457498397e733c95acb0",
+      "bytes": 966
+    },
+    "mimetypes/text-xml.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/text-xml.svg",
+      "sha256": "97f41e1cba96e087f3e0fe7f54d0a1690e5b389c1921c910af7cffff8de3f5e9",
+      "bytes": 868
+    },
+    "mimetypes/video-x-generic.svg": {
+      "upstream_path": "Papirus-Dark/48x48/mimetypes/video-x-generic.svg",
+      "sha256": "29cdb3ff10e9b4a8ab89452ec858a8f31b225ab1cd851c5cde8a7ecdb4c84012",
+      "bytes": 867
+    }
+  }
+}

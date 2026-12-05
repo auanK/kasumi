@@ -1,0 +1,183 @@
+/* Kasumi design tokens — neutral achromatic surface ramp (OKLCH / HSL / WCAG 2.1 / APCA) */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Achromatic surface ramp (OKLCH C=0, HSL S=0%) */
+  --k-media-bg: #111111;
+  --k-surface-recessed: #141414;
+  --k-bg: #191919;
+  --k-chrome: #1c1c1c;
+  --k-surface: #202020;
+  --k-surface-header: #242424;
+  --k-row-open: #262626;
+  --k-surface-elevated: #282828;
+  --k-input-bg: #2b2b2b;
+  --k-hover: #2d2d2d;
+  --k-active: #333333;
+
+  /* Neutral borders */
+  --k-border-subtle: rgba(255, 255, 255, 0.055);
+  --k-border: rgba(255, 255, 255, 0.09);
+  --k-border-strong: rgba(255, 255, 255, 0.16);
+  --k-progress-track: #333333;
+
+  /* Text hierarchy (WCAG 2.1 AA/AAA + APCA calibrated) */
+  --k-text: #f3f3f3;
+  --k-text-muted: #b8b8b8;
+  --k-text-faint: #949494;
+
+  /* Primary & interactive accent (iris / lavender over neutral gray) */
+  --k-primary: #6b54c8;
+  --k-primary-strong: #755ed1;
+  --k-primary-border: #7f68db;
+  --k-primary-fg: #f8f7fc;
+  --k-active-border: #9a86e8;
+  --k-lavender: #b4a2f0;
+
+  /* Semantic status indicators */
+  --k-ok: #4cc38a;
+  --k-ok-bg: #172820;
+  --k-ok-border: #254b39;
+
+  --k-info: #5eb1ef;
+  --k-info-hover: #8ac8f6;
+  --k-info-bg: #132230;
+  --k-info-border: #24435e;
+
+  --k-warn: #e5b567;
+  --k-warn-bg: #2b2316;
+  --k-warn-border: #524124;
+
+  --k-error: #f59096;
+  --k-error-bg: #2c181b;
+  --k-error-border: #592b33;
+  --k-danger-hover-bg: #3d1f25;
+  --k-danger-hover-fg: #fbd0d4;
+
+  --k-diff-add-bg: rgba(76, 195, 138, 0.13);
+  --k-diff-add-fg: #b8ebd0;
+  --k-diff-del-bg: rgba(245, 144, 150, 0.14);
+  --k-diff-del-fg: #f8c8cc;
+
+  --k-folder: #e5bb4e;
+  --k-folder-bg: #2a261a;
+
+  /* Elevation & overlays */
+  --k-backdrop: rgba(0, 0, 0, 0.68);
+  --k-thumb-overlay: rgba(20, 20, 20, 0.84);
+  --k-thumb-overlay-fg: #f3f3f3;
+  --k-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.34);
+  --k-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.46);
+  --k-shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.48);
+  --k-shadow-inset: none;
+
+  /* Spacing scale (4 / 8 / 12 / 16 / 24 / 32) */
+  --k-space-1: 4px;
+  --k-space-2: 8px;
+  --k-space-3: 12px;
+  --k-space-4: 16px;
+  --k-space-6: 24px;
+  --k-space-8: 32px;
+
+  /* Radius scale (0 / 2 / 2 / 2 / 3) */
+  --k-radius-none: 0px;
+  --k-radius-xs: 2px;
+  --k-radius-sm: 2px;
+  --k-radius-md: 2px;
+  --k-radius-lg: 3px;
+
+  /* Typography scale (12 / 13 / 14 / 16 / 20 / 24) */
+  --k-font-xs: 12px;
+  --k-font-sm: 13px;
+  --k-font-base: 14px;
+  --k-font-md: 16px;
+  --k-font-lg: 20px;
+  --k-font-xl: 24px;
+
+  --k-font-sans: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --k-font-mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+
+  /* Focus & motion tokens */
+  --k-focus-ring: 2px solid var(--k-active-border);
+  --k-duration-fast: 120ms;
+  --k-duration-normal: 180ms;
+  --k-ease: cubic-bezier(0.2, 0, 0, 1);
+  --k-icon-shadow: none;
+
+  --k-topbar-height: 51px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Achromatic surface ramp (OKLCH C=0, HSL S=0%) */
+  --k-media-bg: #e6e6e6;
+  --k-active: #e4e4e4;
+  --k-hover: #eaeaea;
+  --k-surface-recessed: #ececec;
+  --k-row-open: #efefef;
+  --k-bg: #f3f3f3;
+  --k-chrome: #f3f3f3;
+  --k-surface-header: #f5f5f5;
+  --k-surface-elevated: #f9f9f9;
+  --k-surface: #ffffff;
+  --k-input-bg: #ffffff;
+
+  /* Neutral borders */
+  --k-border-subtle: rgba(0, 0, 0, 0.07);
+  --k-border: rgba(0, 0, 0, 0.12);
+  --k-border-strong: rgba(0, 0, 0, 0.22);
+  --k-progress-track: #e0e0e0;
+
+  /* Text hierarchy (WCAG 2.1 AA/AAA + APCA calibrated) */
+  --k-text: #1a1a1a;
+  --k-text-muted: #595959;
+  --k-text-faint: #6b6b6b;
+
+  /* Primary & interactive accent (iris / lavender over neutral gray) */
+  --k-primary: #5b44b8;
+  --k-primary-strong: #4934a1;
+  --k-primary-border: #4934a1;
+  --k-primary-fg: #ffffff;
+  --k-active-border: #5b44b8;
+  --k-lavender: #5038ad;
+
+  /* Semantic status indicators */
+  --k-ok: #137347;
+  --k-ok-bg: #e6f5ed;
+  --k-ok-border: #a6dcc0;
+
+  --k-info: #155fa0;
+  --k-info-hover: #0e4a80;
+  --k-info-bg: #e7f2fc;
+  --k-info-border: #a8cff0;
+
+  --k-warn: #8a5600;
+  --k-warn-bg: #fcf3e3;
+  --k-warn-border: #e4c68e;
+
+  --k-error: #b32638;
+  --k-error-bg: #fdecef;
+  --k-error-border: #eeb8c0;
+  --k-danger-hover-bg: #fadadd;
+  --k-danger-hover-fg: #7e1522;
+
+  --k-diff-add-bg: rgba(19, 115, 71, 0.12);
+  --k-diff-add-fg: #105c39;
+  --k-diff-del-bg: rgba(179, 38, 56, 0.12);
+  --k-diff-del-fg: #8c1b29;
+
+  --k-folder: #c99210;
+  --k-folder-bg: #fbf4de;
+
+  /* Elevation & overlays */
+  --k-backdrop: rgba(0, 0, 0, 0.44);
+  --k-thumb-overlay: rgba(26, 26, 26, 0.84);
+  --k-thumb-overlay-fg: #f3f3f3;
+  --k-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.08);
+  --k-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.12);
+  --k-shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.16);
+  --k-shadow-inset: none;
+  --k-icon-shadow: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.24));
+}

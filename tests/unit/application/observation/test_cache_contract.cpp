@@ -1,0 +1,322 @@
+#include "application/observation/cache_contract.hpp"
+
+#include <cstdint>
+#include <gtest/gtest.h>
+#include <limits>
+#include <string>
+
+namespace {
+
+using kasumi::application::observation::cache::CacheReuseResult;
+using kasumi::application::observation::cache::describe_result;
+using kasumi::application::observation::cache::EntryKind;
+using kasumi::application::observation::cache::evaluate_cache_reuse;
+using kasumi::application::observation::cache::FileIdentity;
+using kasumi::application::observation::cache::FileMetadata;
+
+FileMetadata make_valid_metadata() {
+    return FileMetadata{
+        .path = "documents/tax_return_2026.pdf",
+        .kind = EntryKind::RegularFile,
+        .size = 2048576,
+        .mtime_nanoseconds = 1774000000123456789LL,
+        .identity = FileIdentity{.volume = 0x12345678ULL,
+                                 .file_low = 1001ULL,
+                                 .file_high = 2002ULL},
+        .is_valid = true,
+    };
+}
+
+TEST(CacheContractTest, IdenticalMetadataAuthorizesHashReuse) {
+    const auto cached = make_valid_metadata();
+    const auto current = make_valid_metadata();
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+    EXPECT_STREQ(describe_result(CacheReuseResult::Reusable), "Reusable");
+}
+
+TEST(CacheContractTest, DefaultConstructedStructsTriggerCacheMiss) {
+    FileMetadata empty_cached{};
+    FileMetadata empty_current{};
+
+    EXPECT_FALSE(empty_cached.is_valid);
+    EXPECT_FALSE(empty_current.is_valid);
+    EXPECT_EQ(empty_cached.kind, EntryKind::Other);
+    EXPECT_EQ(empty_current.kind, EntryKind::Other);
+    EXPECT_FALSE(empty_cached.identity.has_value());
+    EXPECT_FALSE(empty_current.identity.has_value());
+
+    EXPECT_EQ(evaluate_cache_reuse(empty_cached, empty_current),
+              CacheReuseResult::InvalidCachedEntry);
+}
+
+TEST(CacheContractTest, PartiallyInitializedStructsTriggerCacheMiss) {
+    // Only path and is_valid set, kind is Other
+    FileMetadata partial_cached{
+        .path = "test.txt",
+        .is_valid = true,
+    };
+    FileMetadata partial_current{
+        .path = "test.txt",
+        .is_valid = true,
+    };
+
+    EXPECT_EQ(evaluate_cache_reuse(partial_cached, partial_current),
+              CacheReuseResult::NotRegularFile);
+
+    // Kind set to RegularFile, but identity missing
+    partial_cached.kind = EntryKind::RegularFile;
+    partial_current.kind = EntryKind::RegularFile;
+    EXPECT_EQ(evaluate_cache_reuse(partial_cached, partial_current),
+              CacheReuseResult::MissingRequiredIdentity);
+}
+
+TEST(CacheContractTest, InvalidCacheEntryTriggersCacheMiss) {
+    auto cached = make_valid_metadata();
+    cached.is_valid = false;
+    const auto current = make_valid_metadata();
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::InvalidCachedEntry);
+    EXPECT_STREQ(describe_result(CacheReuseResult::InvalidCachedEntry),
+                 "InvalidCachedEntry");
+}
+
+TEST(CacheContractTest, InvalidCurrentMetadataTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = make_valid_metadata();
+    current.is_valid = false;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::InvalidCurrentMetadata);
+    EXPECT_STREQ(describe_result(CacheReuseResult::InvalidCurrentMetadata),
+                 "InvalidCurrentMetadata");
+}
+
+TEST(CacheContractTest, NonRegularFileKindsTriggerCacheMiss) {
+    const auto cached = make_valid_metadata();
+
+    auto dir_current = make_valid_metadata();
+    dir_current.kind = EntryKind::Directory;
+    EXPECT_EQ(evaluate_cache_reuse(cached, dir_current),
+              CacheReuseResult::NotRegularFile);
+
+    auto symlink_current = make_valid_metadata();
+    symlink_current.kind = EntryKind::Symlink;
+    EXPECT_EQ(evaluate_cache_reuse(cached, symlink_current),
+              CacheReuseResult::NotRegularFile);
+
+    auto other_current = make_valid_metadata();
+    other_current.kind = EntryKind::Other;
+    EXPECT_EQ(evaluate_cache_reuse(cached, other_current),
+              CacheReuseResult::NotRegularFile);
+
+    auto dir_cached = cached;
+    dir_cached.kind = EntryKind::Directory;
+    const auto regular_current = make_valid_metadata();
+    EXPECT_EQ(evaluate_cache_reuse(dir_cached, regular_current),
+              CacheReuseResult::NotRegularFile);
+}
+
+TEST(CacheContractTest, MissingIdentityInCacheTriggersCacheMiss) {
+    auto cached = make_valid_metadata();
+    cached.identity = std::nullopt;
+    const auto current = make_valid_metadata();
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MissingRequiredIdentity);
+    EXPECT_STREQ(describe_result(CacheReuseResult::MissingRequiredIdentity),
+                 "MissingRequiredIdentity");
+}
+
+TEST(CacheContractTest, MissingIdentityInCurrentTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = make_valid_metadata();
+    current.identity = std::nullopt;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MissingRequiredIdentity);
+}
+
+TEST(CacheContractTest, MissingIdentityInBothTriggersCacheMiss) {
+    auto cached = make_valid_metadata();
+    cached.identity = std::nullopt;
+    auto current = make_valid_metadata();
+    current.identity = std::nullopt;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MissingRequiredIdentity);
+}
+
+TEST(CacheContractTest, VolumeIdentifierMutationTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.identity->volume ^= 1ULL;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+    EXPECT_STREQ(describe_result(CacheReuseResult::IdentityMismatch),
+                 "IdentityMismatch");
+}
+
+TEST(CacheContractTest, FileLowIdentifierMutationTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.identity->file_low ^= 1ULL;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+}
+
+TEST(CacheContractTest, FileHighIdentifierMutationTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.identity->file_high ^= 1ULL;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+}
+
+TEST(CacheContractTest, ZeroComponentIdentityHandledAccurately) {
+    // Identity with all components equal to 0
+    auto cached = make_valid_metadata();
+    cached.identity = FileIdentity{.volume = 0, .file_low = 0, .file_high = 0};
+    auto current = cached;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+
+    // Changing one component away from 0 triggers miss
+    current.identity->volume = 1;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+
+    current.identity->volume = 0;
+    current.identity->file_low = 1;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+
+    current.identity->file_low = 0;
+    current.identity->file_high = 1;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::IdentityMismatch);
+}
+
+TEST(CacheContractTest, PathMismatchTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.path = "documents/other_file.pdf";
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::PathMismatch);
+    EXPECT_STREQ(describe_result(CacheReuseResult::PathMismatch),
+                 "PathMismatch");
+}
+
+TEST(CacheContractTest, EmptyPathTriggersCacheMiss) {
+    auto cached = make_valid_metadata();
+    auto current = cached;
+    cached.path = "";
+    current.path = "";
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::PathMismatch);
+
+    // One empty, one non-empty
+    cached.path = "file.txt";
+    current.path = "";
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::PathMismatch);
+}
+
+TEST(CacheContractTest, SizeChangeTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.size += 1;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::SizeMismatch);
+    EXPECT_STREQ(describe_result(CacheReuseResult::SizeMismatch),
+                 "SizeMismatch");
+}
+
+TEST(CacheContractTest, MtimeChangeTriggersCacheMiss) {
+    const auto cached = make_valid_metadata();
+    auto current = cached;
+    current.mtime_nanoseconds += 1000;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MtimeMismatch);
+    EXPECT_STREQ(describe_result(CacheReuseResult::MtimeMismatch),
+                 "MtimeMismatch");
+}
+
+TEST(CacheContractTest, SubsecondTimestampPrecisionDifferentiatesMutations) {
+    auto cached = make_valid_metadata();
+    cached.mtime_nanoseconds =
+        1700000000000000000LL; // Exactly on the second boundary
+    auto current = cached;
+
+    // 1 nanosecond mutation must be detected
+    current.mtime_nanoseconds = 1700000000000000001LL;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MtimeMismatch);
+
+    // Microsecond-precision filesystem (ending in 000 ns)
+    cached.mtime_nanoseconds = 1700000000123456000LL;
+    current.mtime_nanoseconds = 1700000000123456000LL;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+}
+
+TEST(CacheContractTest, NegativeTimestampHandledAccurately) {
+    auto cached = make_valid_metadata();
+    cached.mtime_nanoseconds = -1234567890123LL; // Before Unix Epoch 1970
+    auto current = cached;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+
+    current.mtime_nanoseconds = -1234567890124LL;
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::MtimeMismatch);
+}
+
+TEST(CacheContractTest, BoundaryTimestampsHandledAccurately) {
+    auto cached = make_valid_metadata();
+    cached.mtime_nanoseconds = std::numeric_limits<std::int64_t>::max();
+    auto current = cached;
+
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+
+    cached.mtime_nanoseconds = std::numeric_limits<std::int64_t>::min();
+    current.mtime_nanoseconds = std::numeric_limits<std::int64_t>::min();
+    EXPECT_EQ(evaluate_cache_reuse(cached, current),
+              CacheReuseResult::Reusable);
+}
+
+TEST(CacheContractTest, ZeroAndHugeSizesHandledWithoutOverflow) {
+    // Zero size (empty file)
+    auto cached_zero = make_valid_metadata();
+    cached_zero.size = 0;
+    auto current_zero = cached_zero;
+    EXPECT_EQ(evaluate_cache_reuse(cached_zero, current_zero),
+              CacheReuseResult::Reusable);
+
+    // Huge size (100 GB)
+    auto cached_huge = make_valid_metadata();
+    cached_huge.size = 100ULL * 1024ULL * 1024ULL * 1024ULL;
+    auto current_huge = cached_huge;
+    EXPECT_EQ(evaluate_cache_reuse(cached_huge, current_huge),
+              CacheReuseResult::Reusable);
+
+    // Maximum uint64 size
+    cached_huge.size = std::numeric_limits<std::uint64_t>::max();
+    current_huge.size = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_EQ(evaluate_cache_reuse(cached_huge, current_huge),
+              CacheReuseResult::Reusable);
+}
+
+} // namespace

@@ -1,0 +1,5 @@
+packaging/linux/** text eol=lf
+packaging/arch/** text eol=lf
+*.sh text eol=lf
+web/src/shared/assets/papirus/** text eol=lf
+
