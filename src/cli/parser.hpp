@@ -29,6 +29,7 @@ struct LogsInvocation {
 };
 struct StartInvocation {
     bool autostart = false;
+    bool no_tray = false;
 };
 struct StopInvocation {};
 struct ProfileToggleInvocation {
@@ -111,11 +112,15 @@ enum class DaemonAction {
     AutostartInstall,
     AutostartUninstall,
     AutostartStatus,
+    TrayEnable,
+    TrayDisable,
+    TrayStatus,
 };
 struct DaemonInvocation {
     DaemonAction action = DaemonAction::Status;
     std::optional<std::string> profile_name;
     bool background = false;
+    bool no_tray = false;
     bool wait = false;
     bool follow = false;
     std::size_t log_lines = 50;

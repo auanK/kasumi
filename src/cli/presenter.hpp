@@ -136,6 +136,8 @@ std::string
 format_compact_summary(const application::DaemonStatusReport& report);
 std::string
 format_compact_summary(const application::DaemonAutostartStatus& status);
+std::string
+format_compact_summary(const application::DaemonTrayStatus& status);
 
 // Displays cancellation message and returns 130.
 int present_cancellation(
@@ -199,6 +201,7 @@ int present(const application::DaemonStatusReport& report,
             bool quiet = false);
 int present(const application::DaemonAutostartStatus& status,
             bool quiet = false);
+int present(const application::DaemonTrayStatus& status, bool quiet = false);
 int present(const application::DaemonSyncTriggerReport& report,
             bool wait,
             bool quiet = false);

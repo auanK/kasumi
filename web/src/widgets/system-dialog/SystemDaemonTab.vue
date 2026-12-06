@@ -8,6 +8,7 @@ import {
   fetchWebConfig,
   reloadDaemonConfig,
   setAutostart,
+  setTrayEnabled,
   stopDaemon,
   updateWebConfig,
 } from '../../entities/daemon/daemon.js'
@@ -53,6 +54,14 @@ const listenMode = computed(() => {
 })
 
 const autostartInstalled = computed(() => Boolean(stream.daemonStatus?.autostart?.installed))
+const trayStatus = computed(() => daemonDetails.value?.tray ?? null)
+const trayEnabled = computed(() => trayStatus.value?.enabled ?? true)
+const traySubtitle = computed(() => {
+  if (!trayStatus.value) return t('system.traySubtitle')
+  if (!trayStatus.value.supported) return t('system.trayUnavailable')
+  if (trayEnabled.value && !trayStatus.value.active) return t('system.trayInactive')
+  return t('system.traySubtitle')
+})
 
 function selectListenMode(mode) {
   if (mode === 'local') {
@@ -153,6 +162,20 @@ async function toggleAutostart() {
   }
 }
 
+async function toggleTray() {
+  const next = !trayEnabled.value
+  busy.value = true
+  try {
+    await setTrayEnabled(next)
+    await stream.refreshStatus()
+    pushToast(next ? t('common.enabled') : t('common.disabled'), 'ok')
+  } catch (err) {
+    pushToast(translateApiError(err, t, 'overview.actionFailed').message, 'error')
+  } finally {
+    busy.value = false
+  }
+}
+
 async function handleReload() {
   busy.value = true
   try {
@@ -233,6 +256,33 @@ async function handleStop() {
           @click="toggleAutostart"
         >
           {{ t(autostartInstalled ? 'system.autostartDisable' : 'system.autostartEnable') }}
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="daemonDetails"
+      class="k-card k-card-body k-row k-row--between k-row--wrap"
+      data-testid="system-tray-card"
+    >
+      <div>
+        <strong>{{ t('system.trayTitle') }}</strong>
+        <div class="k-faint k-text-sm">{{ traySubtitle }}</div>
+      </div>
+      <div class="k-row k-row--sm">
+        <StatusBadge
+          :state="trayEnabled ? 'ok' : 'paused'"
+          :label="t(trayEnabled ? 'common.enabled' : 'common.disabled')"
+        />
+        <button
+          type="button"
+          class="k-btn k-btn--compact"
+          :class="trayEnabled ? '' : 'k-btn--primary'"
+          :disabled="busy"
+          data-testid="system-tray-toggle"
+          @click="toggleTray"
+        >
+          {{ t(trayEnabled ? 'system.trayDisable' : 'system.trayEnable') }}
         </button>
       </div>
     </div>

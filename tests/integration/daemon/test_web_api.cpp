@@ -2622,4 +2622,31 @@ TEST(WebApiTest,
     EXPECT_EQ(old_login->status, 401);
 }
 
+TEST(WebApiTest, StatusReportsTrayDefaultEnabledAndPostTrayPersistsSetting) {
+    auto api = start_api();
+
+    const auto initial_status = get(api, "/v1/status");
+    ASSERT_TRUE(initial_status.contains("tray"));
+    EXPECT_TRUE(initial_status.at("tray").at("enabled").get<bool>());
+    EXPECT_FALSE(initial_status.at("tray").at("active").get<bool>());
+    EXPECT_TRUE(initial_status.at("tray").at("supported").is_boolean());
+    EXPECT_TRUE(initial_status.at("tray").at("method").is_string());
+
+    post(api, "/v1/tray", Json::object(), 400);
+
+    const auto disabled = post(api, "/v1/tray", Json{{"enabled", false}}, 200);
+    EXPECT_FALSE(disabled.at("enabled").get<bool>());
+    EXPECT_FALSE(get(api, "/v1/status").at("tray").at("enabled").get<bool>());
+    const auto cfg_disabled = app::read_daemon_tray_config(api.env);
+    ASSERT_TRUE(cfg_disabled.has_value());
+    EXPECT_FALSE(cfg_disabled->enabled);
+
+    const auto enabled = post(api, "/v1/tray", Json{{"enabled", true}}, 200);
+    EXPECT_TRUE(enabled.at("enabled").get<bool>());
+    EXPECT_TRUE(get(api, "/v1/status").at("tray").at("enabled").get<bool>());
+    const auto cfg_enabled = app::read_daemon_tray_config(api.env);
+    ASSERT_TRUE(cfg_enabled.has_value());
+    EXPECT_TRUE(cfg_enabled->enabled);
+}
+
 } // namespace

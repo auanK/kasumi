@@ -893,6 +893,41 @@ TEST(CliParserTest, ParsesProfileConflictsAndCompletionCommands) {
                   .action,
               kasumi::cli::DaemonAction::AutostartStatus);
 
+    EXPECT_EQ(std::get<kasumi::cli::DaemonInvocation>(
+                  *parse({"daemon", "tray", "enable"}))
+                  .action,
+              kasumi::cli::DaemonAction::TrayEnable);
+    EXPECT_EQ(std::get<kasumi::cli::DaemonInvocation>(
+                  *parse({"daemon", "tray", "disable"}))
+                  .action,
+              kasumi::cli::DaemonAction::TrayDisable);
+    EXPECT_EQ(std::get<kasumi::cli::DaemonInvocation>(
+                  *parse({"daemon", "tray", "status"}))
+                  .action,
+              kasumi::cli::DaemonAction::TrayStatus);
+    const auto d_tray_help = parse({"daemon", "tray", "--help"});
+    ASSERT_TRUE(d_tray_help.has_value());
+    EXPECT_TRUE(
+        std::holds_alternative<kasumi::cli::HelpInvocation>(*d_tray_help));
+    EXPECT_EQ(std::get<kasumi::cli::HelpInvocation>(*d_tray_help).topic,
+              "daemon tray");
+    EXPECT_FALSE(parse({"daemon", "tray"}).has_value());
+    EXPECT_FALSE(parse({"daemon", "tray", "bogus"}).has_value());
+    EXPECT_FALSE(parse({"daemon", "tray", "enable", "extra"}).has_value());
+
+    const auto d_run_no_tray =
+        parse({"daemon", "run", "--background", "--no-tray"});
+    ASSERT_TRUE(d_run_no_tray.has_value());
+    EXPECT_TRUE(
+        std::get<kasumi::cli::DaemonInvocation>(*d_run_no_tray).background);
+    EXPECT_TRUE(
+        std::get<kasumi::cli::DaemonInvocation>(*d_run_no_tray).no_tray);
+    EXPECT_TRUE(std::get<kasumi::cli::DaemonInvocation>(
+                    *parse({"daemon", "run", "--no-tray"}))
+                    .no_tray);
+    EXPECT_FALSE(
+        parse({"daemon", "run", "--no-tray", "--no-tray"}).has_value());
+
     const auto d_logs = parse({"daemon", "logs"});
     ASSERT_TRUE(d_logs.has_value());
     EXPECT_EQ(std::get<kasumi::cli::DaemonInvocation>(*d_logs).action,
@@ -1011,6 +1046,20 @@ TEST(ParserTest, ParsesUnifiedCommandsAndHelpAll) {
     ASSERT_TRUE(
         std::holds_alternative<kasumi::cli::StartInvocation>(*start_auto));
     EXPECT_TRUE(std::get<kasumi::cli::StartInvocation>(*start_auto).autostart);
+    EXPECT_FALSE(std::get<kasumi::cli::StartInvocation>(*start_auto).no_tray);
+
+    const auto start_no_tray = parse({"start", "--no-tray"});
+    ASSERT_TRUE(start_no_tray.has_value());
+    EXPECT_TRUE(
+        std::get<kasumi::cli::StartInvocation>(*start_no_tray).no_tray);
+
+    const auto start_auto_no_tray = parse({"start", "--autostart", "--no-tray"});
+    ASSERT_TRUE(start_auto_no_tray.has_value());
+    EXPECT_TRUE(
+        std::get<kasumi::cli::StartInvocation>(*start_auto_no_tray).autostart);
+    EXPECT_TRUE(
+        std::get<kasumi::cli::StartInvocation>(*start_auto_no_tray).no_tray);
+    EXPECT_FALSE(parse({"start", "--no-tray", "--no-tray"}).has_value());
 
     const auto stop_cmd = parse({"stop"});
     ASSERT_TRUE(stop_cmd.has_value());

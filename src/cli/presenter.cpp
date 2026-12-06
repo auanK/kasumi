@@ -2592,6 +2592,15 @@ format_compact_summary(const application::DaemonAutostartStatus& status) {
                        status.method);
 }
 
+std::string
+format_compact_summary(const application::DaemonTrayStatus& status) {
+    return std::format("supported={}, enabled={}, active={}, method={}",
+                       status.supported ? "yes" : "no",
+                       status.enabled ? "yes" : "no",
+                       status.active ? "yes" : "no",
+                       status.method);
+}
+
 std::string_view
 execution_status_label(application::ProfileExecutionStatus status) {
     using S = application::ProfileExecutionStatus;
@@ -3022,6 +3031,12 @@ int present(const application::DaemonStatusReport& report,
                       yes_no_str(report.autostart.installed),
                       sanitize_terminal_text(report.autostart.method));
     }
+    if (full || !report.tray.enabled || report.tray.active) {
+        i18n::println(i18n::Key::DaemonStatusTray,
+                      yes_no_str(report.tray.enabled),
+                      yes_no_str(report.tray.active),
+                      sanitize_terminal_text(report.tray.method));
+    }
     if (report.profiles.empty()) {
         i18n::println(i18n::Key::DaemonStatusProfilesNone);
         return 0;
@@ -3123,6 +3138,26 @@ int present(const application::DaemonAutostartStatus& status, bool quiet) {
     if (!status.command.empty()) {
         std::println("  command={}", sanitize_terminal_text(status.command));
     }
+    if (!status.detail.empty()) {
+        std::println("  detail={}", sanitize_terminal_text(status.detail));
+    }
+    return 0;
+}
+
+int present(const application::DaemonTrayStatus& status, bool quiet) {
+    if (quiet) {
+        return 0;
+    }
+    if (!status.supported && status.enabled) {
+        i18n::println(i18n::Key::DaemonTrayUnsupported,
+                      sanitize_terminal_text(status.detail));
+    }
+    i18n::println(i18n::Key::DaemonTrayHeader,
+                  status.enabled ? i18n::tr(i18n::Key::LabelYes)
+                                 : i18n::tr(i18n::Key::LabelNo),
+                  status.active ? i18n::tr(i18n::Key::LabelYes)
+                                : i18n::tr(i18n::Key::LabelNo),
+                  sanitize_terminal_text(status.method));
     if (!status.detail.empty()) {
         std::println("  detail={}", sanitize_terminal_text(status.detail));
     }

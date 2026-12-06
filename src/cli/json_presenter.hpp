@@ -136,6 +136,10 @@ int present_json_daemon_autostart(
     const application::DaemonAutostartStatus& status,
     std::chrono::nanoseconds duration);
 
+int present_json_daemon_tray(std::string_view command,
+                             const application::DaemonTrayStatus& status,
+                             std::chrono::nanoseconds duration);
+
 int present_json_daemon_action(std::string_view command,
                                std::string_view profile_name,
                                std::string_view summary,

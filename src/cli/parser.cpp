@@ -554,6 +554,11 @@ std::expected<Invocation, ParseError> parse(int argc, char* argv[]) {
                         return std::unexpected(ParseError{});
                     }
                     saw_foreground = true;
+                } else if (arg == "--no-tray") {
+                    if (inv.no_tray) {
+                        return std::unexpected(ParseError{});
+                    }
+                    inv.no_tray = true;
                 } else {
                     return std::unexpected(
                         ParseError{.detail = unknown_flag_detail(arg)});
@@ -648,6 +653,22 @@ std::expected<Invocation, ParseError> parse(int argc, char* argv[]) {
             if (act_str == "status") {
                 return DaemonInvocation{.action =
                                             DaemonAction::AutostartStatus};
+            }
+            return std::unexpected(ParseError{});
+        }
+        if (sub == "tray") {
+            if (argc != 4 || argv[3] == nullptr) {
+                return std::unexpected(ParseError{});
+            }
+            const std::string_view act_str{argv[3]};
+            if (act_str == "enable") {
+                return DaemonInvocation{.action = DaemonAction::TrayEnable};
+            }
+            if (act_str == "disable") {
+                return DaemonInvocation{.action = DaemonAction::TrayDisable};
+            }
+            if (act_str == "status") {
+                return DaemonInvocation{.action = DaemonAction::TrayStatus};
             }
             return std::unexpected(ParseError{});
         }
@@ -1225,13 +1246,28 @@ std::expected<Invocation, ParseError> parse(int argc, char* argv[]) {
         return inv;
     }
     if (command == "start") {
-        if (argc == 2) {
-            return StartInvocation{};
+        StartInvocation inv;
+        for (int i = 2; i < argc; ++i) {
+            if (argv[i] == nullptr) {
+                return std::unexpected(ParseError{});
+            }
+            const std::string_view arg{argv[i]};
+            if (arg == "--autostart") {
+                if (inv.autostart) {
+                    return std::unexpected(ParseError{});
+                }
+                inv.autostart = true;
+            } else if (arg == "--no-tray") {
+                if (inv.no_tray) {
+                    return std::unexpected(ParseError{});
+                }
+                inv.no_tray = true;
+            } else {
+                return std::unexpected(
+                    ParseError{.detail = unknown_flag_detail(arg)});
+            }
         }
-        if (argc == 3 && std::string_view{argv[2]} == "--autostart") {
-            return StartInvocation{.autostart = true};
-        }
-        return std::unexpected(ParseError{});
+        return inv;
     }
     if (command == "stop") {
         return argc == 2

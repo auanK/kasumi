@@ -71,6 +71,7 @@ struct DaemonOptions {
     std::size_t max_parallel_profiles = 4;
     std::size_t max_parallel_per_remote = 2;
     bool enable_ipc_server = true;
+    bool enable_tray = false;
     DaemonEventCallback on_event{};
 };
 
@@ -81,6 +82,18 @@ struct DaemonAutostartStatus {
     std::string method;
     std::string location;
     std::string command;
+    std::string detail;
+};
+
+struct DaemonTrayConfig {
+    bool enabled = true;
+};
+
+struct DaemonTrayStatus {
+    bool supported = false;
+    bool enabled = true;
+    bool active = false;
+    std::string method;
     std::string detail;
 };
 
@@ -139,6 +152,7 @@ struct DaemonStatusReport {
     std::uint16_t ipc_port = 0;
     std::uint16_t web_port = 0;
     DaemonAutostartStatus autostart;
+    DaemonTrayStatus tray;
     std::vector<DaemonProfileStatus> profiles;
 };
 
@@ -265,11 +279,25 @@ reload_running_daemon(const ExecutionEnvironment& environment);
 
 std::expected<DaemonStatusReport, DaemonError> spawn_background_daemon(
     const ExecutionEnvironment& environment,
-    const std::optional<std::filesystem::path>& log_file = std::nullopt);
+    const std::optional<std::filesystem::path>& log_file = std::nullopt,
+    bool no_tray = false);
 
 std::expected<DaemonAutostartStatus, DaemonError> install_daemon_autostart();
 std::expected<DaemonAutostartStatus, DaemonError> uninstall_daemon_autostart();
 std::expected<DaemonAutostartStatus, DaemonError> query_daemon_autostart();
+
+std::expected<DaemonTrayConfig, DaemonError>
+read_daemon_tray_config(const ExecutionEnvironment& environment);
+
+std::expected<DaemonTrayConfig, DaemonError>
+write_daemon_tray_config(const ExecutionEnvironment& environment,
+                         const DaemonTrayConfig& config);
+
+std::expected<DaemonTrayStatus, DaemonError>
+query_daemon_tray(const ExecutionEnvironment& environment);
+
+std::expected<DaemonTrayStatus, DaemonError>
+set_daemon_tray_enabled(const ExecutionEnvironment& environment, bool enabled);
 
 // Writes a salted Argon2id verifier to web-password.json (minimum 8
 // characters), removes any pending web-bootstrap.token, and returns the

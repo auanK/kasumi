@@ -1587,6 +1587,16 @@ json serialize_daemon_autostart(const application::DaemonAutostartStatus& s) {
     };
 }
 
+json serialize_daemon_tray(const application::DaemonTrayStatus& s) {
+    return json{
+        {"supported", s.supported},
+        {"enabled", s.enabled},
+        {"active", s.active},
+        {"method", s.method},
+        {"detail", s.detail},
+    };
+}
+
 } // namespace
 
 int present_json_daemon_status(std::string_view command,
@@ -1658,6 +1668,7 @@ int present_json_daemon_status(std::string_view command,
         {"ipc_port", report.ipc_port},
         {"secure_pages_locked", report.secure_pages_locked},
         {"autostart", serialize_daemon_autostart(report.autostart)},
+        {"tray", serialize_daemon_tray(report.tray)},
         {"profiles", std::move(profiles)},
     };
     emit_json(doc);
@@ -1706,6 +1717,17 @@ int present_json_daemon_autostart(
     std::chrono::nanoseconds duration) {
     auto doc = make_envelope(command, {}, true, 0, duration);
     auto data = serialize_daemon_autostart(status);
+    data["summary"] = format_compact_summary(status);
+    doc["data"] = std::move(data);
+    emit_json(doc);
+    return 0;
+}
+
+int present_json_daemon_tray(std::string_view command,
+                             const application::DaemonTrayStatus& status,
+                             std::chrono::nanoseconds duration) {
+    auto doc = make_envelope(command, {}, true, 0, duration);
+    auto data = serialize_daemon_tray(status);
     data["summary"] = format_compact_summary(status);
     doc["data"] = std::move(data);
     emit_json(doc);

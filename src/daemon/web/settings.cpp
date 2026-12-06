@@ -138,7 +138,7 @@ std::expected<WebListenerConfig, std::string> parse_web_listener(const json& con
         }
         listener.skip_host_check =
             config.value("skip_host_check", listener.skip_host_check);
-    } catch (const json::exception&) {
+    } catch (const nlohmann::json::exception&) {
         return std::unexpected("invalid web configuration");
     }
     return listener;
@@ -322,6 +322,79 @@ write_web_listener_config(const ExecutionEnvironment& environment,
         return std::unexpected(DaemonError{
             .code = DaemonErrorCode::StorageFailure,
             .detail = "cannot store web listener configuration",
+        });
+    }
+    return config;
+}
+
+std::expected<DaemonTrayConfig, DaemonError>
+read_daemon_tray_config(const ExecutionEnvironment& environment) {
+    const auto normalized_dir = environment.app_data_dir.empty()
+                                    ? default_execution_environment().app_data_dir
+                                    : environment.app_data_dir;
+    auto config = daemon_detail::read_optional(normalized_dir / "daemon.json");
+    if (!config) {
+        return std::unexpected(DaemonError{
+            .code = DaemonErrorCode::ConfigFailure,
+            .detail = config.error(),
+        });
+    }
+    DaemonTrayConfig out;
+    if (config->is_null()) {
+        return out;
+    }
+    try {
+        if (config->contains("tray_enabled")) {
+            if (!(*config)["tray_enabled"].is_boolean()) {
+                return std::unexpected(DaemonError{
+                    .code = DaemonErrorCode::ConfigFailure,
+                    .detail = "invalid daemon configuration: tray_enabled must be boolean",
+                });
+            }
+            out.enabled = (*config)["tray_enabled"].get<bool>();
+        }
+    } catch (const nlohmann::json::exception&) {
+        return std::unexpected(DaemonError{
+            .code = DaemonErrorCode::ConfigFailure,
+            .detail = "invalid daemon configuration",
+        });
+    }
+    return out;
+}
+
+std::expected<DaemonTrayConfig, DaemonError>
+write_daemon_tray_config(const ExecutionEnvironment& environment,
+                         const DaemonTrayConfig& config) {
+    using json = nlohmann::json;
+    const auto normalized_dir = environment.app_data_dir.empty()
+                                    ? default_execution_environment().app_data_dir
+                                    : environment.app_data_dir;
+    auto existing =
+        daemon_detail::read_optional(normalized_dir / "daemon.json");
+    if (!existing) {
+        return std::unexpected(DaemonError{
+            .code = DaemonErrorCode::ConfigFailure,
+            .detail = existing.error(),
+        });
+    }
+    json doc = existing->is_object() ? *existing : json::object();
+    doc["tray_enabled"] = config.enabled;
+
+    std::error_code dir_ec;
+    std::filesystem::create_directories(normalized_dir, dir_ec);
+    if (dir_ec) {
+        return std::unexpected(DaemonError{
+            .code = DaemonErrorCode::StorageFailure,
+            .detail =
+                "cannot create application data directory: " + dir_ec.message(),
+        });
+    }
+    const auto serialized = doc.dump(2) + "\n";
+    if (!platform::private_storage::write_atomically(
+            normalized_dir / "daemon.json", serialized)) {
+        return std::unexpected(DaemonError{
+            .code = DaemonErrorCode::StorageFailure,
+            .detail = "cannot store daemon configuration",
         });
     }
     return config;

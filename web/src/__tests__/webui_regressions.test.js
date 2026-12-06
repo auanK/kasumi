@@ -55,6 +55,7 @@ const mockApi = vi.hoisted(() => ({
   resumeProfile: vi.fn(),
   triggerSync: vi.fn(),
   setAutostart: vi.fn(),
+  setTrayEnabled: vi.fn(),
   fetchWebConfig: vi.fn().mockResolvedValue({ bind: '127.0.0.1', port: 3137, allowed_hosts: [] }),
 }))
 
@@ -124,6 +125,7 @@ vi.mock('../entities/daemon/daemon.js', async (importOriginal) => {
     resumeProfile: mockApi.resumeProfile,
     triggerSync: mockApi.triggerSync,
     setAutostart: mockApi.setAutostart,
+    setTrayEnabled: mockApi.setTrayEnabled,
     fetchWebConfig: mockApi.fetchWebConfig,
   }
 })

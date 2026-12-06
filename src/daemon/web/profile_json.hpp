@@ -305,6 +305,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(DaemonAutostartStatus,
                                                   command,
                                                   detail)
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
+    DaemonTrayStatus, supported, enabled, active, method, detail)
+
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(DaemonProfileStatus,
                                                   name,
                                                   key_storage,

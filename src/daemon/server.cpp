@@ -7,6 +7,7 @@
 #include "daemon/web/static.hpp"
 #include "crypto/secure_memory.hpp"
 #include "platform/profile_lock.hpp"
+#include "platform/system_tray.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -879,6 +880,7 @@ void register_daemon_routes(httplib::Server& server,
                        {"ipc_port", report->ipc_port},
                        {"web_port", report->web_port},
                        {"autostart", report->autostart},
+                       {"tray", report->tray},
                        {"profiles", nlohmann::json(report->profiles)},
                        {"jobs", daemon_detail::job_snapshot(state.web_jobs)},
                    };
@@ -954,12 +956,59 @@ void register_daemon_routes(httplib::Server& server,
                                   : uninstall_daemon_autostart();
             if (!result)
                 throw daemon_detail::HttpError{500, result.error().detail};
+            std::function<void()> refresh_tray;
             {
                 std::lock_guard lock(state.mutex);
                 state.cached_autostart = *result;
+                refresh_tray = state.refresh_tray_hook;
             }
             notify_daemon_status_change(state);
+            if (refresh_tray) {
+                refresh_tray();
+            }
             return *result;
+        }));
+
+    server.Post(
+        "/v1/tray", daemon_detail::json_route([&state](const auto& req) {
+            const auto body = daemon_detail::parse_body(req);
+            if (!body->contains("enabled") || !(*body)["enabled"].is_boolean()) {
+                throw daemon_detail::HttpError{
+                    400, "enabled boolean is required", "config_failure"};
+            }
+            const bool enabled = (*body)["enabled"].template get<bool>();
+            DaemonTrayStatus tray_status;
+            {
+                std::lock_guard tray_lock(state.tray_mutex);
+                const auto saved = write_daemon_tray_config(
+                    state.environment, DaemonTrayConfig{.enabled = enabled});
+                if (!saved) {
+                    throw daemon_detail::HttpError{500, saved.error().detail};
+                }
+                std::function<DaemonTrayStatus(bool)> apply_hook;
+                {
+                    std::lock_guard lock(state.mutex);
+                    apply_hook = state.apply_tray_enabled_hook;
+                }
+                if (apply_hook) {
+                    tray_status = apply_hook(enabled);
+                } else {
+                    const auto sup = platform::query_system_tray_support();
+                    tray_status = DaemonTrayStatus{
+                        .supported = sup.supported,
+                        .enabled = enabled,
+                        .active = false,
+                        .method = sup.method,
+                        .detail = sup.detail,
+                    };
+                }
+            }
+            {
+                std::lock_guard lock(state.mutex);
+                state.cached_tray = tray_status;
+            }
+            notify_daemon_status_change(state);
+            return tray_status;
         }));
 
     server.Get("/v1/web/config",

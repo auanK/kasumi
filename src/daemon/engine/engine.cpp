@@ -17,6 +17,7 @@
 #include "platform/profile_lock.hpp"
 #include "platform/random.hpp"
 #include "platform/secure_page.hpp"
+#include "platform/system_tray.hpp"
 #include "runtime/paths.hpp"
 #include "runtime/profile.hpp"
 #include "runtime/resolver.hpp"
@@ -26,10 +27,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -124,6 +127,7 @@ build_status_locked(const DaemonSessionState& state,
         .ipc_port = state.ipc_port,
         .web_port = state.web_port,
         .autostart = state.cached_autostart,
+        .tray = state.cached_tray,
     };
 
     for (std::size_t i = 0; i < state.profiles.names.size(); ++i) {
@@ -374,6 +378,7 @@ void cleanup_daemon_resources(DaemonSessionState& state,
 }
 
 void request_stop_internal(DaemonSessionState& state) noexcept {
+    std::function<void()> stop_hook;
     {
         std::lock_guard lock(state.mutex);
         state.stop_requested = true;
@@ -382,6 +387,13 @@ void request_stop_internal(DaemonSessionState& state) noexcept {
             if (warm.task_stop_source) {
                 warm.task_stop_source->request_stop();
             }
+        }
+        stop_hook = state.on_stop_requested_hook;
+    }
+    if (stop_hook) {
+        try {
+            stop_hook();
+        } catch (...) {
         }
     }
     notify_daemon_status_change(state);
@@ -1233,6 +1245,18 @@ std::expected<void, DaemonError> start_session_state(DaemonSessionState& state,
     if (const auto as = query_daemon_autostart()) {
         initial_autostart = *as;
     }
+    DaemonTrayStatus initial_tray;
+    {
+        const auto sup = platform::query_system_tray_support();
+        const auto cfg = read_daemon_tray_config(env);
+        initial_tray = DaemonTrayStatus{
+            .supported = sup.supported,
+            .enabled = cfg ? cfg->enabled : true,
+            .active = false,
+            .method = sup.method,
+            .detail = sup.detail,
+        };
+    }
 
     if (!platform::random::fill_bytes(state.auth_token) ||
         !platform::random::fill_bytes(state.ipc_key)) {
@@ -1272,6 +1296,7 @@ std::expected<void, DaemonError> start_session_state(DaemonSessionState& state,
         state.master_stop = std::stop_source{};
         state.key_arena = platform::create_secure_key_arena();
         state.cached_autostart = std::move(initial_autostart);
+        state.cached_tray = std::move(initial_tray);
         state.running = true;
 
         if (auto loaded =
@@ -1356,6 +1381,248 @@ std::expected<void, DaemonError> start_session_state(DaemonSessionState& state,
     return {};
 }
 
+bool is_tray_disabled_by_env() noexcept {
+    const char* raw = std::getenv("KASUMI_DISABLE_TRAY");
+    if (raw == nullptr || *raw == '\0') {
+        return false;
+    }
+    std::string lower;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        lower.push_back(
+            static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    return lower == "1" || lower == "true" || lower == "yes";
+}
+
+std::string build_web_ui_url(const ExecutionEnvironment& env,
+                             std::uint16_t active_web_port) {
+    std::string bind = "127.0.0.1";
+    int port = active_web_port != 0 ? static_cast<int>(active_web_port) : 3137;
+    if (const auto cfg = read_web_listener_config(env)) {
+        if (!cfg->bind.empty()) {
+            bind = cfg->bind;
+        }
+        if (active_web_port == 0 && cfg->port > 0) {
+            port = cfg->port;
+        }
+    }
+    std::string host = bind;
+    if (host == "0.0.0.0" || host.empty()) {
+        host = "127.0.0.1";
+    } else if (host == "::" || host == "::1") {
+        host = "[::1]";
+    }
+    return std::format("http://{}:{}", host, port);
+}
+
+struct DaemonTrayHost {
+    ExecutionEnvironment env;
+    DaemonOptions base_options;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::mutex state_mutex;
+    DaemonSessionState* current_state = nullptr;
+    std::mutex tray_transition_mutex;
+    std::mutex tray_handle_mutex;
+    platform::SystemTrayHandle tray;
+    std::string tray_error;
+    bool want_running = true;
+    bool want_exit = false;
+    bool session_stopped = false;
+    bool session_active = false;
+    std::uint16_t active_web_port = 0;
+
+    void refresh_tray() noexcept {
+        std::lock_guard handle_lock(tray_handle_mutex);
+        platform::refresh_system_tray(tray);
+    }
+
+    void shutdown_tray() noexcept {
+        std::lock_guard trans_lock(tray_transition_mutex);
+        platform::SystemTrayHandle old_tray;
+        {
+            std::lock_guard handle_lock(tray_handle_mutex);
+            old_tray = std::move(tray);
+            tray_error.clear();
+        }
+        platform::stop_system_tray(old_tray);
+    }
+
+    platform::SystemTrayState query_tray_state() {
+        bool running_now = false;
+        {
+            std::lock_guard lock(mutex);
+            running_now = session_active;
+        }
+        bool autostart_supported = true;
+        bool autostart_enabled = false;
+        if (const auto as = query_daemon_autostart()) {
+            autostart_supported = as->supported;
+            autostart_enabled = as->installed;
+        }
+        return platform::SystemTrayState{
+            .daemon_running = running_now,
+            .autostart_supported = autostart_supported,
+            .autostart_enabled = autostart_enabled,
+            .tooltip = running_now ? "Kasumi (Running)" : "Kasumi (Stopped)",
+        };
+    }
+
+    DaemonTrayStatus apply_tray_enabled(bool enabled) {
+        const auto sup = platform::query_system_tray_support();
+        std::lock_guard trans_lock(tray_transition_mutex);
+        if (!enabled) {
+            platform::SystemTrayHandle old_tray;
+            {
+                std::lock_guard handle_lock(tray_handle_mutex);
+                old_tray = std::move(tray);
+                tray_error.clear();
+            }
+            platform::stop_system_tray(old_tray);
+            return DaemonTrayStatus{
+                .supported = sup.supported,
+                .enabled = false,
+                .active = false,
+                .method = sup.method,
+                .detail = sup.detail,
+            };
+        }
+
+        bool already_active = false;
+        {
+            std::lock_guard handle_lock(tray_handle_mutex);
+            already_active = platform::is_system_tray_active(tray);
+        }
+        if (!already_active) {
+            platform::SystemTrayCallbacks cbs{
+                .query_state = [this] { return query_tray_state(); },
+                .on_toggle_autostart = [this] { handle_toggle_autostart(); },
+                .on_start_daemon = [this] { handle_start_from_tray(); },
+                .on_stop_daemon = [this] { handle_stop_from_tray(); },
+                .on_open_web_ui = [this] { handle_open_web_ui(); },
+                .on_open_config_folder =
+                    [this] {
+                        static_cast<void>(
+                            platform::open_desktop_folder(env.app_data_dir));
+                    },
+                .on_show_logs =
+                    [this] {
+                        static_cast<void>(platform::open_desktop_log_file(
+                            env.app_data_dir / "daemon.log", env.app_data_dir));
+                    },
+                .on_exit = [this] { handle_exit_from_tray(); },
+            };
+            auto started = platform::start_system_tray(std::move(cbs));
+            platform::SystemTrayHandle old_tray;
+            {
+                std::lock_guard handle_lock(tray_handle_mutex);
+                if (started) {
+                    old_tray = std::move(tray);
+                    tray = std::move(*started);
+                    tray_error.clear();
+                } else {
+                    tray_error = started.error();
+                }
+            }
+            platform::stop_system_tray(old_tray);
+        }
+
+        bool active_now = false;
+        std::string err_copy;
+        {
+            std::lock_guard handle_lock(tray_handle_mutex);
+            active_now = platform::is_system_tray_active(tray);
+            err_copy = tray_error;
+        }
+        return DaemonTrayStatus{
+            .supported = sup.supported,
+            .enabled = true,
+            .active = active_now,
+            .method = sup.method,
+            .detail = active_now || err_copy.empty() ? sup.detail : err_copy,
+        };
+    }
+
+    void handle_toggle_autostart() {
+        const auto current = query_daemon_autostart();
+        if (!current || !current->supported) {
+            return;
+        }
+        const auto next = current->installed ? uninstall_daemon_autostart()
+                                             : install_daemon_autostart();
+        if (next) {
+            std::lock_guard st_lock(state_mutex);
+            if (current_state != nullptr) {
+                {
+                    std::lock_guard lock(current_state->mutex);
+                    current_state->cached_autostart = *next;
+                }
+                daemon_detail::notify_daemon_status_change(*current_state);
+            }
+        }
+        refresh_tray();
+    }
+
+    void handle_start_from_tray() {
+        {
+            std::lock_guard lock(mutex);
+            want_running = true;
+        }
+        cv.notify_all();
+    }
+
+    void handle_stop_from_tray() {
+        {
+            std::lock_guard lock(mutex);
+            want_running = false;
+        }
+        {
+            std::lock_guard st_lock(state_mutex);
+            if (current_state != nullptr) {
+                daemon_detail::request_stop_internal(*current_state);
+            }
+        }
+        cv.notify_all();
+    }
+
+    void handle_open_web_ui() {
+        std::uint16_t port = 0;
+        bool exiting = false;
+        {
+            std::unique_lock lock(mutex);
+            if (!session_active && !want_exit) {
+                want_running = true;
+                cv.notify_all();
+                cv.wait_for(lock, std::chrono::seconds{5}, [&] {
+                    return session_active || want_exit || !want_running;
+                });
+            }
+            exiting = want_exit;
+            port = active_web_port;
+        }
+        if (exiting) {
+            return;
+        }
+        static_cast<void>(
+            platform::open_desktop_url(build_web_ui_url(env, port)));
+    }
+
+    void handle_exit_from_tray() {
+        {
+            std::lock_guard lock(mutex);
+            want_exit = true;
+            want_running = false;
+        }
+        {
+            std::lock_guard st_lock(state_mutex);
+            if (current_state != nullptr) {
+                daemon_detail::request_stop_internal(*current_state);
+            }
+        }
+        cv.notify_all();
+    }
+};
+
 } // namespace
 
 void destroy_daemon_session(DaemonSessionState* state) noexcept {
@@ -1381,23 +1648,195 @@ start_daemon_session(ExecutionEnvironment environment, DaemonOptions options) {
 std::expected<void, DaemonError> run_daemon(ExecutionEnvironment environment,
                                             DaemonOptions options,
                                             std::stop_token stop_token) {
-    auto session =
-        start_daemon_session(std::move(environment), std::move(options));
-    if (!session) {
-        return std::unexpected(session.error());
-    }
-    std::stop_callback stop_cb(stop_token, [&session]() noexcept {
-        request_daemon_session_stop(*session);
-    });
-    auto& state = *session->state;
-    {
-        std::unique_lock lock(state.mutex);
-        state.cv.wait(lock, [&] {
-            return !state.running || state.stop_requested ||
-                   stop_token.stop_requested();
+    const ExecutionEnvironment normalized_env =
+        environment.app_data_dir.empty() ? default_execution_environment()
+                                         : environment;
+    const bool host_tray = options.enable_tray && !is_tray_disabled_by_env();
+    if (!host_tray) {
+        auto session =
+            start_daemon_session(normalized_env, std::move(options));
+        if (!session) {
+            return std::unexpected(session.error());
+        }
+        std::stop_callback stop_cb(stop_token, [&session]() noexcept {
+            request_daemon_session_stop(*session);
         });
+        auto& state = *session->state;
+        {
+            std::unique_lock lock(state.mutex);
+            state.cv.wait(lock, [&] {
+                return !state.running || state.stop_requested ||
+                       stop_token.stop_requested();
+            });
+        }
+        stop_daemon_session(*session);
+        return {};
     }
-    stop_daemon_session(*session);
+
+    DaemonTrayHost host{
+        .env = normalized_env,
+        .base_options = std::move(options),
+    };
+    host.base_options.enable_tray = false;
+
+    std::stop_callback stop_cb(stop_token, [&host]() noexcept {
+        {
+            std::lock_guard lock(host.mutex);
+            host.want_exit = true;
+            host.want_running = false;
+        }
+        {
+            std::lock_guard st_lock(host.state_mutex);
+            if (host.current_state != nullptr) {
+                daemon_detail::request_stop_internal(*host.current_state);
+            }
+        }
+        host.cv.notify_all();
+    });
+
+    std::optional<DaemonSession> active_session;
+    auto wire_session = [&](DaemonSession& sess) {
+        auto* st = sess.state.get();
+        const auto tray_cfg = read_daemon_tray_config(host.env);
+        const bool tray_enabled = tray_cfg ? tray_cfg->enabled : true;
+        const auto tray_status = host.apply_tray_enabled(tray_enabled);
+        std::uint16_t web_port = 0;
+        {
+            std::lock_guard lock(st->mutex);
+            st->cached_tray = tray_status;
+            st->apply_tray_enabled_hook = [&host](bool en) {
+                return host.apply_tray_enabled(en);
+            };
+            st->refresh_tray_hook = [&host]() {
+                host.refresh_tray();
+            };
+            st->on_stop_requested_hook = [&host]() {
+                {
+                    std::lock_guard hlock(host.mutex);
+                    host.session_stopped = true;
+                }
+                host.cv.notify_all();
+            };
+            web_port = st->web_port;
+        }
+        {
+            std::lock_guard st_lock(host.state_mutex);
+            host.current_state = st;
+        }
+        {
+            std::lock_guard hlock(host.mutex);
+            host.session_stopped = false;
+            host.session_active = true;
+            host.active_web_port = web_port;
+        }
+        host.cv.notify_all();
+        host.refresh_tray();
+    };
+
+    auto started = start_daemon_session(host.env, host.base_options);
+    if (!started) {
+        return std::unexpected(started.error());
+    }
+    active_session = std::move(*started);
+    wire_session(*active_session);
+
+    while (true) {
+        bool exit_now = false;
+        bool need_stop = false;
+        bool need_start = false;
+        bool in_standby = false;
+        {
+            std::unique_lock lock(host.mutex);
+            auto has_work = [&] {
+                if (stop_token.stop_requested() || host.want_exit) {
+                    return true;
+                }
+                if (active_session.has_value() &&
+                    (host.session_stopped || !host.want_running)) {
+                    return true;
+                }
+                if (!active_session.has_value() && host.want_running) {
+                    return true;
+                }
+                return false;
+            };
+            if (!has_work()) {
+                if (active_session.has_value()) {
+                    host.cv.wait(lock, has_work);
+                } else {
+                    host.cv.wait_for(lock, std::chrono::seconds{1}, has_work);
+                }
+            }
+            if (stop_token.stop_requested() || host.want_exit) {
+                exit_now = true;
+            } else if (active_session.has_value() &&
+                       (host.session_stopped || !host.want_running)) {
+                // External stop (kasumi stop, POST /v1/stop, MSI) exits process.
+                if (host.session_stopped && host.want_running) {
+                    exit_now = true;
+                } else {
+                    need_stop = true;
+                }
+            } else if (!active_session.has_value() && host.want_running) {
+                need_start = true;
+            } else if (!active_session.has_value()) {
+                in_standby = true;
+            }
+        }
+
+        if (exit_now) {
+            break;
+        }
+        if (need_stop && active_session) {
+            {
+                std::lock_guard st_lock(host.state_mutex);
+                host.current_state = nullptr;
+            }
+            {
+                std::lock_guard hlock(host.mutex);
+                host.session_active = false;
+                host.active_web_port = 0;
+                host.session_stopped = false;
+            }
+            active_session.reset();
+            host.refresh_tray();
+            continue;
+        }
+        if (need_start && !active_session) {
+            auto next = start_daemon_session(host.env, host.base_options);
+            if (!next) {
+                if (next.error().code == DaemonErrorCode::AlreadyRunning) {
+                    break;
+                }
+                {
+                    std::lock_guard hlock(host.mutex);
+                    host.want_running = false;
+                }
+                host.refresh_tray();
+                continue;
+            }
+            active_session = std::move(*next);
+            wire_session(*active_session);
+            continue;
+        }
+        if (in_standby && is_daemon_running(host.env)) {
+            break;
+        }
+    }
+
+    {
+        std::lock_guard st_lock(host.state_mutex);
+        host.current_state = nullptr;
+    }
+    {
+        std::lock_guard hlock(host.mutex);
+        host.want_exit = true;
+        host.session_active = false;
+        host.active_web_port = 0;
+    }
+    host.cv.notify_all();
+    active_session.reset();
+    host.shutdown_tray();
     return {};
 }
 
