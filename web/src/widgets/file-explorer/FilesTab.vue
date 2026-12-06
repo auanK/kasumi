@@ -23,7 +23,7 @@ import FileFolderTree from './FileFolderTree.vue'
 import FilePreviewPane from './FilePreviewPane.vue'
 import FileSnapshots from './FileSnapshots.vue'
 import RestoreModal from '../../features/restore-files/RestoreModal.vue'
-import { indexFileTree, parentFolder, resolveAddressTarget } from './fileTree.js'
+import { compareNames, indexFileTree, parentFolder, resolveAddressTarget } from './fileTree.js'
 
 const { t } = useI18n()
 
@@ -314,7 +314,7 @@ const visibleItems = computed(() => {
       matches.push({ ...item, name: item.path.slice(prefix.length) })
     }
   }
-  return matches.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, undefined, { numeric: true }))
+  return matches.sort((a, b) => a.kind.localeCompare(b.kind) || compareNames(a.name, b.name))
 })
 
 watch([() => props.profile, visibleItems, isVault], ([profile], oldArgs) => {
