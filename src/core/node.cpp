@@ -254,27 +254,31 @@ bool valid_snapshot(const Snapshot& snapshot, bool allow_empty) {
     }
 
     const auto& root = snapshot.rows.front();
-    if (!root.path.empty() || !root.is_directory ||
-        !std::ranges::is_sorted(snapshot.rows, path_less, &NodeRow::path)) {
+    if (!root.path.empty() || !root.is_directory) {
         return false;
     }
 
     std::vector<std::string> case_keys;
     case_keys.reserve(snapshot.rows.size());
+    case_keys.push_back(portable_case_key(root.path));
+    std::vector<std::string_view> directories{root.path};
 
-    for (std::size_t index = 0; index < snapshot.rows.size(); ++index) {
+    for (std::size_t index = 1; index < snapshot.rows.size(); ++index) {
         const auto& row = snapshot.rows[index];
-        if (index != 0) {
-            if (row.path.empty() || row.path == snapshot.rows[index - 1].path) {
-                return false;
-            }
-            const auto* parent_row = find_row(snapshot, row_parent(row.path));
-            if (parent_row == nullptr || !parent_row->is_directory ||
-                !valid_logical_path(row.path)) {
-                return false;
-            }
+        if (!path_less(snapshot.rows[index - 1].path, row.path) ||
+            !valid_logical_path(row.path)) {
+            return false;
         }
-
+        const auto parent = row_parent(row.path);
+        while (!directories.empty() && directories.back() != parent) {
+            directories.pop_back();
+        }
+        if (directories.empty()) {
+            return false;
+        }
+        if (row.is_directory) {
+            directories.push_back(row.path);
+        }
         case_keys.push_back(portable_case_key(row.path));
     }
 

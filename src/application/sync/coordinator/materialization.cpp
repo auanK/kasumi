@@ -103,6 +103,8 @@ restore_transaction_metadata(const Snapshot& expected_tree,
         return std::unexpected(
             make_error(ErrorCode::MutationFailure, operation_paths.error()));
     }
+    const std::unordered_set<std::string> paths_changed_by_operations(
+        operation_paths->begin(), operation_paths->end());
     auto paths = ::kasumi::application::sync::metadata_restore_paths(
         record, expected_tree, &observed_tree);
     if (!paths) {
@@ -133,8 +135,7 @@ restore_transaction_metadata(const Snapshot& expected_tree,
                                path_name + ": unexpected file system type"));
         }
         const auto observed_only =
-            std::ranges::find(*operation_paths, path_name) ==
-            operation_paths->end();
+            !paths_changed_by_operations.contains(path_name);
         if (observed_only) {
             const auto* observed = find_row(observed_tree, path_name);
             const auto current = platform::metadata::last_write_time(path);
@@ -218,11 +219,24 @@ std::expected<const history::LoadedCommit*, Error> verify_local_materialization(
     // during sync.
     std::unordered_set<std::string> concurrent_new_paths;
     std::unordered_set<std::string> affected_ancestor_dirs;
+    const auto& observed_rows = observed_input.local_tree.rows;
+    const auto& candidate_rows =
+        reconciliation_result.candidate_shared_tree.rows;
+    auto observed = observed_rows.begin();
+    auto candidate = candidate_rows.begin();
+    // All three snapshots are in canonical order. Once a path has been
+    // passed, it cannot match any later row in the materialized snapshot.
+    const auto contains_path =
+        [](auto& cursor, auto end, std::string_view path) {
+            while (cursor != end && path_less(cursor->path, path)) {
+                ++cursor;
+            }
+            return cursor != end && cursor->path == path;
+        };
     for (const auto& row : scanned->snapshot.rows) {
         if (!row.path.empty() &&
-            find_row(observed_input.local_tree, row.path) == nullptr &&
-            find_row(reconciliation_result.candidate_shared_tree, row.path) ==
-                nullptr) {
+            !contains_path(observed, observed_rows.end(), row.path) &&
+            !contains_path(candidate, candidate_rows.end(), row.path)) {
             concurrent_new_paths.insert(row.path);
             for (auto parent = row_parent(row.path); !parent.empty();
                  parent = row_parent(parent)) {

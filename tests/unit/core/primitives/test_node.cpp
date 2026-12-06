@@ -117,6 +117,11 @@ TEST(SnapshotValidationTest, EnforcesTheCanonicalSnapshotShape) {
     EXPECT_FALSE(kasumi::valid_snapshot(
         Snapshot{{make_directory(""), make_file("folder/file.txt", "", 0)}},
         false));
+    EXPECT_FALSE(kasumi::valid_snapshot(
+        Snapshot{{make_directory(""),
+                  make_file("folder", "", 0),
+                  make_file("folder/file.txt", "", 0)}},
+        false));
 }
 
 TEST(SnapshotTest, ExposesConstAndMutableLookupWithoutMatchingPrefixes) {

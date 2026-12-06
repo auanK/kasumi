@@ -1032,7 +1032,9 @@ TEST(SyncCoordinatorTest, ConcurrentAddedFileDoesNotAbortSyncAndIsPreserved) {
     const auto expected = kasumi::reconciliation::reconcile(input);
     ASSERT_TRUE(expected.has_value());
 
-    // Arquivo novo criado concorrentemente durante o upload/sincronização
+    // New paths on either side of the observed file in canonical order.
+    std::filesystem::create_directory(local / "assets");
+    kasumi::test::write_text(local / "assets" / "new.txt", "new asset");
     kasumi::test::write_text(local / "screenshot.png", "image-bytes");
 
     const auto execution =
@@ -1043,6 +1045,7 @@ TEST(SyncCoordinatorTest, ConcurrentAddedFileDoesNotAbortSyncAndIsPreserved) {
     // próxima execução
     EXPECT_TRUE(std::filesystem::exists(local / "screenshot.png"));
     EXPECT_EQ(kasumi::test::read_text(local / "screenshot.png"), "image-bytes");
+    EXPECT_EQ(kasumi::test::read_text(local / "assets" / "new.txt"), "new asset");
 }
 
 TEST(SyncCoordinatorTest, ConcurrentModifiedFileFailsSync) {

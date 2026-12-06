@@ -43,6 +43,34 @@ const std::array<std::uint64_t, 256>& fastcdc_gear_table() noexcept {
     return table;
 }
 
+bool scan_fastcdc_range(std::span<const std::uint8_t> bytes,
+                        std::size_t& pos,
+                        std::size_t end,
+                        std::uint64_t& fingerprint,
+                        std::uint64_t mask,
+                        const std::array<std::uint64_t, 256>& gear) noexcept {
+    while (end - pos >= 2) {
+        const auto first_gear = gear[bytes[pos]];
+        const auto first = (fingerprint << 1) + first_gear;
+        const auto second =
+            (fingerprint << 2) + (first_gear << 1) + gear[bytes[pos + 1]];
+        const bool cut_first = (first & mask) == 0;
+        const bool cut_second = (second & mask) == 0;
+        if (cut_first | cut_second) {
+            fingerprint = cut_first ? first : second;
+            pos += cut_first ? 1 : 2;
+            return true;
+        }
+        fingerprint = second;
+        pos += 2;
+    }
+    if (pos == end) {
+        return false;
+    }
+    fingerprint = (fingerprint << 1) + gear[bytes[pos++]];
+    return (fingerprint & mask) == 0;
+}
+
 Hash hash_span(std::span<const std::uint8_t> bytes) noexcept {
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);
@@ -589,25 +617,11 @@ chunk_file_fastcdc(const std::filesystem::path& path, FastCdcProfile profile) {
                                            profile.avg_chunk - chunk_len))
                         : start_pos;
 
-                bool cut = false;
-                for (; cur < normal_end; ++cur) {
-                    fp = (fp << 1) + gear[slab[cur]];
-                    if ((fp & profile.mask_s) == 0ULL) {
-                        ++cur;
-                        cut = true;
-                        break;
-                    }
-                }
-                if (!cut) {
-                    for (; cur < scan_end; ++cur) {
-                        fp = (fp << 1) + gear[slab[cur]];
-                        if ((fp & profile.mask_l) == 0ULL) {
-                            ++cur;
-                            cut = true;
-                            break;
-                        }
-                    }
-                }
+                const bool cut =
+                    scan_fastcdc_range(
+                        slab, cur, normal_end, fp, profile.mask_s, gear) ||
+                    scan_fastcdc_range(
+                        slab, cur, scan_end, fp, profile.mask_l, gear);
                 const std::size_t consumed = cur - start_pos;
                 if (consumed > 0) {
                     blake3_hasher_update(
