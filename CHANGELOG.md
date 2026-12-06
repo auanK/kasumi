@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+### Added
+- Native cross-platform system tray icon while the daemon runs: Windows notification area (`Shell_NotifyIconW`) with automatic Light/Dark menu theme support, and Linux `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` via `libdbus-1.so.3` (uses the default executable icon on Windows and the standard executable icon on Linux for now).
+- Double-clicking the tray icon opens the embedded Web UI (`http://127.0.0.1:3137/` or the configured port, auto-starting the daemon if currently stopped from the tray).
+- Right-click context menu with `Autostart` toggle, `Start Kasumi` / `Stop Kasumi`, `Open Kasumi`, `Open Config Folder`, `Show Logs`, and `Exit`.
+- Persistent system tray enable/disable setting (`tray_enabled` in `daemon.json`, enabled by default) controllable from both the CLI (`kasumi daemon tray enable|disable|status`, `--no-tray` on `kasumi start` / `kasumi daemon run`) and the Web UI System Console (`POST /v1/tray`, `GET /v1/status`).
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
@@ -34,4 +42,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automation and diagnostics tooling: live terminal progress (speeds, ETA, stages), `--quiet`, `--lang en|pt-BR`, `--json`, timestamped `--log-file` (plain text and NDJSON), `kasumi diagnostics`, and shell completions (`bash`, `zsh`, `fish`, `powershell`).
 - Native Windows x86_64 (`.msi`, `.zip`) and Linux x86_64 (`.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`) packages with `SHA256SUMS.txt` and GitHub build provenance attestations (`GPL-3.0-only`).
 
+[0.2.0]: https://github.com/auanK/kasumi/releases/tag/v0.2.0
 [0.1.0]: https://github.com/auanK/kasumi/releases/tag/v0.1.0
