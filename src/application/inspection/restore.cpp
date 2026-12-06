@@ -1,10 +1,12 @@
 #include "application/inspection/restore.hpp"
 
+#include "application/concurrency.hpp"
 #include "application/inspection/content.hpp"
 #include "application/inspection/destination.hpp"
 #include "application/inspection/error.hpp"
 #include "application/inspection/inspect.hpp"
 #include "application/progress.hpp"
+#include "core/hasher.hpp"
 #include "core/node.hpp"
 #include "crypto/content.hpp"
 #include "crypto/file_crypto.hpp"
@@ -15,10 +17,10 @@
 #include "platform/path.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <system_error>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -144,28 +146,56 @@ inspection::restore_remote_tree(
     }
 
     const auto& manifest = *target->manifest;
-    std::unordered_map<std::string, std::filesystem::path> extracted_packs;
-    std::unordered_map<std::string, std::filesystem::path> verified_chunks;
-    std::unordered_map<std::string, std::filesystem::path> verified_files;
-
-    std::size_t download_units = 0;
+    struct RestoreObject {
+        Hash hash;
+        std::uint64_t size;
+        enum class Kind {
+            Loose,
+            Chunk,
+            Pack
+        } kind;
+    };
+    using Kind = RestoreObject::Kind;
+    std::vector<RestoreObject> objects;
+    std::unordered_map<Hash, std::vector<const NodeRow*>, decltype(&hash_key)>
+        requested_pack_members{0, hash_key};
     {
-        std::unordered_set<std::string> counted_hashes;
+        HashSet file_hashes{0, hash_key};
+        HashSet chunk_hashes{0, hash_key};
         for (const auto& item : files) {
-            const auto lhex = hash_hex(item.row->hash);
-            if (!counted_hashes.insert(lhex).second) {
+            if (!file_hashes.insert(item.row->hash).second) {
                 continue;
             }
-            if (const auto* chunked =
-                    history::find_chunked_file(manifest, item.row->hash)) {
-                download_units += chunked->chunks.size();
+            if (const auto* packed =
+                    history::find_packed_blob(manifest, item.row->hash)) {
+                auto [entry, inserted] =
+                    requested_pack_members.try_emplace(packed->pack_hash);
+                if (inserted) {
+                    objects.push_back({packed->pack_hash, 0, Kind::Pack});
+                }
+                entry->second.push_back(item.row);
+            } else if (const auto* chunked = history::find_chunked_file(
+                           manifest, item.row->hash)) {
+                for (const auto& chunk : chunked->chunks) {
+                    if (chunk_hashes.insert(chunk.hash).second) {
+                        objects.push_back(
+                            {chunk.hash, chunk.size, Kind::Chunk});
+                    }
+                }
             } else {
-                ++download_units;
+                objects.push_back(
+                    {item.row->hash, item.row->size, Kind::Loose});
             }
         }
     }
+
+    const auto& workspace = context.workspace->root;
+    for (auto& [hash, members] : requested_pack_members) {
+        std::ranges::sort(members, {}, &NodeRow::hash);
+    }
+    const auto& pack_members = requested_pack_members;
     begin_progress_phase(
-        *context.progress, Activity::Downloading, download_units);
+        *context.progress, Activity::Downloading, objects.size());
     context.progress->restore_files_done.store(0, std::memory_order_relaxed);
     context.progress->restore_files_total.store(files.size(),
                                                 std::memory_order_relaxed);
@@ -173,74 +203,157 @@ inspection::restore_remote_tree(
     context.progress->restore_bytes_total.store(report.total_bytes,
                                                 std::memory_order_relaxed);
 
-    std::vector<std::uint8_t> copy_buf(256U * 1024U);
-    crypto::secure_memory::WipeGuard copy_buf_guard{copy_buf};
-
-    const auto materialize_plain = [&](const NodeRow& row)
-        -> std::expected<std::filesystem::path, InspectionError> {
-        const auto lhex = hash_hex(row.hash);
-        if (const auto cached = verified_files.find(lhex);
-            cached != verified_files.end()) {
-            return cached->second;
-        }
+    const auto download_object =
+        [&](std::size_t index) -> std::expected<void, InspectionError> {
         if (platform::cancellation::requested()) {
             return obs_fail(operation, "restore cancelled by user");
         }
 
-        if (const auto* packed =
-                history::find_packed_blob(manifest, row.hash)) {
-            const auto pack_hex = hash_hex(packed->pack_hash);
-            std::filesystem::path extract_dir;
-            if (const auto pack_it = extracted_packs.find(pack_hex);
-                pack_it != extracted_packs.end()) {
-                extract_dir = pack_it->second;
-            } else {
-                const auto content_id =
-                    crypto::pack_identifier(context.key, packed->pack_hash);
-                const auto encrypted =
-                    context.workspace->root / "restore-pack.enc";
-                extract_dir = context.workspace->root / ("pack-" + pack_hex);
-                auto downloaded =
-                    transport::get(context.storage, content_id, encrypted);
-                if (!downloaded) {
-                    const bool not_found = downloaded.error().code ==
-                                           transport::ErrorCode::ObjectNotFound;
-                    return fail(
-                        operation,
-                        not_found
-                            ? InspectionErrorCode::RemoteContentNotFound
-                            : InspectionErrorCode::RemoteObservationFailure,
-                        not_found ? "remote file content not found"
-                                  : "failed to download remote content");
+        const auto& object = objects[index];
+        const auto hex = hash_hex(object.hash);
+        const bool is_pack = object.kind == Kind::Pack;
+        const bool is_chunk = object.kind == Kind::Chunk;
+        const auto content_id =
+            is_pack ? crypto::pack_identifier(context.key, object.hash)
+                    : crypto::content_identifier(context.key, object.hash);
+        const auto encrypted =
+            workspace / ("restore-" + std::to_string(index) + ".enc");
+        if (auto downloaded =
+                transport::get(context.storage, content_id, encrypted);
+            !downloaded) {
+            const bool not_found =
+                downloaded.error().code == transport::ErrorCode::ObjectNotFound;
+            return fail(
+                operation,
+                not_found ? InspectionErrorCode::RemoteContentNotFound
+                          : InspectionErrorCode::RemoteObservationFailure,
+                not_found ? (is_chunk ? "remote file chunk not found"
+                                      : "remote file content not found")
+                          : (is_chunk ? "failed to download remote chunk"
+                                      : "failed to download remote content"));
+        }
+        if (is_pack) {
+            const auto extract_dir = workspace / ("pack-" + hex);
+            auto verified = crypto::pack::load_verified_pack(
+                encrypted, context.key, object.hash);
+            if (!verified) {
+                return fail(operation,
+                            InspectionErrorCode::RemoteContentInvalid,
+                            "remote pack failed cryptographic authentication");
+            }
+
+            if (auto ready =
+                    platform::private_storage::ensure_directory(extract_dir);
+                !ready) {
+                return dest_fail(operation,
+                                 "failed to prepare pack directory: " +
+                                     ready.error());
+            }
+            for (const auto* selected : pack_members.at(object.hash)) {
+                if (platform::cancellation::requested()) {
+                    return obs_fail(operation, "restore cancelled by user");
                 }
-                auto verified = crypto::pack::decrypt_and_verify_pack(
-                    encrypted, context.key, packed->pack_hash, &extract_dir);
-                if (!verified) {
+                const auto bytes = crypto::pack::find_verified_pack_member(
+                    *verified, selected->hash);
+                if (!bytes || bytes->size() != selected->size) {
+                    return fail(operation,
+                                InspectionErrorCode::RemoteContentInvalid,
+                                "extracted member failed cryptographic "
+                                "authentication");
+                }
+                const auto member_hex = hash_hex(selected->hash);
+                const auto staged = extract_dir / (member_hex + ".plain");
+                const std::string_view plaintext{
+                    reinterpret_cast<const char*>(bytes->data()),
+                    bytes->size()};
+                if (auto written = platform::private_storage::write_atomically(
+                        staged, plaintext);
+                    !written) {
+                    return dest_fail(operation,
+                                     "failed to stage pack member: " +
+                                         written.error());
+                }
+                if (!crypto::content::verify_file(
+                        staged, member_hex, selected->size)) {
                     return fail(
                         operation,
                         InspectionErrorCode::RemoteContentInvalid,
-                        "remote pack failed cryptographic authentication");
+                        "extracted member failed cryptographic authentication");
                 }
-                extracted_packs.emplace(pack_hex, extract_dir);
             }
-            const auto extracted = extract_dir / (lhex + ".plain");
-            if (!crypto::content::verify_file(extracted, lhex, row.size)) {
+        } else {
+            const auto plaintext = is_chunk
+                                       ? workspace / ("chunk-" + hex + ".plain")
+                                       : workspace / ("plain-" + hex);
+            if (!crypto::decrypt_file(encrypted, plaintext, context.key) ||
+                !crypto::content::verify_file(plaintext, hex, object.size)) {
                 return fail(
                     operation,
                     InspectionErrorCode::RemoteContentInvalid,
-                    "extracted member failed cryptographic authentication");
+                    is_chunk
+                        ? "remote chunk failed cryptographic authentication"
+                        : "remote content failed cryptographic authentication");
             }
-            progress_add(context.progress->work);
-            verified_files.emplace(lhex, extracted);
-            return extracted;
+        }
+        std::error_code ignored;
+        std::filesystem::remove(encrypted, ignored);
+        progress_add(context.progress->work);
+        return {};
+    };
+
+    std::atomic<bool> download_failed{false};
+    std::vector<std::optional<InspectionError>> errors(objects.size());
+    try {
+        parallel_for_indexed(
+            objects.size(), content_concurrency(), [&](std::size_t index) {
+                if (download_failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                try {
+                    if (auto downloaded = download_object(index); !downloaded) {
+                        errors[index] = std::move(downloaded.error());
+                    }
+                } catch (...) {
+                    errors[index] = InspectionError{
+                        .operation = operation,
+                        .code = InspectionErrorCode::RemoteObservationFailure,
+                        .detail = "exception while staging restore content"};
+                }
+                if (errors[index]) {
+                    download_failed.store(true, std::memory_order_relaxed);
+                }
+            });
+    } catch (...) {
+        return obs_fail(operation, "failed to start restore download workers");
+    }
+    for (auto& error : errors) {
+        if (error) {
+            return std::unexpected(std::move(*error));
+        }
+    }
+
+    std::vector<std::uint8_t> copy_buf(256U * 1024U);
+    crypto::secure_memory::WipeGuard copy_buf_guard{copy_buf};
+    HashSet assembled_files{0, hash_key};
+    const auto materialize_plain = [&](const NodeRow& row)
+        -> std::expected<std::filesystem::path, InspectionError> {
+        if (platform::cancellation::requested()) {
+            return obs_fail(operation, "restore cancelled by user");
         }
 
-        const auto plaintext = context.workspace->root / ("plain-" + lhex);
+        const auto lhex = hash_hex(row.hash);
+        if (const auto* packed =
+                history::find_packed_blob(manifest, row.hash)) {
+            return workspace / ("pack-" + hash_hex(packed->pack_hash)) /
+                   (lhex + ".plain");
+        }
+
+        const auto plaintext = workspace / ("plain-" + lhex);
         if (const auto* chunked =
                 history::find_chunked_file(manifest, row.hash)) {
-            const auto enc = context.workspace->root / "restore-chunk.enc";
-            std::error_code rm_ec;
-            std::filesystem::remove(plaintext, rm_ec);
+            if (assembled_files.contains(row.hash)) {
+                return plaintext;
+            }
             auto private_out =
                 platform::private_storage::create_private_file(plaintext);
             if (!private_out) {
@@ -254,46 +367,8 @@ inspection::restore_remote_tree(
                             *private_out));
                     return obs_fail(operation, "restore cancelled by user");
                 }
-                const auto chex = hash_hex(chunk.hash);
-                std::filesystem::path chunk_plain;
-                if (const auto chunk_it = verified_chunks.find(chex);
-                    chunk_it != verified_chunks.end()) {
-                    chunk_plain = chunk_it->second;
-                } else {
-                    const auto cid =
-                        crypto::content_identifier(context.key, chunk.hash);
-                    chunk_plain =
-                        context.workspace->root / ("chunk-" + chex + ".plain");
-                    auto downloaded = transport::get(context.storage, cid, enc);
-                    if (!downloaded) {
-                        static_cast<void>(
-                            platform::private_storage::
-                                remove_private_file_if_owned(*private_out));
-                        const bool not_found =
-                            downloaded.error().code ==
-                            transport::ErrorCode::ObjectNotFound;
-                        return fail(
-                            operation,
-                            not_found
-                                ? InspectionErrorCode::RemoteContentNotFound
-                                : InspectionErrorCode::RemoteObservationFailure,
-                            not_found ? "remote file chunk not found"
-                                      : "failed to download remote chunk");
-                    }
-                    if (!crypto::decrypt_file(enc, chunk_plain, context.key) ||
-                        !crypto::content::verify_file(
-                            chunk_plain, chex, chunk.size)) {
-                        static_cast<void>(
-                            platform::private_storage::
-                                remove_private_file_if_owned(*private_out));
-                        return fail(
-                            operation,
-                            InspectionErrorCode::RemoteContentInvalid,
-                            "remote chunk failed cryptographic authentication");
-                    }
-                    verified_chunks.emplace(chex, chunk_plain);
-                }
-                progress_add(context.progress->work);
+                const auto chunk_plain =
+                    workspace / ("chunk-" + hash_hex(chunk.hash) + ".plain");
                 bool write_failed = false;
                 auto streamed = platform::private_storage::stream_regular_file(
                     chunk_plain,
@@ -322,33 +397,8 @@ inspection::restore_remote_tree(
                             InspectionErrorCode::RemoteContentInvalid,
                             "assembled remote content failed verification");
             }
-            verified_files.emplace(lhex, plaintext);
-            return plaintext;
+            assembled_files.insert(row.hash);
         }
-
-        const auto content_id =
-            crypto::content_identifier(context.key, row.hash);
-        const auto encrypted = context.workspace->root / "restore-content.enc";
-        auto downloaded =
-            transport::get(context.storage, content_id, encrypted);
-        if (!downloaded) {
-            const bool not_found =
-                downloaded.error().code == transport::ErrorCode::ObjectNotFound;
-            return fail(operation,
-                        not_found
-                            ? InspectionErrorCode::RemoteContentNotFound
-                            : InspectionErrorCode::RemoteObservationFailure,
-                        not_found ? "remote file content not found"
-                                  : "failed to download remote content");
-        }
-        if (!crypto::decrypt_file(encrypted, plaintext, context.key) ||
-            !crypto::content::verify_file(plaintext, lhex, row.size)) {
-            return fail(operation,
-                        InspectionErrorCode::RemoteContentInvalid,
-                        "remote content failed cryptographic authentication");
-        }
-        progress_add(context.progress->work);
-        verified_files.emplace(lhex, plaintext);
         return plaintext;
     };
 
