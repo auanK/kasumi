@@ -1599,20 +1599,26 @@ TEST(ApplicationInspectionTest,
     EXPECT_EQ(audited_orphan->size,
               std::string_view{"conteúdo órfão válido"}.size());
 
-    const auto detail = inspect_request(
-        workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteContent,
-                          .profile_name = "demo",
-                          .content_id = valid_id},
-        Credentials{MasterKeyHex{test_key_hex()}});
-    const auto content =
-        require_report<kasumi::application::RemoteContentReport>(detail);
-    ASSERT_TRUE(content.has_value());
-    EXPECT_EQ(content->content.content_id, valid_id);
-    EXPECT_EQ(content->content.logical_hash,
-              kasumi::hash_hex(kasumi::hasher::hash_string("a")));
-    EXPECT_EQ(content->content.state,
-              kasumi::application::RemoteContentState::Present);
+    for (const auto& listed : inventory->contents) {
+        const auto detail = inspect_request(
+            workspace,
+            InspectionRequest{.operation = InspectionOperation::RemoteContent,
+                              .profile_name = "demo",
+                              .content_id = listed.content_id},
+            Credentials{MasterKeyHex{test_key_hex()}});
+        const auto report =
+            require_report<kasumi::application::RemoteContentReport>(detail);
+        ASSERT_TRUE(report.has_value());
+        const auto& content = report->content;
+        EXPECT_EQ(content.content_id, listed.content_id);
+        EXPECT_EQ(content.logical_hash, listed.logical_hash);
+        EXPECT_EQ(content.size, listed.size);
+        EXPECT_EQ(content.state, listed.state);
+        EXPECT_EQ(content.referenced, listed.referenced);
+        EXPECT_EQ(content.physically_present, listed.physically_present);
+        EXPECT_EQ(content.current_tree, listed.current_tree);
+        EXPECT_EQ(content.paths, listed.paths);
+    }
 
     EXPECT_EQ(kasumi::test::snapshot_tree(remote_root), remote_before);
     EXPECT_FALSE(std::filesystem::exists(
@@ -2434,6 +2440,19 @@ TEST(ApplicationInspectionTest,
     EXPECT_EQ(file_report->commit_id, h1.head.commit_id);
     EXPECT_EQ(file_report->content_id, cid1);
     EXPECT_EQ(kasumi::test::read_text(dst), v1_content);
+
+    const auto detail = inspect(
+        workspace,
+        InspectionRequest{.operation = InspectionOperation::RemoteContent,
+                          .profile_name = "demo",
+                          .content_id = cid1});
+    const auto content =
+        require_report<kasumi::application::RemoteContentReport>(detail);
+    ASSERT_TRUE(content.has_value());
+    EXPECT_TRUE(content->content.referenced);
+    EXPECT_TRUE(content->content.physically_present);
+    EXPECT_FALSE(content->content.current_tree);
+    EXPECT_EQ(content->content.paths, std::vector<std::string>{"report.txt"});
 
     // Absent path in the selected historical commit fails cleanly.
     const auto missing_in_c1 =
