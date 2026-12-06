@@ -51,10 +51,6 @@
 #include <utility>
 #include <vector>
 
-#ifndef KASUMI_VERSION
-#define KASUMI_VERSION "0.1.0"
-#endif
-
 namespace kasumi::application {
 
 std::string_view to_string(DaemonProfileState state) noexcept {

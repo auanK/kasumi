@@ -52,10 +52,6 @@
 #include <unistd.h>
 #endif
 
-#ifndef KASUMI_VERSION
-#define KASUMI_VERSION "0.1.0"
-#endif
-
 namespace kasumi::application {
 namespace {
 
