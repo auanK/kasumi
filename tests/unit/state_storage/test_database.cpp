@@ -1597,6 +1597,11 @@ TEST(StateStorageDatabaseTest,
                             .is_directory = false},
         }};
     kasumi::finalize_snapshot(snapshot);
+    const kasumi::history::StorageManifest manifest{
+        .packed_blobs = {{kasumi::hasher::hash_string("alpha"),
+                          5,
+                          kasumi::hasher::hash_string("pack")}},
+    };
     const kasumi::state_storage::AcceptedCommitMeta meta{
         .commit_id = std::string(64, 'd'),
         .height = 4,
@@ -1613,8 +1618,14 @@ TEST(StateStorageDatabaseTest,
             .height = 4,
             .commit_id = std::string(64, 'd'),
             .pending_materializations = {*kasumi::find_row(
-                snapshot, "docs/pending.txt")}},
+                snapshot, "docs/pending.txt")},
+            .storage_manifest = manifest},
         meta));
+
+    const auto state = kasumi::state_storage::load_state(db);
+    ASSERT_TRUE(state.has_value()) << state.error();
+    ASSERT_TRUE(state->has_value());
+    EXPECT_EQ((*state)->storage_manifest, manifest);
 
     const auto tree = kasumi::state_storage::load_local_tree_snapshot(db);
     ASSERT_TRUE(tree.has_value()) << tree.error();

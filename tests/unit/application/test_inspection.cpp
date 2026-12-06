@@ -1,18 +1,20 @@
-#include "history_storage/activity.hpp"
-#include "history_storage/commit_cache.hpp"
-#include "history_storage/epoch.hpp"
-#include "history_storage/maintenance_protocol.hpp"
-#include "history_storage/remote_layout.hpp"
 #include "application/inspection/inspect.hpp"
 #include "application/profile.hpp"
 #include "crypto/content.hpp"
 #include "crypto/file_crypto.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
+#include "history_storage/activity.hpp"
+#include "history_storage/commit_cache.hpp"
+#include "history_storage/epoch.hpp"
+#include "history_storage/maintenance_protocol.hpp"
+#include "history_storage/remote_layout.hpp"
 #include "kasumi/test/history_storage.hpp"
 #include "platform/path.hpp"
 #include "state_storage/database.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -1597,20 +1599,26 @@ TEST(ApplicationInspectionTest,
     EXPECT_EQ(audited_orphan->size,
               std::string_view{"conteúdo órfão válido"}.size());
 
-    const auto detail = inspect_request(
-        workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteContent,
-                          .profile_name = "demo",
-                          .content_id = valid_id},
-        Credentials{MasterKeyHex{test_key_hex()}});
-    const auto content =
-        require_report<kasumi::application::RemoteContentReport>(detail);
-    ASSERT_TRUE(content.has_value());
-    EXPECT_EQ(content->content.content_id, valid_id);
-    EXPECT_EQ(content->content.logical_hash,
-              kasumi::hash_hex(kasumi::hasher::hash_string("a")));
-    EXPECT_EQ(content->content.state,
-              kasumi::application::RemoteContentState::Present);
+    for (const auto& listed : inventory->contents) {
+        const auto detail = inspect_request(
+            workspace,
+            InspectionRequest{.operation = InspectionOperation::RemoteContent,
+                              .profile_name = "demo",
+                              .content_id = listed.content_id},
+            Credentials{MasterKeyHex{test_key_hex()}});
+        const auto report =
+            require_report<kasumi::application::RemoteContentReport>(detail);
+        ASSERT_TRUE(report.has_value());
+        const auto& content = report->content;
+        EXPECT_EQ(content.content_id, listed.content_id);
+        EXPECT_EQ(content.logical_hash, listed.logical_hash);
+        EXPECT_EQ(content.size, listed.size);
+        EXPECT_EQ(content.state, listed.state);
+        EXPECT_EQ(content.referenced, listed.referenced);
+        EXPECT_EQ(content.physically_present, listed.physically_present);
+        EXPECT_EQ(content.current_tree, listed.current_tree);
+        EXPECT_EQ(content.paths, listed.paths);
+    }
 
     EXPECT_EQ(kasumi::test::snapshot_tree(remote_root), remote_before);
     EXPECT_FALSE(std::filesystem::exists(
@@ -2433,6 +2441,19 @@ TEST(ApplicationInspectionTest,
     EXPECT_EQ(file_report->content_id, cid1);
     EXPECT_EQ(kasumi::test::read_text(dst), v1_content);
 
+    const auto detail = inspect(
+        workspace,
+        InspectionRequest{.operation = InspectionOperation::RemoteContent,
+                          .profile_name = "demo",
+                          .content_id = cid1});
+    const auto content =
+        require_report<kasumi::application::RemoteContentReport>(detail);
+    ASSERT_TRUE(content.has_value());
+    EXPECT_TRUE(content->content.referenced);
+    EXPECT_TRUE(content->content.physically_present);
+    EXPECT_FALSE(content->content.current_tree);
+    EXPECT_EQ(content->content.paths, std::vector<std::string>{"report.txt"});
+
     // Absent path in the selected historical commit fails cleanly.
     const auto missing_in_c1 =
         inspect(workspace,
@@ -2583,6 +2604,12 @@ TEST(ApplicationInspectionTest,
         kasumi::test::workspace_path(fixture.workspace, "storage");
     write_profile(workspace, remote_root);
 
+    constexpr std::string_view chunk = "part";
+    const auto chunk_id = put_content(fixture, chunk);
+    const auto chunk_hash = kasumi::hasher::hash_string(chunk);
+    const auto chunked_hash = kasumi::hasher::hash_string("partpart");
+    static_cast<void>(put_content(fixture, "loose-v1"));
+
     kasumi::Snapshot t1{
         .rows = {
             kasumi::NodeRow{.path = "", .is_directory = true},
@@ -2593,6 +2620,14 @@ TEST(ApplicationInspectionTest,
                             .mtime = 1700000100000000000LL,
                             .is_directory = false},
             kasumi::NodeRow{.path = "empty", .is_directory = true},
+            kasumi::NodeRow{.path = "large.bin",
+                            .hash = chunked_hash,
+                            .size = 8,
+                            .is_directory = false},
+            kasumi::NodeRow{.path = "loose.txt",
+                            .hash = kasumi::hasher::hash_string("loose-v1"),
+                            .size = 8,
+                            .is_directory = false},
             kasumi::NodeRow{.path = "top.txt",
                             .hash = kasumi::hasher::hash_string("top-v1"),
                             .size = 6,
@@ -2600,10 +2635,39 @@ TEST(ApplicationInspectionTest,
                             .is_directory = false},
         }};
     kasumi::finalize_snapshot(t1);
-    const auto c1 = kasumi::history::make_commit(0, {}, t1, 100).value();
+    const auto guide = kasumi::test::workspace_path(workspace, "guide-source");
+    const auto top = kasumi::test::workspace_path(workspace, "top-source");
+    kasumi::test::write_text(guide, "guide-v1");
+    kasumi::test::write_text(top, "top-v1");
+    const std::array members{
+        kasumi::crypto::pack::PackMemberSource{
+            kasumi::hasher::hash_string("guide-v1"), 8, guide},
+        kasumi::crypto::pack::PackMemberSource{
+            kasumi::hasher::hash_string("top-v1"), 6, top},
+    };
+    const auto encrypted = kasumi::test::workspace_path(workspace, "pack.enc");
+    const auto pack = kasumi::crypto::pack::write_encrypted_pack(
+        members, encrypted, test_key());
+    ASSERT_TRUE(pack.has_value());
+    const auto pack_id =
+        kasumi::crypto::pack_identifier(test_key(), pack->pack_hash);
+    ASSERT_TRUE(kasumi::transport::put(fixture.transport, encrypted, pack_id));
+    kasumi::history::StorageManifest manifest;
+    manifest.chunked_files.push_back(
+        {.file_hash = chunked_hash,
+         .file_size = 8,
+         .chunks = {{chunk_hash, 4}, {chunk_hash, 4}}});
+    for (const auto& member : members) {
+        manifest.packed_blobs.push_back(
+            {member.hash, member.size, pack->pack_hash});
+    }
+    std::ranges::sort(manifest.packed_blobs,
+                      {},
+                      &kasumi::history::PackedBlobEntry::blob_hash);
+    const auto c1 =
+        kasumi::history::make_commit(0, {}, t1, 100, std::move(manifest))
+            .value();
     const auto h1 = publish(fixture, c1);
-    static_cast<void>(put_content(fixture, "guide-v1"));
-    static_cast<void>(put_content(fixture, "top-v1"));
 
     kasumi::Snapshot t2{
         .rows = {
@@ -2636,7 +2700,7 @@ TEST(ApplicationInspectionTest,
         require_report<kasumi::application::RemoteRestoreReport>(dry_res);
     ASSERT_TRUE(dry_report.has_value());
     EXPECT_TRUE(dry_report->dry_run);
-    EXPECT_EQ(dry_report->file_count, 2U);
+    EXPECT_EQ(dry_report->file_count, 4U);
     EXPECT_EQ(dry_report->directory_count, 2U);
     EXPECT_FALSE(std::filesystem::exists(dry_dst));
 
@@ -2656,7 +2720,23 @@ TEST(ApplicationInspectionTest,
     EXPECT_EQ(kasumi::test::read_text(full_dst / "docs" / "guide.md"),
               "guide-v1");
     EXPECT_EQ(kasumi::test::read_text(full_dst / "top.txt"), "top-v1");
+    EXPECT_EQ(kasumi::test::read_text(full_dst / "large.bin"), "partpart");
+    EXPECT_EQ(kasumi::test::read_text(full_dst / "loose.txt"), "loose-v1");
     EXPECT_TRUE(std::filesystem::is_directory(full_dst / "empty"));
+
+    const auto single_dst =
+        kasumi::test::workspace_path(workspace, "restore-packed-file");
+    const auto single = inspect(
+        workspace,
+        InspectionRequest{.operation = InspectionOperation::RemoteRestore,
+                          .profile_name = "demo",
+                          .logical_path = "docs/guide.md",
+                          .commit_id = h1.head.commit_id,
+                          .destination_path =
+                              kasumi::platform::path::to_utf8(single_dst)});
+    ASSERT_TRUE(single.has_value()) << single.error().detail;
+    EXPECT_EQ(kasumi::test::read_text(single_dst / "guide.md"), "guide-v1");
+    EXPECT_FALSE(std::filesystem::exists(single_dst / "top.txt"));
 
     // An external file appears after validation, before the first installation.
     const auto raced_dst =
@@ -2719,6 +2799,40 @@ TEST(ApplicationInspectionTest,
                         kasumi::test::workspace_path(workspace, "local/sub"))});
     ASSERT_FALSE(overlap.has_value());
     EXPECT_EQ(overlap.error().code, InspectionErrorCode::DestinationFailure);
+
+    kasumi::test::write_text(remote_root / chunk_id, "invalid chunk");
+    const auto corrupt_chunk_dst =
+        kasumi::test::workspace_path(workspace, "restore-corrupt-chunk");
+    const auto corrupt_chunk = inspect(
+        workspace,
+        InspectionRequest{.operation = InspectionOperation::RemoteRestore,
+                          .profile_name = "demo",
+                          .commit_id = h1.head.commit_id,
+                          .destination_path =
+                              kasumi::platform::path::to_utf8(corrupt_chunk_dst),
+                          .transfer_concurrency = 4});
+    ASSERT_FALSE(corrupt_chunk.has_value());
+    EXPECT_EQ(corrupt_chunk.error().code,
+              InspectionErrorCode::RemoteContentInvalid);
+    EXPECT_TRUE(std::filesystem::is_empty(corrupt_chunk_dst / "docs"));
+    EXPECT_FALSE(std::filesystem::exists(corrupt_chunk_dst / "loose.txt"));
+    EXPECT_FALSE(std::filesystem::exists(corrupt_chunk_dst / "large.bin"));
+    EXPECT_FALSE(std::filesystem::exists(corrupt_chunk_dst / "top.txt"));
+
+    kasumi::test::write_text(remote_root / pack_id, "invalid pack");
+    const auto corrupt_dst =
+        kasumi::test::workspace_path(workspace, "restore-corrupt-pack");
+    const auto corrupt = inspect(
+        workspace,
+        InspectionRequest{.operation = InspectionOperation::RemoteRestore,
+                          .profile_name = "demo",
+                          .logical_path = "docs/guide.md",
+                          .commit_id = h1.head.commit_id,
+                          .destination_path =
+                              kasumi::platform::path::to_utf8(corrupt_dst)});
+    ASSERT_FALSE(corrupt.has_value());
+    EXPECT_EQ(corrupt.error().code, InspectionErrorCode::RemoteContentInvalid);
+    EXPECT_TRUE(std::filesystem::is_empty(corrupt_dst));
 }
 
 TEST(ApplicationInspectionTest,

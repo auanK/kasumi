@@ -864,9 +864,17 @@ struct ParsedStateMetadata {
 };
 
 std::expected<ParsedStateMetadata, std::string>
-read_state_metadata_in_txn(sqlite3* database) {
-    auto metadata =
-        prepare_stmt(database, "SELECT key, value FROM metadata ORDER BY key");
+read_state_metadata_in_txn(sqlite3* database,
+                           bool include_storage_manifest = false) {
+    // Keep the manifest row visible to metadata validation while avoiding
+    // reading its payload for tree, path and activity queries.
+    auto metadata = prepare_stmt(
+        database,
+        include_storage_manifest
+            ? "SELECT key, value FROM metadata ORDER BY key"
+            : "SELECT key, CASE "
+              "WHEN key = 'storage_manifest' AND value IS NOT NULL THEN '' "
+              "ELSE value END FROM metadata ORDER BY key");
     std::string generation;
     std::string commit_id;
     std::string ciphertext_id;
@@ -1022,7 +1030,8 @@ load_state(const std::filesystem::path& database_path) {
         std::optional<StoredState>{},
         [](sqlite3* database)
             -> std::expected<std::optional<StoredState>, std::string> {
-            auto meta = read_state_metadata_in_txn(database);
+            auto meta = read_state_metadata_in_txn(
+                database, /*include_storage_manifest=*/true);
             if (!meta) {
                 return std::unexpected(meta.error());
             }

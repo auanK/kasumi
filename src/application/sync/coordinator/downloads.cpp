@@ -1,10 +1,9 @@
 #include "application/concurrency.hpp"
 #include "application/progress.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
-#include "application/sync/mutation/mutation.hpp"
 #include "application/sync/mutation/detail.hpp"
 #include "application/sync/mutation/fault_test.hpp"
-#include "detail.hpp"
+#include "application/sync/mutation/mutation.hpp"
 #include "core/hasher.hpp"
 #include "core/history.hpp"
 #include "core/transaction/types.hpp"
@@ -12,11 +11,13 @@
 #include "crypto/file_crypto.hpp"
 #include "crypto/pack.hpp"
 #include "crypto/secure_memory.hpp"
+#include "detail.hpp"
 #include "platform/cancellation.hpp"
 #include "platform/path.hpp"
 #include "platform/private_storage.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <blake3.h>
 #include <cstddef>
 #include <cstdint>
@@ -648,7 +649,8 @@ detail::apply_packed_downloads(
                         job.first_op_index);
                     return;
                 }
-                for (const auto op_idx : job.op_indices) {
+                const auto install_member =
+                    [&](std::size_t op_idx) -> mutation::MutationResult {
                     const auto& op = record.plan.operations[op_idx];
                     const auto blob_hash = hash_from_hex(op.hash);
                     const auto member =
@@ -656,19 +658,18 @@ detail::apply_packed_downloads(
                                         *verified, *blob_hash)
                                   : std::nullopt;
                     if (!member) {
-                        errors[i] = mutation::detail::make_error(
+                        return std::unexpected(mutation::detail::make_error(
                             mutation::MutationErrorCode::IntegrityMismatch,
                             "blob missing from authenticated Micro-Pack: " +
                                 op.hash,
                             op.path,
-                            op_idx);
-                        return;
+                            op_idx));
                     }
                     const auto* condition =
                         op_idx < destinations.size() && destinations[op_idx]
                             ? &*destinations[op_idx]
                             : nullptr;
-                    auto applied = mutation::apply_preverified_bytes_download(
+                    return mutation::apply_preverified_bytes_download(
                         op,
                         op_idx,
                         local_root,
@@ -676,11 +677,64 @@ detail::apply_packed_downloads(
                         workspace,
                         record.progress[op_idx],
                         condition);
-                    if (!applied) {
-                        errors[i] = std::move(applied.error());
+                };
+
+                if (window.size() == 1 && concurrency > 1 &&
+                    job.op_indices.size() > 1) {
+                    // Use the worker budget for members when no other packs
+                    // can use it. Each operation owns its destination
+                    // candidate.
+                    std::atomic<bool> failed{false};
+                    std::vector<std::optional<mutation::MutationResult>>
+                        results(job.op_indices.size());
+                    application::parallel_for_indexed(
+                        job.op_indices.size(),
+                        concurrency,
+                        [&](std::size_t slot) {
+                            if (failed.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            const auto index = job.op_indices[slot];
+                            auto& result = results[slot];
+                            if (platform::cancellation::requested()) {
+                                result = std::unexpected(
+                                    mutation::detail::make_error(
+                                        mutation::MutationErrorCode::
+                                            TransportFailure,
+                                        "Micro-Pack installation cancelled",
+                                        record.plan.operations[index].path,
+                                        index));
+                            } else {
+                                result = install_member(index);
+                            }
+                            if (!result->has_value()) {
+                                failed.store(true, std::memory_order_relaxed);
+                            }
+                        });
+                    for (std::size_t slot = 0; slot < results.size(); ++slot) {
+                        auto& result = results[slot];
+                        if (!result) {
+                            continue;
+                        }
+                        if (*result) {
+                            installed[i].push_back(job.op_indices[slot]);
+                        } else if (!errors[i] ||
+                                   result->error().operation_index <
+                                       errors[i]->operation_index) {
+                            errors[i] = std::move(result->error());
+                        }
+                    }
+                    if (errors[i]) {
                         return;
                     }
-                    installed[i].push_back(op_idx);
+                } else {
+                    for (const auto op_idx : job.op_indices) {
+                        if (auto applied = install_member(op_idx); !applied) {
+                            errors[i] = std::move(applied.error());
+                            return;
+                        }
+                        installed[i].push_back(op_idx);
+                    }
                 }
                 if (meter && batch_ok) {
                     progress_add(meter->work);

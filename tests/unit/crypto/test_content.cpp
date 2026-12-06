@@ -1469,7 +1469,24 @@ TEST(CryptoPackTest, FastCdcReusesMajorityOfChunksAfterSmallMidFileEdit) {
     ASSERT_TRUE(cdc1.has_value()) << cdc1.error();
     ASSERT_TRUE(cdc2.has_value()) << cdc2.error();
     EXPECT_EQ(cdc1->file_size, file_bytes);
-    EXPECT_GT(cdc1->chunks.size(), 4U);
+    // Preserve the boundaries produced by the original byte-by-byte scan.
+    const std::vector<std::uint32_t> expected_sizes{
+        1775981,
+        1997939,
+        2230258,
+        2435390,
+        2435227,
+        2259170,
+        1997719,
+        560316,
+        1067243,
+        17973,
+    };
+    std::vector<std::uint32_t> chunk_sizes;
+    for (const auto& chunk : cdc1->chunks) {
+        chunk_sizes.push_back(chunk.size);
+    }
+    EXPECT_EQ(chunk_sizes, expected_sizes);
 
     kasumi::HashSet chunks_v1{0, kasumi::hash_key};
     for (const auto& c : cdc1->chunks) {

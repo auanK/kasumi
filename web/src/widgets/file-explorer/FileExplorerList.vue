@@ -5,6 +5,7 @@ import { buildLocalDownloadUrl, buildLocalThumbnailUrl, buildRemoteThumbnailUrl 
 import { useI18n } from '../../shared/i18n/index.js'
 import { formatBytes } from '../../shared/lib/format.js'
 import { classifyFile, formatFileTypeLabel } from '../../shared/lib/fileTypes.js'
+import { compareNames } from './fileTree.js'
 
 const { t } = useI18n()
 
@@ -113,14 +114,9 @@ const sortedRows = computed(() => {
       const sb = b.item.kind === 'file' ? Number(b.item.size || 0) : -1
       cmp = sa - sb
     } else if (sortKey.value === 'type') {
-      cmp = a.typeLabel.localeCompare(b.typeLabel, undefined, { numeric: true })
-    } else {
-      cmp = a.item.name.localeCompare(b.item.name, undefined, { numeric: true })
+      cmp = compareNames(a.typeLabel, b.typeLabel)
     }
-    if (cmp === 0) {
-      cmp = a.item.name.localeCompare(b.item.name, undefined, { numeric: true })
-    }
-    return cmp * factor
+    return (cmp || compareNames(a.item.name, b.item.name)) * factor
   })
 })
 

@@ -1,12 +1,13 @@
+#include "application/concurrency.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/observation/state.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/coordinator/detail.hpp"
 #include "application/sync/journal.hpp"
-#include "application/sync/mutation/mutation.hpp"
 #include "application/sync/mutation/batch.hpp"
 #include "application/sync/mutation/detail.hpp"
 #include "application/sync/mutation/fault_test.hpp"
+#include "application/sync/mutation/mutation.hpp"
 #include "application/sync/publication.hpp"
 #include "application/sync/reobservation.hpp"
 #include "application/use_cases/context.hpp"
@@ -2267,6 +2268,77 @@ TEST(SyncContentBatchTest,
               sync::mutation::MutationErrorCode::RemoteContentMissing);
     EXPECT_FALSE(std::filesystem::exists(workspace->root / "pack-extract"));
     EXPECT_TRUE(std::filesystem::is_empty(workspace->root / "pack-dl"));
+}
+
+TEST(SyncContentBatchTest,
+     SinglePackInstallsMembersWithSharedWorkerBudgetAndOneCheckpoint) {
+    auto fixture = make_fixture("pack-member-workers");
+    const auto source = fixture->workspace->root / "member.src";
+    kasumi::test::write_text(source, "shared");
+    const auto hash = kasumi::hasher::hash_string("shared");
+    const std::array members{
+        kasumi::crypto::pack::PackMemberSource{hash, 6, source}};
+    const auto encoded = fixture->workspace->root / "members.pack";
+    const auto pack = kasumi::crypto::pack::write_encrypted_pack(
+        members, encoded, fixture->key);
+    ASSERT_TRUE(pack) << pack.error();
+    ASSERT_TRUE(kasumi::transport::put(
+        fixture->base,
+        encoded,
+        kasumi::crypto::pack_identifier(fixture->key, pack->pack_hash)));
+    const kasumi::history::StorageManifest manifest{
+        .packed_blobs = {{hash, 6, pack->pack_hash}}};
+
+    std::vector<kasumi::Operation> operations;
+    for (const auto* path : {"one", "two", "three"}) {
+        operations.push_back({.action = kasumi::Action::Download,
+                              .path = path,
+                              .hash = kasumi::hash_hex(hash),
+                              .size = 6});
+    }
+    auto record = sync::journal::create_record(
+        0, 0, kasumi::make_sync_plan(std::move(operations), 0));
+    ASSERT_TRUE(record);
+    const auto workspace =
+        sync::coordinator::detail::create_transaction_workspace(
+            fixture->profile, record->operation_id, fixture->key);
+    ASSERT_TRUE(workspace) << workspace.error().detail;
+    ASSERT_NO_FATAL_FAILURE(
+        prepare_recovery_record(*fixture, *record, *workspace));
+    constexpr std::array<std::size_t, 3> indices{0, 1, 2};
+    const std::vector<std::optional<sync::mutation::DestinationPrecondition>>
+        destinations(indices.size());
+    std::vector<std::size_t> workers;
+    const kasumi::application::testing::ScopedWorkerSpawnHook worker_hook{
+        [&](std::size_t worker) {
+            workers.push_back(worker);
+        }};
+    std::size_t checkpoints = 0;
+    const auto downloaded = sync::coordinator::detail::apply_packed_downloads(
+        manifest,
+        indices,
+        *record,
+        fixture->local,
+        fixture->storage,
+        fixture->key,
+        *workspace,
+        destinations,
+        2,
+        [&]() -> std::expected<void, sync::coordinator::Error> {
+            ++checkpoints;
+            for (const auto index : indices) {
+                EXPECT_EQ(record->progress[index].state,
+                          kasumi::transaction::OperationState::Applied);
+            }
+            return {};
+        });
+    ASSERT_TRUE(downloaded) << downloaded.error().detail;
+    ASSERT_FALSE(*downloaded) << (*downloaded)->detail;
+    EXPECT_EQ(workers, (std::vector<std::size_t>{0, 1}));
+    EXPECT_EQ(checkpoints, 1U);
+    for (const auto& op : record->plan.operations) {
+        EXPECT_EQ(kasumi::test::read_text(fixture->local / op.path), "shared");
+    }
 }
 
 TEST(SyncContentBatchTest,

@@ -44,4 +44,30 @@ describe('line diff', () => {
       'add:d',
     ])
   })
+
+  it('preserves line numbers around an insertion between shared lines', () => {
+    expect(computeLineDiff('start\r\nend\r\nend', 'start\nnew\nend\nend')).toEqual({
+      truncated: false,
+      rows: [
+        { type: 'same', leftLine: 1, rightLine: 1, text: 'start' },
+        { type: 'add', leftLine: null, rightLine: 2, text: 'new' },
+        { type: 'same', leftLine: 2, rightLine: 3, text: 'end' },
+        { type: 'same', leftLine: 3, rightLine: 4, text: 'end' },
+      ],
+    })
+  })
+
+  it('keeps the original alignment when a suffix line also occurs earlier', () => {
+    expect(computeLineDiff('start\nold\nend', 'start\nend\nend').rows).toEqual([
+      { type: 'same', leftLine: 1, rightLine: 1, text: 'start' },
+      { type: 'del', leftLine: 2, rightLine: null, text: 'old' },
+      { type: 'same', leftLine: 3, rightLine: 2, text: 'end' },
+      { type: 'add', leftLine: null, rightLine: 3, text: 'end' },
+    ])
+  })
+
+  it('keeps the truncation limit for identical files', () => {
+    const text = Array(2501).fill('same').join('\n')
+    expect(computeLineDiff(text, text)).toMatchObject({ truncated: true })
+  })
 })

@@ -1,5 +1,7 @@
 import { normalizeSearchText } from '../../shared/lib/format.js'
 
+export const compareNames = new Intl.Collator(undefined, { numeric: true }).compare
+
 export function parentFolder(path) {
   const slash = path.lastIndexOf('/')
   return slash > 0 ? path.slice(0, slash) : ''
@@ -49,7 +51,7 @@ export function indexFileTree(entries) {
     }
   }
 
-  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })
+  const byName = (a, b) => compareNames(a.name, b.name)
   const kindOrder = (kind) => (kind === 'directory' ? 0 : 1)
   for (const { items, directories } of folders.values()) {
     directories.sort(byName)

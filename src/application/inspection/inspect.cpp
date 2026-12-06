@@ -644,26 +644,50 @@ inspect_epochs(const InspectionRequest& request,
                          RemoteEpochReport{.epoch = epoch_info(*chain, index)});
 }
 
-std::expected<RemoteContentsReport, InspectionError>
-inspect_contents(const observation::history::StorageView& observed,
-                 InspectionContext& context,
-                 InspectionOperation operation,
-                 bool audit) {
+std::expected<RemoteContentsReport, InspectionError> inspect_contents(
+    const observation::history::StorageView& observed,
+    InspectionContext& context,
+    InspectionOperation operation,
+    bool audit,
+    const std::optional<std::string>& requested_id = std::nullopt) {
     begin_progress_phase(*context.progress, Activity::Listing);
     std::map<std::string, RemoteContentInfo> inventory;
     std::map<std::string, std::set<std::string, std::less<>>> paths;
+    std::unordered_map<Hash, bool, decltype(&hash_key)> blob_matches{0,
+                                                                     hash_key};
+    std::unordered_map<Hash, bool, decltype(&hash_key)> pack_matches{0,
+                                                                     hash_key};
     const auto add_rows = [&](const Snapshot& tree,
                               const history::StorageManifest& manifest,
                               bool current) {
-        const auto record_entry = [&](const std::string& content_id,
-                                      const std::string& logical_hash,
+        const auto record_entry = [&](const Hash& hash,
                                       std::uint64_t size,
                                       std::string_view logical_path,
                                       bool is_pack) {
+            const auto derive_id = [&] {
+                return is_pack ? crypto::pack_identifier(context.key, hash)
+                               : crypto::content_identifier(context.key, hash);
+            };
+            std::string physical_id;
+            if (requested_id) {
+                // Unchanged objects recur in successive snapshots.
+                auto& matches = is_pack ? pack_matches : blob_matches;
+                auto [entry, inserted] = matches.try_emplace(hash, false);
+                if (inserted) {
+                    entry->second = derive_id() == *requested_id;
+                }
+                if (!entry->second) {
+                    return true;
+                }
+            } else {
+                physical_id = derive_id();
+            }
+            const auto& content_id = requested_id ? *requested_id : physical_id;
+            auto logical_hash = hash_hex(hash);
             auto& content = inventory[content_id];
             if (content.content_id.empty()) {
                 content.content_id = content_id;
-                content.logical_hash = logical_hash;
+                content.logical_hash = std::move(logical_hash);
                 content.size = size;
                 content.referenced = true;
                 content.micro_pack = is_pack;
@@ -688,33 +712,19 @@ inspect_contents(const observation::history::StorageView& observed,
             }
             if (const auto* packed =
                     history::find_packed_blob(manifest, row.hash)) {
-                if (!record_entry(
-                        crypto::pack_identifier(context.key, packed->pack_hash),
-                        hash_hex(packed->pack_hash),
-                        0,
-                        row.path,
-                        true)) {
+                if (!record_entry(packed->pack_hash, 0, row.path, true)) {
                     return false;
                 }
             } else if (const auto* chunked =
                            history::find_chunked_file(manifest, row.hash)) {
                 for (const auto& chunk : chunked->chunks) {
                     if (!record_entry(
-                            crypto::content_identifier(context.key, chunk.hash),
-                            hash_hex(chunk.hash),
-                            chunk.size,
-                            row.path,
-                            false)) {
+                            chunk.hash, chunk.size, row.path, false)) {
                         return false;
                     }
                 }
             } else {
-                if (!record_entry(
-                        crypto::content_identifier(context.key, row.hash),
-                        hash_hex(row.hash),
-                        row.size,
-                        row.path,
-                        false)) {
+                if (!record_entry(row.hash, row.size, row.path, false)) {
                     return false;
                 }
             }
@@ -730,10 +740,20 @@ inspect_contents(const observation::history::StorageView& observed,
                             "history has inconsistent content metadata");
         }
     }
-    for (const auto& content_id : observed.content_object_identifiers) {
+    const auto mark_present = [&](const std::string& content_id) {
         auto& content = inventory[content_id];
         content.content_id = content_id;
         content.physically_present = true;
+    };
+    if (requested_id) {
+        if (std::ranges::find(observed.physical_identifiers, *requested_id) !=
+            observed.physical_identifiers.end()) {
+            mark_present(*requested_id);
+        }
+    } else {
+        for (const auto& content_id : observed.content_object_identifiers) {
+            mark_present(content_id);
+        }
     }
 
     if (audit) {
@@ -1388,9 +1408,11 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
         return inspect_physical(context, input.request);
     }
 
-    const bool audit_content_objects =
-        operation == Op::RemoteSummary || operation == Op::RemoteContents ||
-        operation == Op::RemoteContentsAudit || operation == Op::RemoteContent;
+    const bool audit_content_objects = operation == Op::RemoteSummary ||
+                                       operation == Op::RemoteContents ||
+                                       operation == Op::RemoteContentsAudit;
+    const bool full_physical_inventory =
+        audit_content_objects || operation == Op::RemoteContent;
     const bool need_complete_history =
         requires_complete_history(operation) ||
         ((operation == Op::RemoteTree || operation == Op::RemoteStat ||
@@ -1409,7 +1431,7 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
             : (context.hints.frontier ? &*context.hints.frontier : nullptr),
         context.hints.trusted_marker_identifiers,
         need_complete_history,
-        audit_content_objects,
+        full_physical_inventory,
         active_commit_cache.ptr);
     if (!observed) {
         return obs_fail(operation, "failed to observe remote history");
@@ -1420,24 +1442,25 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
     if (operation == Op::RemoteContents ||
         operation == Op::RemoteContentsAudit ||
         operation == Op::RemoteContent) {
-        auto contents = inspect_contents(*observed,
-                                         context,
-                                         operation,
-                                         operation == Op::RemoteContentsAudit);
+        auto contents = inspect_contents(
+            *observed,
+            context,
+            operation,
+            operation == Op::RemoteContentsAudit,
+            operation == Op::RemoteContent ? req.content_id : std::nullopt);
         if (!contents || operation != Op::RemoteContent) {
             return make_response(operation, std::move(contents));
         }
-        const auto selected = std::ranges::find(contents->contents,
-                                                *input.request.content_id,
-                                                &RemoteContentInfo::content_id);
-        if (selected == contents->contents.end()) {
+        if (contents->contents.empty()) {
             return fail(
                 operation,
                 InspectionErrorCode::RemoteContentNotFound,
                 "requested content ID does not exist in remote inventory");
         }
         return make_response(
-            operation, RemoteContentReport{.content = std::move(*selected)});
+            operation,
+            RemoteContentReport{.content =
+                                    std::move(contents->contents.front())});
     }
 
     if (operation == Op::RemoteSummary) {
