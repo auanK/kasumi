@@ -30,6 +30,8 @@ namespace kasumi::transport::rclone_detail {
 namespace {
 
 constexpr std::size_t maximum_response_size = 64 * 1024;
+constexpr auto default_connection_timeout = std::chrono::seconds{1};
+constexpr auto startup_connection_timeout = std::chrono::milliseconds{15};
 constexpr auto default_read_timeout = std::chrono::seconds{5};
 constexpr auto read_retry_delay = std::chrono::milliseconds{75};
 constexpr auto rate_limit_base_delay = std::chrono::milliseconds{250};
@@ -76,15 +78,16 @@ std::chrono::milliseconds artificial_latency() noexcept {
 
 using detail::make_error;
 
-std::expected<std::string, Error>
-post_rc_impl(State& state,
-             std::string_view endpoint,
-             std::string_view request_body,
-             std::size_t response_limit,
-             std::chrono::milliseconds read_timeout,
-             int attempt,
-             int attempts,
-             bool honour_cancellation = true);
+std::expected<std::string, Error> post_rc_impl(
+    State& state,
+    std::string_view endpoint,
+    std::string_view request_body,
+    std::size_t response_limit,
+    std::chrono::milliseconds read_timeout,
+    int attempt,
+    int attempts,
+    bool honour_cancellation = true,
+    std::chrono::milliseconds connection_timeout = default_connection_timeout);
 
 Error with_request_context(const State& state,
                            Error error,
@@ -247,7 +250,6 @@ std::unique_ptr<httplib::Client> acquire_client(State& state,
     }
     auto client = std::make_unique<httplib::Client>("127.0.0.1", state.port);
     client->set_basic_auth(state.username, state.password);
-    client->set_connection_timeout(std::chrono::seconds(1));
     client->set_write_timeout(std::chrono::seconds(5));
     client->set_follow_location(false);
     client->set_keep_alive(true);
@@ -307,7 +309,8 @@ post_rc_impl(State& state,
              std::chrono::milliseconds read_timeout,
              int attempt,
              int attempts,
-             bool honour_cancellation) {
+             bool honour_cancellation,
+             std::chrono::milliseconds connection_timeout) {
     if (path_suffix.empty() || path_suffix.front() == '/' ||
         path_suffix.find("..") != std::string_view::npos ||
         path_suffix.find_first_of("?#") != std::string_view::npos) {
@@ -317,6 +320,7 @@ post_rc_impl(State& state,
     const std::string path = state.base_url + "/" + std::string{path_suffix};
     auto& runtime = ensure_rc_runtime(state);
     auto client = acquire_client(state, runtime);
+    client->set_connection_timeout(connection_timeout);
     client->set_read_timeout(read_timeout);
     std::this_thread::sleep_for(artificial_latency());
     const auto started = std::chrono::steady_clock::now();
@@ -454,18 +458,46 @@ bool transient_read_failure(const Error& error) noexcept {
              is_rate_limit_detail(error.message)));
 }
 
+std::expected<std::string, Error>
+post_rc_once(State& state,
+             std::string_view endpoint,
+             std::string_view request_body,
+             std::size_t response_limit,
+             std::chrono::milliseconds read_timeout,
+             bool honour_cancellation,
+             std::chrono::milliseconds connection_timeout) {
+    const auto started = std::chrono::steady_clock::now();
+    auto result = post_rc_impl(state,
+                               endpoint,
+                               request_body,
+                               response_limit,
+                               read_timeout,
+                               1,
+                               1,
+                               honour_cancellation,
+                               connection_timeout);
+    if (!result) {
+        return std::unexpected(with_request_context(
+            state, std::move(result.error()), endpoint, started, 1, 1));
+    }
+    return result;
+}
+
 std::expected<void, Error>
 validate_rc_handshake(State& state, int child_pid, bool allow_retry = false) {
-    const auto response = allow_retry ? post_rc_read_only(state,
-                                                          "core/pid",
-                                                          "{}",
-                                                          maximum_response_size,
-                                                          default_read_timeout)
-                                      : post_rc(state,
-                                                "core/pid",
-                                                "{}",
-                                                maximum_response_size,
-                                                default_read_timeout);
+    const auto response = allow_retry
+                              ? post_rc_read_only(state,
+                                                  "core/pid",
+                                                  "{}",
+                                                  maximum_response_size,
+                                                  default_read_timeout)
+                              : post_rc_once(state,
+                                             "core/pid",
+                                             "{}",
+                                             maximum_response_size,
+                                             default_read_timeout,
+                                             true,
+                                             startup_connection_timeout);
     if (!response) {
         return std::unexpected(response.error());
     }
@@ -489,8 +521,9 @@ validate_rc_handshake(State& state, int child_pid, bool allow_retry = false) {
 }
 
 std::expected<void, Error> wait_for_rc_readiness(State& state, int child_pid) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto retry_delay = 5ms;
     while (std::chrono::steady_clock::now() < deadline) {
         if (child_process_exited(state)) {
             return std::unexpected(
@@ -506,7 +539,11 @@ std::expected<void, Error> wait_for_rc_readiness(State& state, int child_pid) {
             handshake.error().code == ErrorCode::Cancelled) {
             return std::unexpected(handshake.error());
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(75));
+        // Bound an early connection attempt even if the OS retries the
+        // connection before rclone starts listening.
+        std::this_thread::sleep_until(
+            std::min(deadline, std::chrono::steady_clock::now() + retry_delay));
+        retry_delay = std::min(retry_delay * 2, 75ms);
     }
     return std::unexpected(make_error(
         ErrorCode::Timeout, "timed out waiting for rclone readiness"));
@@ -521,20 +558,13 @@ post_rc(State& state,
         std::size_t response_limit,
         std::chrono::milliseconds read_timeout,
         bool honour_cancellation) {
-    const auto started = std::chrono::steady_clock::now();
-    auto result = post_rc_impl(state,
-                               endpoint,
-                               request_body,
-                               response_limit,
-                               read_timeout,
-                               1,
-                               1,
-                               honour_cancellation);
-    if (!result) {
-        return std::unexpected(with_request_context(
-            state, std::move(result.error()), endpoint, started, 1, 1));
-    }
-    return result;
+    return post_rc_once(state,
+                        endpoint,
+                        request_body,
+                        response_limit,
+                        read_timeout,
+                        honour_cancellation,
+                        default_connection_timeout);
 }
 
 std::expected<std::string, Error>

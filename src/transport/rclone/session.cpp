@@ -1,5 +1,6 @@
 #include "detail.hpp"
 #include "platform/path.hpp"
+#include "platform/perf_trace.hpp"
 #include "platform/random.hpp"
 
 #if defined(_WIN32)
@@ -719,12 +720,16 @@ std::expected<void, Error> prepare_attempt(State& state) {
     state.username = *username;
     state.password = *password;
     state.base_url = "/kasumi-" + *base_id;
+    const auto process_trace = platform::perf_trace::begin();
     const auto started = start_process(state);
+    platform::perf_trace::finish("rclone/process-start", process_trace);
     if (!started) {
         return std::unexpected(started.error());
     }
     state.child_pid = *started;
+    const auto readiness_trace = platform::perf_trace::begin();
     const auto connected = establish_rc_connection(state, *started);
+    platform::perf_trace::finish("rclone/readiness", readiness_trace);
     if (!connected) {
         return std::unexpected(connected.error());
     }

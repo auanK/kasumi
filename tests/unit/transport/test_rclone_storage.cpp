@@ -2844,7 +2844,13 @@ TEST(RcloneRcClientTest, RejectsUnsupportedRcloneVersionDuringHandshake) {
 
 TEST(RcloneRcClientTest, AcceptsSupportedRcloneVersionDuringHandshake) {
     RcServerState remote;
-    remote.server.Post("/rc/core/pid", [](const auto&, auto& response) {
+    std::atomic<int> attempts{0};
+    remote.server.Post("/rc/core/pid", [&](const auto&, auto& response) {
+        if (++attempts == 1) {
+            response.status = 503;
+            response.set_content(R"({"error":"starting"})", "application/json");
+            return;
+        }
         response.set_content(R"({"pid":4242})", "application/json");
     });
     remote.server.Post("/rc/core/version", [](const auto&, auto& response) {
@@ -2861,6 +2867,7 @@ TEST(RcloneRcClientTest, AcceptsSupportedRcloneVersionDuringHandshake) {
 
     ASSERT_TRUE(accepted.has_value()) << accepted.error().message;
     EXPECT_TRUE(remote.client.ready);
+    EXPECT_EQ(attempts.load(), 2);
 }
 
 TEST(RcloneSessionTest, ProbeReportsMissingRcloneWhenPathIsEmpty) {
