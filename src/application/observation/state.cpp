@@ -281,6 +281,7 @@ bool warm_session_db_matches(
 void refresh_warm_session_db_stamp(
     LocalObservationSession& session,
     const std::filesystem::path& database_path) noexcept {
+    session.accepted_frontier.reset();
     try {
         session.database_path = database_path;
         session.main_db_stamp = read_database_stamp(database_path);

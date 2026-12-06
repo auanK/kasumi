@@ -13,6 +13,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,6 +35,11 @@ struct DatabaseMetadataStamp {
     bool operator==(const DatabaseMetadataStamp&) const noexcept = default;
 };
 
+struct AcceptedFrontier {
+    history_storage::HeadReference head;
+    std::optional<history_storage::epoch::Reference> epoch;
+};
+
 // State reused across local observations.
 struct LocalObservationSession {
     // Database persisting reusable hash metadata.
@@ -49,6 +55,8 @@ struct LocalObservationSession {
     DatabaseMetadataStamp main_db_stamp{};
     DatabaseMetadataStamp wal_stamp{};
     DatabaseMetadataStamp journal_stamp{};
+    // Validated against the main database and sidecar stamps above.
+    std::optional<AcceptedFrontier> accepted_frontier;
 };
 
 bool warm_session_db_matches(

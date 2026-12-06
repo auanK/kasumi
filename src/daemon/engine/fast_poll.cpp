@@ -124,6 +124,7 @@ FastPollReport try_fast_remote_noop_poll(
 
     if (!observation::warm_session_db_matches(warm_observation,
                                               active_runtime.database_path)) {
+        warm_observation.accepted_frontier.reset();
         return {.verdict = FastPollVerdict::FullSyncRequired,
                 .reason = "local database modified externally"};
     }
@@ -132,37 +133,51 @@ FastPollReport try_fast_remote_noop_poll(
                 .reason = "pending transaction journal"};
     }
     if (!state_storage::validate(active_runtime.database_path)) {
+        warm_observation.accepted_frontier.reset();
         return {.verdict = FastPollVerdict::FullSyncRequired,
                 .reason = "database validation failed"};
     }
-    const auto persisted =
-        state_storage::load_state(active_runtime.database_path);
-    if (!persisted || !persisted->has_value()) {
-        return {.verdict = FastPollVerdict::FullSyncRequired,
-                .reason = "no accepted local commit yet"};
-    }
-    // validate() may open READWRITE to clear stale WAL recovery state on a
-    // quiescent DB; refresh our warm DB stamp under the profile lock so the
-    // next fast poll does not mistake our own read for external modification.
-    observation::refresh_warm_session_db_stamp(warm_observation,
-                                               active_runtime.database_path);
-    const auto& state = **persisted;
-    if (state.commit_id.empty() || state.ciphertext_id.empty() ||
-        !state.pending_materializations.empty()) {
-        return {.verdict = FastPollVerdict::FullSyncRequired,
-                .reason = "incomplete local accepted state"};
-    }
+    if (!warm_observation.accepted_frontier ||
+        !observation::warm_session_db_matches(warm_observation,
+                                              active_runtime.database_path)) {
+        // validate() may recover a stale WAL. Take a new stamp before reading
+        // the state, then cache the frontier only if that state stayed stable.
+        observation::refresh_warm_session_db_stamp(
+            warm_observation, active_runtime.database_path);
+        auto persisted =
+            state_storage::load_state(active_runtime.database_path);
+        if (!persisted || !persisted->has_value()) {
+            return {.verdict = FastPollVerdict::FullSyncRequired,
+                    .reason = "no accepted local commit yet"};
+        }
+        auto& state = **persisted;
+        if (state.commit_id.empty() || state.ciphertext_id.empty() ||
+            !state.pending_materializations.empty()) {
+            return {.verdict = FastPollVerdict::FullSyncRequired,
+                    .reason = "incomplete local accepted state"};
+        }
+        if (!observation::warm_session_db_matches(
+                warm_observation, active_runtime.database_path)) {
+            return {.verdict = FastPollVerdict::FullSyncRequired,
+                    .reason = "local database changed during state read"};
+        }
 
-    std::optional<history_storage::epoch::Reference> accepted_epoch;
-    if (!state.epoch_id.empty()) {
-        accepted_epoch = history_storage::epoch::Reference{
-            .sequence = state.epoch_sequence, .epoch_id = state.epoch_id};
+        observation::AcceptedFrontier frontier{
+            .head = {.commit_id = std::move(state.commit_id),
+                     .ciphertext_id = std::move(state.ciphertext_id)}};
+        if (!state.epoch_id.empty()) {
+            frontier.epoch = history_storage::epoch::Reference{
+                .sequence = state.epoch_sequence,
+                .epoch_id = std::move(state.epoch_id)};
+        }
+        warm_observation.accepted_frontier = std::move(frontier);
     }
+    const auto& frontier = *warm_observation.accepted_frontier;
     auto comparison = history_storage::compare_remote_frontier(
         borrowed_transport,
         history_storage::derive_remote_layout(master_key),
-        {.commit_id = state.commit_id, .ciphertext_id = state.ciphertext_id},
-        accepted_epoch);
+        frontier.head,
+        frontier.epoch);
     if (!comparison) {
         return {.verdict = FastPollVerdict::FullSyncRequired,
                 .reason = std::move(comparison.error().detail),

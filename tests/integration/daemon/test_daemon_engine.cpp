@@ -1417,6 +1417,30 @@ TEST(DaemonEngineTest,
     EXPECT_EQ(fast_ok.verdict, dd::FastPollVerdict::NoChanges)
         << fast_ok.reason;
     EXPECT_FALSE(fast_ok.config_changed);
+    ASSERT_TRUE(warm_obs.accepted_frontier.has_value());
+    EXPECT_EQ(warm_obs.accepted_frontier->head.commit_id, heads_a0.front());
+
+    const auto repeat_poll = [&] {
+        return dd::try_fast_remote_noop_poll(env,
+                                             "bindtest",
+                                             *runtime_a,
+                                             *borrowed_a,
+                                             binding_a,
+                                             *key_bytes,
+                                             warm_obs,
+                                             false,
+                                             {});
+    };
+    EXPECT_EQ(repeat_poll().verdict, dd::FastPollVerdict::NoChanges);
+
+    const auto db_stamp =
+        std::filesystem::last_write_time(runtime_a->database_path);
+    std::filesystem::last_write_time(runtime_a->database_path,
+                                     db_stamp - std::chrono::seconds{10});
+    const auto fast_modified = repeat_poll();
+    EXPECT_EQ(fast_modified.verdict, dd::FastPollVerdict::FullSyncRequired);
+    EXPECT_EQ(fast_modified.reason, "local database modified externally");
+    EXPECT_FALSE(warm_obs.accepted_frontier.has_value());
 
     // Edit profile from A to B while worker still holds borrowed_a / binding_a.
     profile.remote_dir = kasumi::platform::path::to_utf8(remote_b);
