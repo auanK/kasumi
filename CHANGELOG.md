@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-06
+
+### Changed
+
+- Remote restores download and authenticate independent objects in parallel and stage only the requested members of each Micro-Pack.
+- Synchronization installs members of a single Micro-Pack in parallel, calculates FastCDC boundaries faster, and validates snapshot paths in canonical order.
+- The daemon reuses the validated local frontier across idle polls while the database and its sidecars are unchanged. Metadata-only SQLite queries skip the storage manifest payload.
+- Cold rclone sessions use shorter connection attempts while the RC listener starts.
+- Single-object remote inspection builds only the requested report. The Web UI reuses its file-sort collator and skips shared lines in text diffs when their alignment can be preserved.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
@@ -42,5 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automation and diagnostics tooling: live terminal progress (speeds, ETA, stages), `--quiet`, `--lang en|pt-BR`, `--json`, timestamped `--log-file` (plain text and NDJSON), `kasumi diagnostics`, and shell completions (`bash`, `zsh`, `fish`, `powershell`).
 - Native Windows x86_64 (`.msi`, `.zip`) and Linux x86_64 (`.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`) packages with `SHA256SUMS.txt` and GitHub build provenance attestations (`GPL-3.0-only`).
 
+[0.2.1]: https://github.com/auanK/kasumi/releases/tag/v0.2.1
 [0.2.0]: https://github.com/auanK/kasumi/releases/tag/v0.2.0
 [0.1.0]: https://github.com/auanK/kasumi/releases/tag/v0.1.0
