@@ -10,6 +10,7 @@
 #include "platform/path.hpp"
 #include "platform/private_storage.hpp"
 #include "platform/profile_lock.hpp"
+#include "platform/system_tray.hpp"
 #include "runtime/paths.hpp"
 #include "runtime/profile.hpp"
 #include "runtime/resolver.hpp"
@@ -252,6 +253,17 @@ build_offline_status_report(const ExecutionEnvironment& env,
     if (const auto autostart = platform::query_user_autostart()) {
         report.autostart = to_app_autostart(*autostart);
     }
+    {
+        const auto sup = platform::query_system_tray_support();
+        const auto tray_cfg = read_daemon_tray_config(env);
+        report.tray = DaemonTrayStatus{
+            .supported = sup.supported,
+            .enabled = tray_cfg ? tray_cfg->enabled : true,
+            .active = false,
+            .method = sup.method,
+            .detail = sup.detail,
+        };
+    }
     if (const auto profs = list_profiles(env)) {
         for (const auto& p : *profs) {
             if (profile_name && p.name != *profile_name) {
@@ -480,6 +492,26 @@ query_daemon_status(const ExecutionEnvironment& environment,
                 .location = a.value("location", std::string{}),
                 .command = a.value("command", std::string{}),
                 .detail = a.value("detail", std::string{}),
+            };
+        }
+        if (doc.contains("tray") && doc["tray"].is_object()) {
+            const auto& t = doc["tray"];
+            report.tray = DaemonTrayStatus{
+                .supported = t.value("supported", false),
+                .enabled = t.value("enabled", true),
+                .active = t.value("active", false),
+                .method = t.value("method", std::string{}),
+                .detail = t.value("detail", std::string{}),
+            };
+        } else {
+            const auto sup = platform::query_system_tray_support();
+            const auto tray_cfg = read_daemon_tray_config(normalized);
+            report.tray = DaemonTrayStatus{
+                .supported = sup.supported,
+                .enabled = tray_cfg ? tray_cfg->enabled : true,
+                .active = false,
+                .method = sup.method,
+                .detail = sup.detail,
             };
         }
         if (doc.contains("profiles") && doc["profiles"].is_array()) {
@@ -913,7 +945,8 @@ reload_running_daemon(const ExecutionEnvironment& environment) {
 
 std::expected<DaemonStatusReport, DaemonError>
 spawn_background_daemon(const ExecutionEnvironment& environment,
-                        const std::optional<std::filesystem::path>& log_file) {
+                        const std::optional<std::filesystem::path>& log_file,
+                        bool no_tray) {
     const auto normalized = normalize_env(environment);
     if (is_daemon_running(normalized)) {
         return std::unexpected(DaemonError{
@@ -947,6 +980,9 @@ spawn_background_daemon(const ExecutionEnvironment& environment,
 
 #if defined(_WIN32)
     std::wstring cmd = quote_windows_cli_arg(exe->wstring()) + L" daemon run";
+    if (no_tray) {
+        cmd += L" --no-tray";
+    }
     if (log_file && !log_file->empty()) {
         cmd += L" --log-file " + quote_windows_cli_arg(log_file->wstring());
     }
@@ -1107,6 +1143,9 @@ spawn_background_daemon(const ExecutionEnvironment& environment,
             const_cast<char*>("daemon"),
             const_cast<char*>("run"),
         };
+        if (no_tray) {
+            argv.push_back(const_cast<char*>("--no-tray"));
+        }
         if (log_file && !log_file->empty()) {
             log_utf8 = platform::path::to_utf8(*log_file);
             argv.push_back(const_cast<char*>("--log-file"));
@@ -1220,6 +1259,82 @@ std::expected<DaemonAutostartStatus, DaemonError> query_daemon_autostart() {
         });
     }
     return to_app_autostart(*queried);
+}
+
+std::expected<DaemonTrayStatus, DaemonError>
+query_daemon_tray(const ExecutionEnvironment& environment) {
+    const auto normalized = normalize_env(environment);
+    if (is_daemon_running(normalized)) {
+        const auto st = query_daemon_status(normalized);
+        if (!st) {
+            return std::unexpected(st.error());
+        }
+        return st->tray;
+    }
+    const auto cfg = read_daemon_tray_config(normalized);
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    const auto sup = platform::query_system_tray_support();
+    return DaemonTrayStatus{
+        .supported = sup.supported,
+        .enabled = cfg->enabled,
+        .active = false,
+        .method = sup.method,
+        .detail = sup.detail,
+    };
+}
+
+std::expected<DaemonTrayStatus, DaemonError>
+set_daemon_tray_enabled(const ExecutionEnvironment& environment, bool enabled) {
+    const auto normalized = normalize_env(environment);
+    if (is_daemon_running(normalized)) {
+        auto conn = open_ipc_client(normalized);
+        if (!conn) {
+            return std::unexpected(conn.error());
+        }
+        const auto res = conn->client.Post(
+            "/v1/tray",
+            nlohmann::json{{"enabled", enabled}}.dump(),
+            "application/json");
+        if (!res) {
+            return std::unexpected(DaemonError{
+                .code = DaemonErrorCode::IpcFailure,
+                .detail = "failed to update daemon tray setting",
+            });
+        }
+        if (res->status != 200) {
+            return std::unexpected(parse_ipc_http_error(res->status, res->body));
+        }
+        try {
+            const auto doc = nlohmann::json::parse(res->body);
+            return DaemonTrayStatus{
+                .supported = doc.value("supported", false),
+                .enabled = doc.value("enabled", enabled),
+                .active = doc.value("active", false),
+                .method = doc.value("method", std::string{}),
+                .detail = doc.value("detail", std::string{}),
+            };
+        } catch (const std::exception&) {
+            return std::unexpected(DaemonError{
+                .code = DaemonErrorCode::IpcFailure,
+                .detail = "invalid tray response from daemon",
+            });
+        }
+    }
+    const auto saved =
+        write_daemon_tray_config(normalized, DaemonTrayConfig{.enabled = enabled});
+    if (!saved) {
+        return std::unexpected(saved.error());
+    }
+    const auto sup = platform::query_system_tray_support();
+    return DaemonTrayStatus{
+        .supported = sup.supported,
+        .enabled = saved->enabled,
+        .active = false,
+        .method = sup.method,
+        .detail = sup.detail,
+    };
 }
 
 } // namespace kasumi::application

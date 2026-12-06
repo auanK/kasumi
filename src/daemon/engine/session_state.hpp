@@ -203,6 +203,11 @@ struct DaemonSessionState {
     bool has_config_stamp = false;
     std::mutex autostart_mutex;
     DaemonAutostartStatus cached_autostart{};
+    std::mutex tray_mutex;
+    DaemonTrayStatus cached_tray{};
+    std::function<DaemonTrayStatus(bool)> apply_tray_enabled_hook{};
+    std::function<void()> refresh_tray_hook{};
+    std::function<void()> on_stop_requested_hook{};
 
     std::uint64_t next_event_seq = 1;
     std::deque<DaemonEvent> event_ring;

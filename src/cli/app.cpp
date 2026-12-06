@@ -16,6 +16,7 @@
 #include "crypto/secure_memory.hpp"
 #include "platform/cancellation.hpp"
 #include "platform/path.hpp"
+#include "platform/system_tray.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,7 +44,6 @@
 #include <atomic>
 // clang-format off
 #include <windows.h>
-#include <shellapi.h>
 // clang-format on
 #else
 #include <signal.h>
@@ -275,11 +275,12 @@ int run(int argc, char* argv[]) {
     const bool is_daemon_sub =
         cmd == "daemon" && sanitized.size() > 2 && !sanitized[2].empty() &&
         sanitized[2].front() != '-' &&
-        !(sanitized[2] == "autostart" && sanitized.size() < 4);
+        !((sanitized[2] == "autostart" || sanitized[2] == "tray") &&
+          sanitized.size() < 4);
     const bool is_daemon_profile_arg =
         is_daemon_sub && sanitized.size() > 3 && !sanitized[3].empty() &&
         sanitized[3].front() != '-' && sanitized[2] != "autostart" &&
-        sanitized[2] != "run";
+        sanitized[2] != "tray" && sanitized[2] != "run";
     const bool supports_daemon_full =
         is_daemon_sub && (sanitized[2] == "status" || sanitized[2] == "logs");
     const bool supports_command_full =
@@ -509,10 +510,11 @@ int run(int argc, char* argv[]) {
 
     std::string log_command_storage;
     if (is_daemon_sub) {
-        if (sanitized[2] == "autostart" && sanitized.size() > 3 &&
-            !sanitized[3].empty() && sanitized[3].front() != '-') {
+        if ((sanitized[2] == "autostart" || sanitized[2] == "tray") &&
+            sanitized.size() > 3 && !sanitized[3].empty() &&
+            sanitized[3].front() != '-') {
             log_command_storage =
-                std::format("daemon autostart {}", sanitized[3]);
+                std::format("daemon {} {}", sanitized[2], sanitized[3]);
         } else {
             log_command_storage = std::format("daemon {}", sanitized[2]);
         }
@@ -844,19 +846,7 @@ int run(int argc, char* argv[]) {
             }
         }
         if (!web_inv->no_open) {
-#ifdef _WIN32
-            ShellExecuteA(
-                nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-#else
-            const pid_t child = ::fork();
-            if (child == 0) {
-                ::execlp("xdg-open",
-                         "xdg-open",
-                         url.c_str(),
-                         static_cast<char*>(nullptr));
-                ::_exit(127);
-            }
-#endif
+            static_cast<void>(platform::open_desktop_url(url));
         }
         return 0;
     }
@@ -1054,8 +1044,8 @@ int run(int argc, char* argv[]) {
                 print_ok_line(i18n::tr(i18n::Key::DaemonAlreadyRunning));
             }
         } else {
-            const auto bg =
-                application::spawn_background_daemon(environment, log_file);
+            const auto bg = application::spawn_background_daemon(
+                environment, log_file, start_inv->no_tray);
             if (!bg) {
                 if (json) {
                     return present_json_daemon_error(
@@ -1293,6 +1283,12 @@ int run(int argc, char* argv[]) {
                     return "daemon autostart uninstall";
                 case DaemonAction::AutostartStatus:
                     return "daemon autostart status";
+                case DaemonAction::TrayEnable:
+                    return "daemon tray enable";
+                case DaemonAction::TrayDisable:
+                    return "daemon tray disable";
+                case DaemonAction::TrayStatus:
+                    return "daemon tray status";
             }
             return "daemon";
         };
@@ -1337,7 +1333,7 @@ int run(int argc, char* argv[]) {
             case DaemonAction::Run: {
                 if (daemon_inv->background) {
                     const auto bg = application::spawn_background_daemon(
-                        environment, log_file);
+                        environment, log_file, daemon_inv->no_tray);
                     if (!bg) {
                         return fail_daemon(bg.error());
                     }
@@ -1360,6 +1356,7 @@ int run(int argc, char* argv[]) {
                         finish(0));
                 }
                 application::DaemonOptions opts;
+                opts.enable_tray = !daemon_inv->no_tray;
                 std::mutex event_mu;
                 opts.on_event = [&](const application::DaemonEvent& ev) {
                     std::lock_guard lock(event_mu);
@@ -1624,6 +1621,41 @@ int run(int argc, char* argv[]) {
                     print_ok_line(
                         i18n::format(i18n::Key::DaemonAutostartUninstalled,
                                      sanitize_terminal_text(res->method)));
+                    code = finish(0);
+                } else {
+                    code = finish(present(*res, quiet));
+                }
+                return log_text_entry({.status = "OK",
+                                       .command = cmd_str,
+                                       .profile = "",
+                                       .summary = format_compact_summary(*res),
+                                       .duration = elapsed()},
+                                      code);
+            }
+            case DaemonAction::TrayEnable:
+            case DaemonAction::TrayDisable:
+            case DaemonAction::TrayStatus: {
+                const auto res =
+                    daemon_inv->action == DaemonAction::TrayEnable
+                        ? application::set_daemon_tray_enabled(environment, true)
+                    : daemon_inv->action == DaemonAction::TrayDisable
+                        ? application::set_daemon_tray_enabled(environment, false)
+                        : application::query_daemon_tray(environment);
+                if (!res) {
+                    return fail_daemon(res.error());
+                }
+                if (json) {
+                    return present_json_daemon_tray(cmd_str, *res, elapsed());
+                }
+                int code = 0;
+                if (daemon_inv->action == DaemonAction::TrayEnable && !quiet) {
+                    print_ok_line(i18n::format(
+                        i18n::Key::DaemonTrayEnabled,
+                        sanitize_terminal_text(res->method)));
+                    code = finish(0);
+                } else if (daemon_inv->action == DaemonAction::TrayDisable &&
+                           !quiet) {
+                    print_ok_line(i18n::tr(i18n::Key::DaemonTrayDisabled));
                     code = finish(0);
                 } else {
                     code = finish(present(*res, quiet));

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   updateWebConfig: vi.fn(),
   reloadDaemonConfig: vi.fn(),
   setAutostart: vi.fn(),
+  setTrayEnabled: vi.fn(),
   stopDaemon: vi.fn(),
   daemonState: null,
 }))
@@ -20,6 +21,7 @@ vi.mock('../entities/daemon/daemon.js', () => ({
   updateWebConfig: mocks.updateWebConfig,
   reloadDaemonConfig: mocks.reloadDaemonConfig,
   setAutostart: mocks.setAutostart,
+  setTrayEnabled: mocks.setTrayEnabled,
   stopDaemon: mocks.stopDaemon,
 }))
 
@@ -34,6 +36,13 @@ vi.mock('../entities/daemon/useDaemonStream.js', async () => {
       web_port: 3137,
       secure_pages_locked: true,
       autostart: { supported: true, installed: false },
+      tray: {
+        supported: true,
+        enabled: true,
+        active: true,
+        method: 'windows-shell-notify-icon',
+        detail: 'Windows notification area',
+      },
     },
     liveUptimeSeconds: 68,
     logs: [],
@@ -189,6 +198,42 @@ describe('Diagnostics report mapping and ServicePanel device info', () => {
       state.daemonInstance = 'first'
       state.daemonStatus = firstStatus
       state.streamState = 'connected'
+    }
+  })
+
+  it('renders System tray card enabled by default and toggles via setTrayEnabled', async () => {
+    mocks.fetchWebConfig.mockResolvedValue({
+      bind: '127.0.0.1',
+      port: 3137,
+      active_port: 3137,
+      allowed_hosts: [],
+      skip_host_check: false,
+    })
+    mocks.setTrayEnabled.mockResolvedValue({
+      supported: true,
+      enabled: false,
+      active: false,
+      method: 'windows-shell-notify-icon',
+      detail: 'Windows notification area',
+    })
+
+    const wrapper = mount(SystemDaemonTab, {
+      global: { stubs: { Teleport: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('[data-testid="system-tray-card"]')
+      expect(card.text()).toContain('Enabled')
+      const toggle = wrapper.get('[data-testid="system-tray-toggle"]')
+      expect(toggle.text()).toContain('Disable')
+
+      await toggle.trigger('click')
+      await flushPromises()
+
+      expect(mocks.setTrayEnabled).toHaveBeenCalledWith(false)
+      expect(mocks.daemonState.refreshStatus).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
     }
   })
 })

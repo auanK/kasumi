@@ -340,7 +340,8 @@ reload_running_daemon(const ExecutionEnvironment&) {
 }
 std::expected<DaemonStatusReport, DaemonError>
 spawn_background_daemon(const ExecutionEnvironment&,
-                        const std::optional<std::filesystem::path>&) {
+                        const std::optional<std::filesystem::path>&,
+                        bool) {
     return DaemonStatusReport{};
 }
 std::expected<DaemonAutostartStatus, DaemonError> install_daemon_autostart() {
@@ -351,6 +352,14 @@ std::expected<DaemonAutostartStatus, DaemonError> uninstall_daemon_autostart() {
 }
 std::expected<DaemonAutostartStatus, DaemonError> query_daemon_autostart() {
     return DaemonAutostartStatus{};
+}
+std::expected<DaemonTrayStatus, DaemonError>
+query_daemon_tray(const ExecutionEnvironment&) {
+    return DaemonTrayStatus{};
+}
+std::expected<DaemonTrayStatus, DaemonError>
+set_daemon_tray_enabled(const ExecutionEnvironment&, bool enabled) {
+    return DaemonTrayStatus{.enabled = enabled};
 }
 
 } // namespace kasumi::application

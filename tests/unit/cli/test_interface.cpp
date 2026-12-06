@@ -1279,4 +1279,39 @@ TEST_F(CliInterfaceTest, WebSetPasswordReportsEffectiveUsernameAndLocalizes) {
     EXPECT_NE(preserved_pt.out.find("usuário 'alice'"), std::string::npos);
 }
 
+TEST_F(CliInterfaceTest, DaemonTrayCommandTogglesAndPersistsConfig) {
+    const auto status_before =
+        run({"kasumi", "daemon", "tray", "status", "--json"});
+    EXPECT_EQ(status_before.code, 0) << status_before.err;
+    EXPECT_NE(status_before.out.find("\"command\":\"daemon tray status\""),
+              std::string::npos);
+    EXPECT_NE(status_before.out.find("\"enabled\":true"), std::string::npos);
+
+    const auto disabled =
+        run({"kasumi", "daemon", "tray", "disable", "--json"});
+    EXPECT_EQ(disabled.code, 0) << disabled.err;
+    EXPECT_NE(disabled.out.find("\"command\":\"daemon tray disable\""),
+              std::string::npos);
+    EXPECT_NE(disabled.out.find("\"enabled\":false"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(
+        kasumi::test::workspace_root(workspace) / "kasumi" / "daemon.json"));
+
+    const auto status_after_disable =
+        run({"kasumi", "daemon", "tray", "status", "--json"});
+    EXPECT_EQ(status_after_disable.code, 0) << status_after_disable.err;
+    EXPECT_NE(status_after_disable.out.find("\"enabled\":false"),
+              std::string::npos);
+
+    const auto enabled = run({"kasumi", "daemon", "tray", "enable", "--json"});
+    EXPECT_EQ(enabled.code, 0) << enabled.err;
+    EXPECT_NE(enabled.out.find("\"command\":\"daemon tray enable\""),
+              std::string::npos);
+    EXPECT_NE(enabled.out.find("\"enabled\":true"), std::string::npos);
+
+    const auto status_pt =
+        run({"kasumi", "--lang", "pt-BR", "daemon", "tray", "status"});
+    EXPECT_EQ(status_pt.code, 0) << status_pt.err;
+    EXPECT_FALSE(status_pt.out.empty());
+}
+
 } // namespace

@@ -110,6 +110,7 @@ kasumi_add_test_suite(
         unit/platform/test_private_storage.cpp
         unit/platform/test_machine_clock.cpp
         unit/platform/test_secure_page.cpp
+        unit/platform/test_system_tray.cpp
     LIBRARIES
         kasumi_platform
 )

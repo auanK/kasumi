@@ -484,6 +484,7 @@ target_link_libraries(
 )
 
 if(WIN32)
+    target_sources(kasumi_platform PRIVATE src/platform/system_tray_win.cpp)
     target_link_libraries(
         kasumi_platform
         PRIVATE
@@ -495,6 +496,11 @@ if(WIN32)
         user32
         windowscodecs
     )
+else()
+    target_sources(kasumi_platform PRIVATE src/platform/system_tray_linux.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(kasumi_platform PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 target_link_libraries(

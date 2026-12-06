@@ -37,6 +37,7 @@ class CliProcessTest(unittest.TestCase):
         self.environment.update(
             APPDATA=str(self.root), XDG_CONFIG_HOME=str(self.root), KASUMI_LANG="en",
             KASUMI_PASSWORD="process-test-password", KASUMI_PASSWORD2="process-test-salt",
+            KASUMI_DISABLE_TRAY="1",
         )
 
     def _cleanup_os_vault(self):

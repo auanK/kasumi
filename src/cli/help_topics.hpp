@@ -53,6 +53,7 @@ inline constexpr auto help_topics = std::to_array<HelpTopic>({
     {"daemon lock", i18n::Key::HelpDaemon},
     {"daemon logs", i18n::Key::HelpDaemon},
     {"daemon autostart", i18n::Key::HelpDaemon},
+    {"daemon tray", i18n::Key::HelpDaemon},
     {"ignore", i18n::Key::HelpIgnore},
     {"ignore check", i18n::Key::HelpIgnoreCheck},
     {"ignore init", i18n::Key::HelpIgnoreInit},

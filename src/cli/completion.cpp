@@ -18,8 +18,9 @@ _kasumi() {
 
     local top_commands="status show logs start stop pause resume sync conflicts config web list diagnostics key profile daemon ignore fsck gc repack resolve-missing remote version help completion"
     local profile_cmds="create edit clone storage rename delete test"
-    local daemon_cmds="run stop status sync pause resume unlock lock reload logs autostart"
+    local daemon_cmds="run stop status sync pause resume unlock lock reload logs autostart tray"
     local autostart_cmds="install uninstall status"
+    local tray_cmds="enable disable status"
     local ignore_cmds="check init"
     local conflicts_cmds="resolve"
     local gc_cmds="remove-writer remove-barrier"
@@ -84,6 +85,9 @@ _kasumi() {
                     autostart)
                         COMPREPLY=( $(compgen -W "${autostart_cmds}" -- "${cur}") )
                         ;;
+                    tray)
+                        COMPREPLY=( $(compgen -W "${tray_cmds}" -- "${cur}") )
+                        ;;
                     status|sync|pause|resume|unlock|lock|logs)
                         COMPREPLY=( $(compgen -W "$(_kasumi_profiles)" -- "${cur}") )
                         ;;
@@ -91,7 +95,7 @@ _kasumi() {
             elif [[ ${cur} == -* ]]; then
                 case "${COMP_WORDS[2]}" in
                     run)
-                        COMPREPLY=( $(compgen -W "--background --foreground --quiet --json --log-file --help" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "--background --foreground --no-tray --quiet --json --log-file --help" -- "${cur}") )
                         ;;
                     status)
                         COMPREPLY=( $(compgen -W "--full --quiet --json --log-file --help" -- "${cur}") )
@@ -178,7 +182,7 @@ _kasumi() {
                         COMPREPLY=( $(compgen -W "--follow -f --lines --full --quiet --json --log-file --help" -- "${cur}") )
                         ;;
                     start)
-                        COMPREPLY=( $(compgen -W "--autostart --full --quiet --json --log-file --help" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "--autostart --no-tray --full --quiet --json --log-file --help" -- "${cur}") )
                         ;;
                     stop)
                         COMPREPLY=( $(compgen -W "--quiet --json --log-file --help" -- "${cur}") )
@@ -256,8 +260,9 @@ _kasumi() {
         'completion:Output shell completion script'
     )
     profile_cmds=(create edit clone storage rename delete test)
-    daemon_cmds=(run stop status sync pause resume unlock lock reload logs autostart)
+    daemon_cmds=(run stop status sync pause resume unlock lock reload logs autostart tray)
     autostart_cmds=(install uninstall status)
+    tray_cmds=(enable disable status)
     ignore_cmds=(check init)
     remote_cmds=(heads tree commits summary stat log commit get restore epochs epoch contents content markers objects orphans writers health)
     conflicts_cmds=(resolve)
@@ -286,10 +291,12 @@ _kasumi() {
                 compadd -- $daemon_cmds
             elif (( CURRENT == 4 )) && [[ "${words[CURRENT]}" != -* ]] && [[ "${words[3]}" == "autostart" ]]; then
                 compadd -- $autostart_cmds
+            elif (( CURRENT == 4 )) && [[ "${words[CURRENT]}" != -* ]] && [[ "${words[3]}" == "tray" ]]; then
+                compadd -- $tray_cmds
             elif (( CURRENT == 4 )) && [[ "${words[CURRENT]}" != -* ]] && [[ "${words[3]}" == (status|sync|pause|resume|unlock|lock|logs) ]]; then
                 _kasumi_profiles
             else
-                compadd -- --background --foreground --wait --lines --full --quiet --json --log-file --help
+                compadd -- --background --foreground --no-tray --wait --lines --full --quiet --json --log-file --help
             fi
             ;;
         ignore)
@@ -353,7 +360,7 @@ _kasumi() {
             fi
             ;;
         start|stop)
-            compadd -- --autostart --full --quiet --json --log-file --help
+            compadd -- --autostart --no-tray --full --quiet --json --log-file --help
             ;;
     esac
 }
@@ -402,8 +409,9 @@ complete -c kasumi -l all -d "Show all commands or target all profiles"
 complete -c kasumi -f -n "__fish_seen_subcommand_from conflicts" -a "resolve (__kasumi_profiles)"
 complete -c kasumi -f -n "__fish_seen_subcommand_from profile; and not __fish_seen_subcommand_from create edit clone storage rename delete test" -a "create edit clone storage rename delete test"
 complete -c kasumi -f -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from edit clone storage rename delete test" -a "(__kasumi_profiles)"
-complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and not __fish_seen_subcommand_from run stop status sync pause resume unlock lock reload logs autostart" -a "run stop status sync pause resume unlock lock reload logs autostart"
+complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and not __fish_seen_subcommand_from run stop status sync pause resume unlock lock reload logs autostart tray" -a "run stop status sync pause resume unlock lock reload logs autostart tray"
 complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and __fish_seen_subcommand_from autostart" -a "install uninstall status"
+complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and __fish_seen_subcommand_from tray" -a "enable disable status"
 complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and __fish_seen_subcommand_from status sync pause resume unlock lock logs" -a "(__kasumi_profiles)"
 complete -c kasumi -f -n "__fish_seen_subcommand_from ignore; and not __fish_seen_subcommand_from check init" -a "check init"
 complete -c kasumi -f -n "__fish_seen_subcommand_from ignore; and __fish_seen_subcommand_from check init" -a "(__kasumi_profiles)"
@@ -426,6 +434,7 @@ complete -c kasumi -l log-file -r -d "Append text or NDJSON logs to file"
 complete -c kasumi -l full -d "Show full details"
 complete -c kasumi -l background -d "Detach daemon into background"
 complete -c kasumi -l foreground -d "Run daemon in foreground"
+complete -c kasumi -l no-tray -d "Disable system tray icon for this daemon run"
 complete -c kasumi -l wait -d "Wait for triggered daemon sync completion"
 complete -c kasumi -l lines -r -d "Maximum daemon log events to display (1-1000)"
 complete -c kasumi -l watch -x -a "on off" -d "Enable or disable daemon directory watcher"
@@ -458,8 +467,9 @@ Register-ArgumentCompleter -Native -CommandName kasumi -ScriptBlock {
 
     $topCommands = @('status', 'show', 'logs', 'start', 'stop', 'pause', 'resume', 'sync', 'conflicts', 'config', 'web', 'list', 'diagnostics', 'key', 'profile', 'daemon', 'ignore', 'fsck', 'gc', 'repack', 'resolve-missing', 'remote', 'version', 'help', 'completion')
     $profileSubs = @('create', 'edit', 'clone', 'storage', 'rename', 'delete', 'test')
-    $daemonSubs = @('run', 'stop', 'status', 'sync', 'pause', 'resume', 'unlock', 'lock', 'reload', 'logs', 'autostart')
+    $daemonSubs = @('run', 'stop', 'status', 'sync', 'pause', 'resume', 'unlock', 'lock', 'reload', 'logs', 'autostart', 'tray')
     $autostartSubs = @('install', 'uninstall', 'status')
+    $traySubs = @('enable', 'disable', 'status')
     $ignoreSubs = @('check', 'init')
     $remoteSubs = @('heads', 'tree', 'commits', 'summary', 'stat', 'log', 'commit', 'get', 'restore', 'epochs', 'epoch', 'contents', 'content', 'markers', 'objects', 'orphans', 'writers', 'health')
     $conflictsSubs = @('resolve')
@@ -496,10 +506,12 @@ Register-ArgumentCompleter -Native -CommandName kasumi -ScriptBlock {
                     $candidates = $daemonSubs
                 } elseif ($count -eq 4 -and -not ($wordToComplete -like '-*') -and $tokens[2] -eq 'autostart') {
                     $candidates = $autostartSubs
+                } elseif ($count -eq 4 -and -not ($wordToComplete -like '-*') -and $tokens[2] -eq 'tray') {
+                    $candidates = $traySubs
                 } elseif ($count -eq 4 -and -not ($wordToComplete -like '-*') -and $tokens[2] -in @('status', 'sync', 'pause', 'resume', 'unlock', 'lock', 'logs')) {
                     $candidates = & $getProfiles
                 } elseif ($wordToComplete -like '-*') {
-                    $candidates = @('--background', '--foreground', '--wait', '--lines', '--full', '--quiet', '--json', '--log-file', '--help')
+                    $candidates = @('--background', '--foreground', '--no-tray', '--wait', '--lines', '--full', '--quiet', '--json', '--log-file', '--help')
                 }
             }
             'ignore' {
@@ -557,7 +569,7 @@ Register-ArgumentCompleter -Native -CommandName kasumi -ScriptBlock {
                     $candidates = & $getProfiles
                     if ($cmd -in @('pause', 'resume')) { $candidates += '--all' }
                 } elseif ($wordToComplete -like '-*') {
-                    $candidates = @('--follow', '-f', '--lines', '--autostart', '--all', '--replace', '--dry-run', '--initial', '--audit-inventory', '--repair', '--allow-empty-local', '--bwlimit', '--concurrency', '--reclaim-dirty', '--confirm', '--full', '--quiet', '--json', '--log-file', '--help')
+                    $candidates = @('--follow', '-f', '--lines', '--autostart', '--no-tray', '--all', '--replace', '--dry-run', '--initial', '--audit-inventory', '--repair', '--allow-empty-local', '--bwlimit', '--concurrency', '--reclaim-dirty', '--confirm', '--full', '--quiet', '--json', '--log-file', '--help')
                 }
             }
         }

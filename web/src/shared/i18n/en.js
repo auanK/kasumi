@@ -822,6 +822,12 @@ export default {
   'system.autostartStatusLabel': "Auto-start status",
   'system.autostartEnable': "Enable",
   'system.autostartDisable': "Disable",
+  'system.trayTitle': "System tray icon",
+  'system.traySubtitle': "Show Kasumi in the system tray for quick access to the Web UI, config folder, and logs.",
+  'system.trayEnable': "Enable",
+  'system.trayDisable': "Disable",
+  'system.trayInactive': "Enabled by default, but inactive in this session (started with --no-tray or without a desktop session).",
+  'system.trayUnavailable': "System tray is unavailable in this environment (saved preference applies on desktop sessions).",
 
   // W-28 Recent tasks
   'maintenance.persistedSourceBadge': "Saved in local database",

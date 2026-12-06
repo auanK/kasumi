@@ -822,6 +822,12 @@ export default {
   'system.autostartStatusLabel': "Status da inicialização automática",
   'system.autostartEnable': "Ativar",
   'system.autostartDisable': "Desativar",
+  'system.trayTitle': "Ícone na bandeja do sistema",
+  'system.traySubtitle': "Exibe o Kasumi na bandeja do sistema para abrir rapidamente a Web UI, a pasta de configuração e os logs.",
+  'system.trayEnable': "Ativar",
+  'system.trayDisable': "Desativar",
+  'system.trayInactive': "Ativado por padrão, mas inativo nesta sessão (iniciado com --no-tray ou sem sessão gráfica).",
+  'system.trayUnavailable': "Bandeja do sistema indisponível neste ambiente (a preferência salva vale em sessões gráficas).",
 
   // W-28 Recent tasks
   'maintenance.persistedSourceBadge': "Registrado no banco local",
