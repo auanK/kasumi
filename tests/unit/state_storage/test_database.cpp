@@ -215,8 +215,11 @@ TEST(StateStorageDatabaseTest, UnknownAuxiliaryTablesAreIgnoredAndPreserved) {
         .height = 7,
         .commit_id = std::string(64, 'a'),
         .ciphertext_id = std::string(64, 'b'),
-        .epoch_id = std::string(64, 'c'),
-        .epoch_sequence = 2,
+        .history_root = std::string(64, 'd'),
+        .head_object_id = "k2/01234567/heads/" + std::string(64, 'e') + "-" +
+                          std::string(16, 'f'),
+        .retention_id = std::string(64, 'c'),
+        .retention_sequence = 2,
         .pending_materializations = {
             *kasumi::find_row(snapshot, "docs/a.txt")}};
     ASSERT_TRUE(kasumi::state_storage::save_state(db, expected));
@@ -238,8 +241,10 @@ TEST(StateStorageDatabaseTest, UnknownAuxiliaryTablesAreIgnoredAndPreserved) {
         EXPECT_EQ((*loaded)->height, expected.height);
         EXPECT_EQ((*loaded)->commit_id, expected.commit_id);
         EXPECT_EQ((*loaded)->ciphertext_id, expected.ciphertext_id);
-        EXPECT_EQ((*loaded)->epoch_id, expected.epoch_id);
-        EXPECT_EQ((*loaded)->epoch_sequence, expected.epoch_sequence);
+        EXPECT_EQ((*loaded)->history_root, expected.history_root);
+        EXPECT_EQ((*loaded)->head_object_id, expected.head_object_id);
+        EXPECT_EQ((*loaded)->retention_id, expected.retention_id);
+        EXPECT_EQ((*loaded)->retention_sequence, expected.retention_sequence);
         EXPECT_EQ((*loaded)->pending_materializations,
                   expected.pending_materializations);
         const auto cache = kasumi::state_storage::load_file_cache(db);
@@ -262,11 +267,11 @@ TEST(StateStorageDatabaseTest, UnknownAuxiliaryTablesAreIgnoredAndPreserved) {
                   db, "SELECT directory_count FROM directory_lineage_metadata"),
               std::vector<std::string>{"2"});
     EXPECT_EQ(query_text(db, "PRAGMA user_version"),
-              std::vector<std::string>{"1"});
+              std::vector<std::string>{"2"});
 }
 TEST(StateStorageDatabaseTest, FreshDatabaseCreatesInitialSchemaAndEmptyCache) {
     auto [workspace, database_path] = make_db("persistence-schema");
-    EXPECT_EQ(query_text(database_path, "PRAGMA user_version").front(), "1");
+    EXPECT_EQ(query_text(database_path, "PRAGMA user_version").front(), "2");
     EXPECT_TRUE(
         query_text(database_path,
                    "SELECT name FROM sqlite_master WHERE name='file_cache'")
@@ -465,19 +470,23 @@ TEST(StateStorageDatabaseTest, FileCacheDeltaIsNonAuthoritative) {
     EXPECT_NE(kasumi::find_row((*loaded_state)->tree, "a.txt"), nullptr);
 }
 
-TEST(StateStorageDatabaseTest, PersistsAndPreservesAcceptedEpoch) {
+TEST(StateStorageDatabaseTest, PersistsAndPreservesAcceptedRetention) {
     auto workspace =
-        kasumi::test::make_temp_workspace("persistence-accepted-epoch");
+        kasumi::test::make_temp_workspace("persistence-accepted-retention");
     const auto database_path =
         kasumi::test::workspace_path(workspace, "state.db");
     const auto snapshot = make_snapshot("a.txt", "a", 10);
+    const auto head_id = "k2/01234567/heads/" + std::string(64, '1') + "-" +
+                         std::string(16, '1');
     ASSERT_TRUE(kasumi::state_storage::initialize(database_path));
-    ASSERT_TRUE(
-        kasumi::state_storage::save_state(database_path,
-                                          {.tree = snapshot,
-                                           .height = 0,
-                                           .commit_id = std::string(64, 'a'),
-                                           .epoch_id = std::string(64, 'e')}));
+    ASSERT_TRUE(kasumi::state_storage::save_state(
+        database_path,
+        {.tree = snapshot,
+         .height = 0,
+         .commit_id = std::string(64, 'a'),
+         .history_root = std::string(64, 'd'),
+         .head_object_id = head_id,
+         .retention_id = std::string(64, 'e')}));
     ASSERT_TRUE(kasumi::state_storage::save_state(
         database_path,
         {.tree = snapshot, .height = 1, .commit_id = std::string(64, 'b')}));
@@ -485,42 +494,48 @@ TEST(StateStorageDatabaseTest, PersistsAndPreservesAcceptedEpoch) {
     const auto loaded = kasumi::state_storage::load_state(database_path);
     ASSERT_TRUE(loaded.has_value() && *loaded);
     EXPECT_EQ((*loaded)->height, 1U);
-    EXPECT_EQ((*loaded)->epoch_id, std::string(64, 'e'));
-    EXPECT_EQ((*loaded)->epoch_sequence, 0U);
+    EXPECT_EQ((*loaded)->history_root, std::string(64, 'd'));
+    EXPECT_EQ((*loaded)->head_object_id, head_id);
+    EXPECT_EQ((*loaded)->retention_id, std::string(64, 'e'));
+    EXPECT_EQ((*loaded)->retention_sequence, 0U);
 }
 
-TEST(StateStorageDatabaseTest, EpochReferenceRoundTripsWithNonZeroSequence) {
+TEST(StateStorageDatabaseTest,
+     RetentionReferenceRoundTripsWithNonZeroSequence) {
     auto workspace =
-        kasumi::test::make_temp_workspace("persistence-epoch-sequence");
+        kasumi::test::make_temp_workspace("persistence-retention-sequence");
     const auto database_path =
         kasumi::test::workspace_path(workspace, "state.db");
     const auto snapshot = make_snapshot("a.txt", "a", 11);
-    const auto epoch_id = std::string(64, 'e');
+    const auto retention_id = std::string(64, 'e');
 
     ASSERT_TRUE(kasumi::state_storage::initialize(database_path));
-    ASSERT_TRUE(
-        kasumi::state_storage::save_state(database_path,
-                                          {.tree = snapshot,
-                                           .height = 7,
-                                           .commit_id = std::string(64, 'a'),
-                                           .epoch_id = epoch_id,
-                                           .epoch_sequence = 7}));
+    ASSERT_TRUE(kasumi::state_storage::save_state(
+        database_path,
+        {.tree = snapshot,
+         .height = 7,
+         .commit_id = std::string(64, 'a'),
+         .history_root = std::string(64, 'd'),
+         .retention_id = retention_id,
+         .retention_sequence = 7}));
 
     const auto loaded = kasumi::state_storage::load_state(database_path);
     ASSERT_TRUE(loaded.has_value() && *loaded);
-    EXPECT_EQ((*loaded)->epoch_id, epoch_id);
-    EXPECT_EQ((*loaded)->epoch_sequence, 7U);
+    EXPECT_EQ((*loaded)->history_root, std::string(64, 'd'));
+    EXPECT_EQ((*loaded)->retention_id, retention_id);
+    EXPECT_EQ((*loaded)->retention_sequence, 7U);
 }
 
-TEST(StateStorageDatabaseTest, RejectsEpochSequenceWithoutEpochId) {
-    auto [workspace, database_path] = make_db("persistence-epoch-invariant");
+TEST(StateStorageDatabaseTest, RejectsRetentionSequenceWithoutRetentionId) {
+    auto [workspace, database_path] =
+        make_db("persistence-retention-invariant");
 
     EXPECT_FALSE(kasumi::state_storage::save_state(
         database_path,
         {.tree = make_snapshot("a.txt", "a", 12),
          .height = 1,
          .commit_id = std::string(64, 'a'),
-         .epoch_sequence = 1}));
+         .retention_sequence = 1}));
 }
 
 TEST(StateStorageDatabaseTest, RoundTripsSnapshotAndGeneration) {
@@ -710,7 +725,7 @@ TEST(StateStorageDatabaseTest, ValidationRecoversSchemaFromUncheckpointedWal) {
     auto writer = open_database(database, SQLITE_OPEN_READWRITE);
     ASSERT_EQ(
         sqlite3_exec(
-            writer.get(), "PRAGMA user_version = 1", nullptr, nullptr, nullptr),
+            writer.get(), "PRAGMA user_version = 2", nullptr, nullptr, nullptr),
         SQLITE_OK);
 
     const auto recovered = database.parent_path() / "recovered.sqlite";
@@ -721,7 +736,7 @@ TEST(StateStorageDatabaseTest, ValidationRecoversSchemaFromUncheckpointedWal) {
     ASSERT_TRUE(std::filesystem::copy_file(wal(database), wal(recovered)));
     EXPECT_TRUE(kasumi::state_storage::validate(recovered));
     EXPECT_EQ(query_text(recovered, "PRAGMA user_version"),
-              std::vector<std::string>{"1"});
+              std::vector<std::string>{"2"});
 }
 
 TEST(StateStorageDatabaseTest, RejectsRedirectedDatabaseAndWal) {
@@ -1462,7 +1477,7 @@ TEST(StateStorageDatabaseTest,
     EXPECT_FALSE(kasumi::state_storage::save_state(db, next_state, bad_meta));
 
     kasumi::state_storage::StoredState invalid_state = next_state;
-    invalid_state.epoch_id = "not-a-valid-hex-epoch";
+    invalid_state.retention_id = "not-a-valid-hex-retention";
     const kasumi::state_storage::AcceptedCommitMeta valid_meta2{
         .commit_id = std::string(64, 'b'),
         .height = 2,

@@ -26,7 +26,7 @@
 namespace kasumi::state_storage {
 namespace {
 
-constexpr int schema_version = 1;
+constexpr int schema_version = 2;
 constexpr std::size_t maximum_pending_materializations = 1'000'000;
 constexpr std::int64_t kUnifiedMetadataKind = 3;
 
@@ -730,15 +730,33 @@ bool valid_optional_id(std::string_view id) {
     return id.empty() || history::valid_commit_id(id);
 }
 
+bool valid_optional_head_object_id(std::string_view head_object_id) noexcept {
+    if (head_object_id.empty()) {
+        return true;
+    }
+    if (head_object_id.size() > 256U) {
+        return false;
+    }
+    return std::ranges::all_of(head_object_id, [](char c) {
+        const auto uc = static_cast<unsigned char>(c);
+        return uc >= 0x20U && uc < 0x7FU;
+    });
+}
+
 bool valid_state_metadata(std::uint64_t height,
                           std::string_view commit_id,
                           std::string_view ciphertext_id,
-                          std::string_view epoch_id,
-                          std::uint64_t epoch_sequence) {
+                          std::string_view history_root,
+                          std::string_view head_object_id,
+                          std::string_view retention_id,
+                          std::uint64_t retention_sequence) {
     return height != std::numeric_limits<std::uint64_t>::max() &&
            history::valid_commit_id(commit_id) &&
-           valid_optional_id(ciphertext_id) && valid_optional_id(epoch_id) &&
-           (!epoch_id.empty() || epoch_sequence == 0);
+           valid_optional_id(ciphertext_id) &&
+           valid_optional_id(history_root) &&
+           valid_optional_head_object_id(head_object_id) &&
+           valid_optional_id(retention_id) &&
+           (!retention_id.empty() || retention_sequence == 0);
 }
 
 } // namespace
@@ -782,7 +800,7 @@ bool initialize(const std::filesystem::path& database_path) {
                 }
                 create_schema(opened->get());
                 require(
-                    sqlite::execute(opened->get(), "PRAGMA user_version = 1"));
+                    sqlite::execute(opened->get(), "PRAGMA user_version = 2"));
                 if (!valid_schema(opened->get())) {
                     return false;
                 }
@@ -858,8 +876,10 @@ struct ParsedStateMetadata {
     std::uint64_t height = 0;
     std::string commit_id;
     std::string ciphertext_id;
-    std::string epoch_id;
-    std::uint64_t epoch_sequence = 0;
+    std::string history_root;
+    std::string head_object_id;
+    std::string retention_id;
+    std::uint64_t retention_sequence = 0;
     std::string storage_manifest_hex;
 };
 
@@ -878,16 +898,20 @@ read_state_metadata_in_txn(sqlite3* database,
     std::string generation;
     std::string commit_id;
     std::string ciphertext_id;
-    std::string epoch_id;
-    std::string epoch_sequence;
+    std::string history_root;
+    std::string head_object_id;
+    std::string retention_id;
+    std::string retention_sequence;
     std::string storage_manifest_hex;
     std::size_t metadata_count = 0;
     const std::pair<std::string_view, std::string*> fields[]{
         {"generation", &generation},
         {"commit_id", &commit_id},
         {"ciphertext_id", &ciphertext_id},
-        {"epoch_id", &epoch_id},
-        {"epoch_sequence", &epoch_sequence},
+        {"history_root", &history_root},
+        {"head_object_id", &head_object_id},
+        {"retention_id", &retention_id},
+        {"retention_sequence", &retention_sequence},
         {"storage_manifest", &storage_manifest_hex},
     };
     while (step_stmt(metadata)) {
@@ -923,26 +947,28 @@ read_state_metadata_in_txn(sqlite3* database,
     if (generation.empty()) {
         return std::unexpected("state.db generation is missing");
     }
-    if (epoch_id.empty() != epoch_sequence.empty()) {
-        return std::unexpected("state.db Epoch reference is incomplete");
+    if (retention_id.empty() != retention_sequence.empty()) {
+        return std::unexpected("state.db retention reference is incomplete");
     }
     const auto height = parse_canonical_u64(generation);
     if (!height) {
         return std::unexpected("state.db generation is invalid");
     }
-    std::uint64_t parsed_epoch_sequence = 0;
-    if (!epoch_sequence.empty()) {
-        const auto parsed = parse_canonical_u64(epoch_sequence);
+    std::uint64_t parsed_retention_sequence = 0;
+    if (!retention_sequence.empty()) {
+        const auto parsed = parse_canonical_u64(retention_sequence);
         if (!parsed) {
-            return std::unexpected("state.db Epoch sequence is invalid");
+            return std::unexpected("state.db retention sequence is invalid");
         }
-        parsed_epoch_sequence = *parsed;
+        parsed_retention_sequence = *parsed;
     }
     if (!valid_state_metadata(*height,
                               commit_id,
                               ciphertext_id,
-                              epoch_id,
-                              parsed_epoch_sequence)) {
+                              history_root,
+                              head_object_id,
+                              retention_id,
+                              parsed_retention_sequence)) {
         return std::unexpected("state.db state metadata is invalid");
     }
     return ParsedStateMetadata{
@@ -950,8 +976,10 @@ read_state_metadata_in_txn(sqlite3* database,
         .height = *height,
         .commit_id = std::move(commit_id),
         .ciphertext_id = std::move(ciphertext_id),
-        .epoch_id = std::move(epoch_id),
-        .epoch_sequence = parsed_epoch_sequence,
+        .history_root = std::move(history_root),
+        .head_object_id = std::move(head_object_id),
+        .retention_id = std::move(retention_id),
+        .retention_sequence = parsed_retention_sequence,
         .storage_manifest_hex = std::move(storage_manifest_hex),
     };
 }
@@ -1066,8 +1094,10 @@ load_state(const std::filesystem::path& database_path) {
                 .height = meta->height,
                 .commit_id = std::move(meta->commit_id),
                 .ciphertext_id = std::move(meta->ciphertext_id),
-                .epoch_id = std::move(meta->epoch_id),
-                .epoch_sequence = meta->epoch_sequence,
+                .history_root = std::move(meta->history_root),
+                .head_object_id = std::move(meta->head_object_id),
+                .retention_id = std::move(meta->retention_id),
+                .retention_sequence = meta->retention_sequence,
                 .pending_materializations = std::move(pending),
                 .storage_manifest = std::move(manifest),
             }};
@@ -1111,8 +1141,10 @@ bool save_state_impl(const std::filesystem::path& database_path,
         !valid_state_metadata(state.height,
                               state.commit_id,
                               state.ciphertext_id,
-                              state.epoch_id,
-                              state.epoch_sequence)) {
+                              state.history_root,
+                              state.head_object_id,
+                              state.retention_id,
+                              state.retention_sequence)) {
         return false;
     }
     std::string encoded_manifest_hex;
@@ -1142,7 +1174,8 @@ bool save_state_impl(const std::filesystem::path& database_path,
                                        state.pending_materializations);
         require(sqlite::execute(opened->get(),
                                 "DELETE FROM metadata WHERE key NOT IN "
-                                "('epoch_id', 'epoch_sequence')"));
+                                "('history_root', 'head_object_id', "
+                                "'retention_id', 'retention_sequence')"));
         auto upsert_meta = prepare_stmt(
             opened->get(),
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)");
@@ -1151,11 +1184,17 @@ bool save_state_impl(const std::filesystem::path& database_path,
         if (!state.ciphertext_id.empty()) {
             exec_stmt(upsert_meta, "ciphertext_id", state.ciphertext_id);
         }
-        if (!state.epoch_id.empty()) {
-            exec_stmt(upsert_meta, "epoch_id", state.epoch_id);
+        if (!state.history_root.empty()) {
+            exec_stmt(upsert_meta, "history_root", state.history_root);
+        }
+        if (!state.head_object_id.empty()) {
+            exec_stmt(upsert_meta, "head_object_id", state.head_object_id);
+        }
+        if (!state.retention_id.empty()) {
+            exec_stmt(upsert_meta, "retention_id", state.retention_id);
             exec_stmt(upsert_meta,
-                      "epoch_sequence",
-                      std::to_string(state.epoch_sequence));
+                      "retention_sequence",
+                      std::to_string(state.retention_sequence));
         }
         if (!encoded_manifest_hex.empty()) {
             exec_stmt(upsert_meta, "storage_manifest", encoded_manifest_hex);

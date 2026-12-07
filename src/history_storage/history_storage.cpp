@@ -1,10 +1,7 @@
 #include "history_storage/history_storage.hpp"
 
 #include "history_storage/detail.hpp"
-#include "core/wire.hpp"
 
-#include <array>
-#include <tuple>
 #include <utility>
 
 namespace kasumi::application::history_storage {
@@ -28,13 +25,13 @@ find_bootstrap_conflict(transport::Transport& storage,
     for (const auto& id : identifiers) {
         // A peer using the same key can claim a writer before we register.
         // After admission, only our writer may occupy the fresh destination.
-        // A failed first upload can leave content without a journal or HEAD.
+        // A failed first upload can leave K2 content objects without a HEAD.
         if ((registered_writer ? id == *registered_writer
                                : valid_writer_identifier(layout, id)) ||
-            valid_hex_hash(id)) {
+            is_content_object(layout, id)) {
             continue;
         }
-        // A failed first sync can also leave an unmarked genesis commit.
+        // A failed first sync can also leave an unreferenced genesis commit.
         // Its namespace and name alone do not authenticate it.
         if (const auto reference = parse_commit_object(layout, id)) {
             if (!workspace) {
@@ -66,132 +63,23 @@ find_bootstrap_conflict(transport::Transport& storage,
 std::expected<FrontierComparison, Error>
 compare_remote_frontier(transport::Transport& storage,
                         const RemoteLayout& layout,
-                        const HeadReference& accepted_head,
-                        const std::optional<epoch::Reference>& accepted_epoch) {
-    const transport::ControlReadBatchRequest request{
-        .list_prefixes =
-            {
-                std::string{trim_trailing_slash(layout.heads_prefix)},
-                std::string{trim_trailing_slash(layout.epochs_prefix)},
-            },
-    };
-    std::vector<std::string> heads;
-    std::vector<std::string> epochs;
-    auto batch = transport::control_read_batch(storage, request);
-    if (batch) {
-        if (batch->listings.size() != request.list_prefixes.size()) {
-            return std::unexpected(error(ErrorCode::TransportFailure,
-                                         "incomplete control read response"));
-        }
-        heads = std::move(batch->listings[0]);
-        epochs = std::move(batch->listings[1]);
-    } else if (batch.error().code == transport::ErrorCode::Unsupported) {
-        auto listed_heads = list_identifiers(storage, request.list_prefixes[0]);
-        if (!listed_heads) {
-            return std::unexpected(std::move(listed_heads.error()));
-        }
-        auto listed_epochs =
-            list_identifiers(storage, request.list_prefixes[1]);
-        if (!listed_epochs) {
-            return std::unexpected(std::move(listed_epochs.error()));
-        }
-        heads = std::move(*listed_heads);
-        epochs = std::move(*listed_epochs);
-    } else {
-        return std::unexpected(transport_error(batch.error()));
+                        std::string_view accepted_head_object_id) {
+    auto listed_heads =
+        list_identifiers(storage, trim_trailing_slash(layout.heads_prefix));
+    if (!listed_heads) {
+        return std::unexpected(std::move(listed_heads.error()));
     }
-
-    const auto expected_marker = marker_object(layout, accepted_head);
-    if (heads.size() != 1U ||
-        heads.front() != std::string_view{expected_marker}.substr(
-                             layout.heads_prefix.size())) {
+    const auto accepted_parsed =
+        parse_head_object(layout, accepted_head_object_id);
+    if (!accepted_parsed || listed_heads->size() != 1U) {
         return FrontierComparison::HeadsChanged;
     }
-
-    std::optional<epoch::Reference> latest;
-    for (const auto& name : epochs) {
-        auto parsed = parse_epoch_object(layout, layout.epochs_prefix + name);
-        if (!parsed) {
-            return FrontierComparison::UnrecognizedEpoch;
-        }
-        if (!latest || std::tie(latest->sequence, latest->epoch_id) <
-                           std::tie(parsed->sequence, parsed->epoch_id)) {
-            latest = std::move(*parsed);
-        }
-    }
-    if (!accepted_epoch) {
-        return latest ? FrontierComparison::NewEpoch
-                      : FrontierComparison::Unchanged;
-    }
-    return latest == accepted_epoch ? FrontierComparison::Unchanged
-                                    : FrontierComparison::EpochDiverged;
-}
-
-MarkerResult encode_marker(const HeadReference& reference) {
-    if (!valid(reference)) {
-        return std::unexpected(
-            error(ErrorCode::InvalidIdentifier, "invalid head reference"));
-    }
-    auto commit_hash = hash_from_hex(reference.commit_id);
-    auto ciphertext_hash = hash_from_hex(reference.ciphertext_id);
-    if (!commit_hash || !ciphertext_hash) {
-        return std::unexpected(
-            error(ErrorCode::InvalidIdentifier, "invalid head reference"));
-    }
-
-    wire::Writer writer;
-    wire::write_array(
-        writer,
-        std::array<std::byte, 4>{
-            std::byte{'K'}, std::byte{'H'}, std::byte{'E'}, std::byte{'D'}});
-    wire::write(writer, static_cast<std::uint8_t>(1));
-    wire::write_array(writer, *commit_hash);
-    wire::write_array(writer, *ciphertext_hash);
-    if (writer.buffer.size() != marker_size) {
-        return std::unexpected(
-            error(ErrorCode::InvalidMarker, "invalid marker size"));
-    }
-    std::vector<std::uint8_t> result(writer.buffer.size());
-    for (std::size_t index = 0; index < result.size(); ++index) {
-        result[index] = static_cast<std::uint8_t>(writer.buffer[index]);
-    }
-    return result;
-}
-
-std::expected<HeadReference, Error>
-decode_marker(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() != marker_size) {
-        return std::unexpected(
-            error(ErrorCode::InvalidMarker, "marker size is invalid"));
-    }
-    std::span<const std::byte> data(
-        reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
-    wire::Reader reader{data};
-    auto magic = wire::read_array<4>(reader);
-    auto version = wire::read<std::uint8_t>(reader);
-    if (!magic || !version ||
-        *magic != std::array<std::byte, 4>{std::byte{'K'},
-                                           std::byte{'H'},
-                                           std::byte{'E'},
-                                           std::byte{'D'}} ||
-        *version != 1) {
-        return std::unexpected(
-            error(ErrorCode::InvalidMarker, "marker header is invalid"));
-    }
-    auto commit_bytes = wire::read_array<32>(reader);
-    auto ciphertext_bytes = wire::read_array<32>(reader);
-    if (!commit_bytes || !ciphertext_bytes || !reader.data.empty()) {
-        return std::unexpected(
-            error(ErrorCode::InvalidMarker, "marker payload is invalid"));
-    }
-
-    HeadReference result{.commit_id = hash_hex(*commit_bytes),
-                         .ciphertext_id = hash_hex(*ciphertext_bytes)};
-    if (!valid(result)) {
-        return std::unexpected(
-            error(ErrorCode::InvalidMarker, "marker IDs are invalid"));
-    }
-    return result;
+    const auto expected_child =
+        accepted_head_object_id.substr(layout.heads_prefix.size());
+    return (listed_heads->front() == expected_child ||
+            listed_heads->front() == accepted_head_object_id)
+               ? FrontierComparison::Unchanged
+               : FrontierComparison::HeadsChanged;
 }
 
 InspectCommitVariantsResult
@@ -284,9 +172,11 @@ PublishResult
 publish_commit(transport::Transport& storage,
                std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                const history::Commit& commit,
+               const retention::RetentionState& retention_state,
                const std::filesystem::path& workspace_root) {
     return guard_alloc([&] {
-        return publish_impl(storage, key, commit, workspace_root);
+        return publish_impl(
+            storage, key, commit, retention_state, workspace_root);
     });
 }
 
@@ -363,7 +253,7 @@ load_history_scoped(transport::Transport& storage,
                     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                     const std::filesystem::path& workspace_root,
                     const KnownHistoryFrontier* frontier,
-                    std::span<const std::string> trusted_marker_identifiers,
+                    std::span<const std::string> trusted_head_identifiers,
                     CommitCache* commit_cache) {
     return guard_alloc([&] {
         return detail::load_impl(storage,
@@ -372,7 +262,7 @@ load_history_scoped(transport::Transport& storage,
                                  std::nullopt,
                                  frontier,
                                  true,
-                                 trusted_marker_identifiers,
+                                 trusted_head_identifiers,
                                  commit_cache);
     });
 }

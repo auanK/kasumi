@@ -3,9 +3,11 @@
 
 #include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "platform/workspace.hpp"
 
 #include <algorithm>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -14,7 +16,6 @@
 #include <memory>
 #include <new>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,8 +24,7 @@
 
 namespace kasumi::application::history_storage::detail {
 
-// Format and defensive limits for remote history.
-inline constexpr std::size_t marker_size = 69;
+// Format and defensive limits for K2 remote history.
 inline constexpr std::size_t maximum_history_object_count = 8192;
 inline constexpr std::size_t maximum_ciphertext_variants_per_commit = 64;
 inline constexpr std::uint64_t maximum_ciphertext_chunk_count =
@@ -35,16 +35,30 @@ inline constexpr std::uintmax_t maximum_commit_ciphertext_size =
     crypto::FILE_HEADER_SIZE +
     maximum_ciphertext_chunk_count *
         (crypto::CHUNK_PREFIX_SIZE + crypto::MAC_SIZE);
+inline constexpr std::size_t maximum_head_envelope_bytes =
+    crypto::FILE_HEADER_SIZE + retention::maximum_head_encoded_size +
+    ((retention::maximum_head_encoded_size + crypto::CHUNK_SIZE - 1) /
+     crypto::CHUNK_SIZE) *
+        (crypto::CHUNK_PREFIX_SIZE + crypto::MAC_SIZE) +
+    1024U;
 
 // Variants grouped by commit identifier.
 using ObjectMap = std::map<std::string, std::vector<HeadReference>>;
 
-// History objects classified by commit.
+struct HeadObjectEntry {
+    std::string identifier;
+    retention::PhysicalHeadReference reference;
+
+    bool operator==(const HeadObjectEntry&) const noexcept = default;
+    auto operator<=>(const HeadObjectEntry&) const noexcept = default;
+};
+
+// History objects classified by commit and physical K2 HEAD objects.
 struct HistoryInventory {
-    // Identifiers found in the selected keyed namespace (sorted and unique).
+    // Identifiers found in commits/ and heads/ (sorted and unique).
     std::vector<std::string> identifiers;
     ObjectMap commit_variants;
-    ObjectMap marker_variants;
+    std::vector<HeadObjectEntry> head_objects;
     bool all_commits_listed = false;
 };
 
@@ -57,8 +71,6 @@ inventory_contains(const HistoryInventory& inventory,
 // Objects added by a publication.
 struct PublicationDelta {
     bool adds_commit_object = false;
-    bool adds_marker_object = false;
-    bool adds_marked_commit = false;
 };
 
 // Creates a local failure.
@@ -67,9 +79,13 @@ Error error(ErrorCode code, std::string detail);
 Error transport_error(const transport::Error& source);
 // Converts a history core failure.
 Error history_error(const history::Error& source);
+// Converts a retention failure.
+Error retention_error(const retention::Error& source);
 
-// Validates a canonical hexadecimal identifier.
+// Validates a canonical lowercase 64-hex identifier.
 bool valid_hex_id(std::string_view id) noexcept;
+// Validates a canonical lowercase 16-hex ciphertext tag.
+bool valid_hex_tag(std::string_view tag) noexcept;
 // Sorts and removes duplicate references or identifiers.
 void sort_unique(std::vector<HeadReference>& references);
 void sort_unique(std::vector<std::string>& values);
@@ -100,8 +116,7 @@ list_transport_identifiers(transport::Transport& storage,
 std::expected<std::vector<std::string>, Error>
 list_identifiers(transport::Transport& storage, std::string_view prefix = {});
 
-// Enforces inventory budgets and canonicalizes variants; identifiers are
-// unique.
+// Enforces inventory budgets and canonicalizes variants.
 std::expected<void, Error>
 finalize_history_inventory(HistoryInventory& inventory);
 
@@ -126,6 +141,15 @@ prefetch_commit_batch(transport::Transport& storage,
                       CommitCache* commit_cache = nullptr,
                       transport::TransportProgressCallback on_progress = {});
 
+// Prefetches K2 HEAD objects into destination_root via get_batch.
+std::expected<void, Error>
+prefetch_head_batch(transport::Transport& storage,
+                    const RemoteLayout& layout,
+                    std::span<const HeadObjectEntry> head_objects,
+                    const std::filesystem::path& destination_root,
+                    std::size_t min_objects = 2,
+                    CommitCache* commit_cache = nullptr);
+
 // Verifies remote SHA-256 against local_hash; returns false when the backend
 // does not support remote physical hashing.
 std::expected<bool, Error>
@@ -134,7 +158,7 @@ verify_remote_physical_hash(transport::Transport& storage,
                             std::string_view local_hash,
                             std::string_view mismatch_detail);
 
-// Computes new objects required by the publication.
+// Computes new commit object additions required by the publication.
 PublicationDelta publication_delta(const HistoryInventory& inventory,
                                    const HeadReference& reference,
                                    const RemoteLayout& layout);
@@ -145,6 +169,11 @@ validate_publication_budget(const HistoryInventory& inventory,
                             const HeadReference& reference,
                             const PublicationDelta& delta,
                             bool check_global_count = true);
+
+std::expected<void, Error>
+validate_head_publication_budget(const HistoryInventory& inventory,
+                                 std::string_view head_object_id,
+                                 bool check_global_count = true);
 
 // Reads a temporary file respecting the specified limit.
 std::expected<std::vector<std::uint8_t>, Error>
@@ -182,20 +211,29 @@ download_commit_candidate(transport::Transport& storage,
                           const HeadReference& reference,
                           const std::filesystem::path& destination);
 
-// Observed state of a marker.
-enum class MarkerState {
-    Absent,
-    Valid,
+enum class HeadLoadState : std::uint8_t {
+    Missing,
     Invalid,
+    Valid,
 };
 
-// Downloads and validates a remote marker.
-std::expected<MarkerState, Error>
-inspect_marker(transport::Transport& storage,
-               const RemoteLayout& layout,
-               const HeadReference& reference,
-               const std::filesystem::path& workspace,
-               std::size_t& sequence);
+struct HeadLoadResult {
+    HeadLoadState state = HeadLoadState::Missing;
+    std::optional<retention::VerifiedHead> head;
+    std::string detail;
+};
+
+// Loads, decrypts, and cryptographically authenticates one K2 HEAD object.
+std::expected<HeadLoadResult, Error>
+try_load_head(transport::Transport& storage,
+              const RemoteLayout& layout,
+              std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+              const retention::PhysicalHeadReference& physical,
+              const std::filesystem::path& workspace,
+              std::size_t& sequence,
+              CommitCache* commit_cache = nullptr,
+              const std::filesystem::path* prefetched_path = nullptr,
+              bool allow_cache_read = true);
 
 // Verifies the BLAKE3 identifier of the ciphertext.
 std::expected<bool, Error> ciphertext_matches(const std::filesystem::path& path,
@@ -204,7 +242,6 @@ std::expected<bool, Error> ciphertext_matches(const std::filesystem::path& path,
 std::expected<std::uintmax_t, Error>
 validate_ciphertext_size(const std::filesystem::path& path);
 
-// Validation state of an encrypted variant (re-exported from public header).
 using history_storage::VariantState;
 
 // Classified variant and decoded commit, when valid.
@@ -213,7 +250,6 @@ struct LoadedVariant {
     std::optional<history::LoadedCommit> commit;
 };
 
-// Result of loading a variant.
 using VariantResult = std::expected<LoadedVariant, Error>;
 
 // Downloads, decrypts, and validates a variant.
@@ -249,10 +285,11 @@ verify_published_commit(transport::Transport& storage,
                         const std::filesystem::path& workspace,
                         std::size_t& sequence);
 
-// Implements full publication of a commit.
+// Implements full publication of a commit and its K2 HEAD object.
 PublishResult publish_impl(transport::Transport& storage,
                            std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                            const history::Commit& commit,
+                           const retention::RetentionState& retention_state,
                            const std::filesystem::path& workspace_root,
                            bool scoped = false);
 
@@ -264,7 +301,7 @@ LoadResult load_impl(
     std::optional<std::span<const std::string>> identifiers = std::nullopt,
     const KnownHistoryFrontier* frontier = nullptr,
     bool scoped = false,
-    std::span<const std::string> trusted_marker_identifiers = {},
+    std::span<const std::string> trusted_head_identifiers = {},
     CommitCache* commit_cache = nullptr);
 
 } // namespace kasumi::application::history_storage::detail

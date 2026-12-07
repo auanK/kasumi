@@ -36,8 +36,9 @@ struct DatabaseMetadataStamp {
 };
 
 struct AcceptedFrontier {
-    history_storage::HeadReference head;
-    std::optional<history_storage::epoch::Reference> epoch;
+    std::string head_object_id;
+    std::string history_root;
+    std::optional<history_storage::retention::RetentionReference> retention;
 };
 
 // State reused across local observations.

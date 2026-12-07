@@ -1,4 +1,4 @@
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "core/history.hpp"
 
 #include <cstdint>
@@ -9,7 +9,7 @@
 
 namespace {
 
-using namespace kasumi::application::history_storage::epoch;
+using namespace kasumi::application::history_storage::retention;
 using kasumi::history::Commit;
 using kasumi::history::LoadedCommit;
 
@@ -22,7 +22,8 @@ LoadedCommit make_loaded(char id_char,
                          std::int64_t created_at,
                          std::vector<std::string> parents = {}) {
     return LoadedCommit{.id = make_id(id_char),
-                        .commit = Commit{.height = height,
+                        .commit = Commit{.history_root = std::string(64, '7'),
+                                         .height = height,
                                          .created_at = created_at,
                                          .parents = std::move(parents)}};
 }

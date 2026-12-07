@@ -1,4 +1,6 @@
+#include "crypto/pack.hpp"
 #include "history_storage/content_reachability.hpp"
+#include "history_storage/publication.hpp"
 #include "history_storage/remote_layout.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/history_storage.hpp"
@@ -22,7 +24,8 @@ Commit make_tree_commit(std::uint64_t height,
                         std::vector<NodeRow> rows) {
     Snapshot tree{.rows = std::move(rows)};
     kasumi::finalize_snapshot(tree);
-    return kasumi::history::make_commit(height, std::move(parents), tree)
+    return kasumi::history::make_commit(
+               default_test_history_root(), height, std::move(parents), tree)
         .value();
 }
 
@@ -105,7 +108,9 @@ TEST(ContentReachabilityTest, EmptyHistoryProducesEmptyContentInventory) {
 
 TEST(ContentReachabilityTest, BootstrapWithoutFilesHasNoReachableContent) {
     auto storage = make_local_storage();
-    publish(storage, kasumi::history::make_empty_bootstrap().value());
+    publish(storage,
+            kasumi::history::make_empty_bootstrap(default_test_history_root())
+                .value());
     const auto result = content_inventory(
         storage.transport, kasumi::test::workspace_root(storage.workspace));
     EXPECT_TRUE(result.reachable_content_ids.empty());
@@ -169,10 +174,24 @@ TEST(ContentReachabilityTest, DuplicateContentAcrossCommitsIsDeduplicated) {
         1,
         {commit_id(first)},
         {NodeRow{.path = "", .is_directory = true}, file_row("b", "same")});
-    const auto first_published = publish(storage, first);
-    publish(storage, second);
+    const auto r0 = make_test_retention_state(
+        first.history_root, commit_id(first), first.height);
+    const auto first_published =
+        kasumi::application::history_storage::publish_commit(
+            storage.transport,
+            test_key(),
+            first,
+            r0,
+            kasumi::test::workspace_root(storage.workspace))
+            .value();
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        test_key(),
+        second,
+        r0,
+        kasumi::test::workspace_root(storage.workspace)));
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(first_published.head))
+                                        first_published.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     const auto identifier = content_id("same");
@@ -300,10 +319,24 @@ TEST(ContentReachabilityTest, ConflictingSizesForSameContentAreRejected) {
                          {commit_id(first)},
                          {NodeRow{.path = "", .is_directory = true},
                           file_row("b", "same", std::uint64_t{9})});
-    const auto first_published = publish(storage, first);
-    publish(storage, second);
+    const auto r0 = make_test_retention_state(
+        first.history_root, commit_id(first), first.height);
+    const auto first_published =
+        kasumi::application::history_storage::publish_commit(
+            storage.transport,
+            test_key(),
+            first,
+            r0,
+            kasumi::test::workspace_root(storage.workspace))
+            .value();
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        test_key(),
+        second,
+        r0,
+        kasumi::test::workspace_root(storage.workspace)));
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(first_published.head))
+                                        first_published.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
 
@@ -321,7 +354,9 @@ TEST(ContentReachabilityTest, ConflictingSizesForSameContentAreRejected) {
 
 TEST(ContentReachabilityTest, ContentReferencedOnlyByOrphanCommitIsOrphan) {
     auto storage = make_local_storage();
-    const auto reachable = kasumi::history::make_empty_bootstrap().value();
+    const auto reachable =
+        kasumi::history::make_empty_bootstrap(default_test_history_root())
+            .value();
     const auto orphan = make_tree_commit(
         0,
         {},
@@ -329,7 +364,7 @@ TEST(ContentReachabilityTest, ContentReferencedOnlyByOrphanCommitIsOrphan) {
     publish(storage, reachable);
     const auto orphan_published = publish(storage, orphan);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(orphan_published.head))
+                                        orphan_published.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     const auto identifier = content_id("old");
@@ -357,7 +392,7 @@ TEST(ContentReachabilityTest, ContentSharedByReachableAndOrphanIsReachable) {
     const auto reachable_published = publish(storage, reachable);
     const auto orphan_published = publish(storage, orphan);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(orphan_published.head))
+                                        orphan_published.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     const auto identifier = content_id("shared");
@@ -393,7 +428,9 @@ TEST(ContentReachabilityTest, CorruptUnreferencedContentIsStillOrphan) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto identifier = std::string(64, 'a');
+    const auto identifier =
+        kasumi::application::history_storage::content_object(
+            test_layout(), std::string(64, 'a'));
     state->objects[identifier] = {0};
 
     const auto result =
@@ -419,9 +456,14 @@ TEST(ContentReachabilityTest,
         {NodeRow{.path = "", .is_directory = true}, file_row("old", "old")});
     const auto reference =
         add_fake_commit(transport, workspace, orphan, "orphan");
-    ASSERT_EQ(
-        kasumi::transport::remove(transport, marker_path(reference)).value(),
-        kasumi::transport::Removal::Removed);
+    const auto orphan_heads =
+        kasumi::application::history_storage::list_remote_head_identifiers(
+            transport, test_layout())
+            .value();
+    ASSERT_EQ(orphan_heads.size(), 1U);
+    ASSERT_EQ(kasumi::transport::remove(transport, orphan_heads.front()).value(),
+              kasumi::transport::Removal::Removed);
+    static_cast<void>(reference);
     const auto identifier = content_id("old");
     state->objects[identifier] = {0};
 
@@ -472,11 +514,11 @@ TEST(ContentReachabilityTest,
         {NodeRow{.path = "", .is_directory = true}, file_row("old", "shared")});
     add_fake_commit(transport, workspace, reachable, "reachable");
     const auto orphan_reference =
-        add_fake_commit(transport, workspace, orphan, "orphan");
-    ASSERT_EQ(
-        kasumi::transport::remove(transport, marker_path(orphan_reference))
-            .value(),
-        kasumi::transport::Removal::Removed);
+        publish(transport, workspace, orphan);
+    ASSERT_EQ(kasumi::transport::remove(transport,
+                                        orphan_reference.head_object_id)
+                  .value(),
+              kasumi::transport::Removal::Removed);
     const auto identifier = content_id("shared");
     state->objects[identifier] = {0};
 
@@ -520,7 +562,9 @@ TEST(ContentReachabilityTest,
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto identifier = std::string(64, 'c');
+    const auto identifier =
+        kasumi::application::history_storage::content_object(
+            test_layout(), std::string(64, 'c'));
     state->objects[identifier] = {0};
     state->disappear_on_get = identifier;
 
@@ -868,18 +912,34 @@ TEST(ContentReachabilityTest,
 
 TEST(ContentReachabilityTest, EquivalenceSharedContentAcrossBranches) {
     auto storage = make_local_storage();
+    const auto base =
+        kasumi::history::make_empty_bootstrap(default_test_history_root())
+            .value();
+    const auto r0 = make_test_retention_state(
+        base.history_root, commit_id(base), base.height);
     const auto commit_a =
-        make_tree_commit(0,
-                         {},
+        make_tree_commit(1,
+                         {commit_id(base)},
                          {NodeRow{.path = "", .is_directory = true},
                           file_row("shared.txt", "common_payload")});
     const auto commit_b =
-        make_tree_commit(0,
-                         {},
+        make_tree_commit(1,
+                         {commit_id(base)},
                          {NodeRow{.path = "", .is_directory = true},
                           file_row("shared_alias.txt", "common_payload")});
-    publish(storage, commit_a);
-    publish(storage, commit_b);
+    const auto root = kasumi::test::workspace_root(storage.workspace);
+    const auto base_pub =
+        kasumi::application::history_storage::publish_commit(
+            storage.transport, test_key(), base, r0, root)
+            .value();
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), commit_a, r0, root));
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), commit_b, r0, root));
+    ASSERT_EQ(kasumi::transport::remove(storage.transport,
+                                        base_pub.head_object_id)
+                  .value(),
+              kasumi::transport::Removal::Removed);
 
     const auto id_shared = content_id("common_payload");
     std::vector<std::string> identifiers = {id_shared};
@@ -936,6 +996,7 @@ TEST(ContentReachabilityTest, EquivalenceInvalidReachableCommitTreeFails) {
         .reachable = true,
         .parents = {},
         .tree = kasumi::history::Commit{
+            .history_root = default_test_history_root(),
             .height = 0,
             .created_at = 0,
             .parents = {},
@@ -1032,7 +1093,17 @@ TEST(ContentReachabilityTest,
                                    .reachable = true,
                                    .tree = commit});
     }
-    const std::vector<std::string> identifiers{content_id("chunk")};
+    const std::string chunk_obj =
+        kasumi::application::history_storage::content_object(
+            test_layout(),
+            kasumi::crypto::content_identifier(test_key(), chunk_hash));
+    const std::string anchor_obj =
+        kasumi::application::history_storage::content_object(
+            test_layout(),
+            kasumi::crypto::anchor_identifier(test_key(), row.hash));
+    std::vector<std::string> expected{anchor_obj, chunk_obj};
+    std::ranges::sort(expected);
+    const std::vector<std::string> identifiers{anchor_obj, chunk_obj};
     const auto result =
         kasumi::application::history_storage::inventory_content_reachability(
             storage.transport,
@@ -1041,10 +1112,87 @@ TEST(ContentReachabilityTest,
             history,
             kasumi::test::workspace_root(storage.workspace));
     ASSERT_TRUE(result) << result.error().detail;
-    EXPECT_EQ(result->reachable_content_ids, identifiers);
-    ASSERT_EQ(result->contents.size(), 1U);
-    EXPECT_EQ(result->contents.front().references.size(), commit_count);
+    EXPECT_EQ(result->reachable_content_ids, expected);
+    ASSERT_EQ(result->contents.size(), 2U);
+    EXPECT_EQ(result->contents[0].references.size(), commit_count);
+    EXPECT_EQ(result->contents[1].references.size(), commit_count);
     EXPECT_TRUE(result->missing_content_ids.empty());
+}
+
+TEST(ContentReachabilityTest, FastCdcAnchorAndChunksAuditWithK2PurposeSeparation) {
+    auto storage = make_local_storage();
+    const std::string chunk_a = "aaaaaa";
+    const std::string chunk_b = "bb";
+    const std::string full_file = chunk_a + chunk_b;
+    const auto raw_path =
+        kasumi::test::workspace_path(storage.workspace, "big.bin");
+    kasumi::test::write_text(raw_path, full_file);
+
+    const auto file_hash = kasumi::hasher::hash_string(full_file);
+    const auto hash_a = kasumi::hasher::hash_string(chunk_a);
+    const auto hash_b = kasumi::hasher::hash_string(chunk_b);
+    const kasumi::crypto::pack::FastCdcResult fastcdc{
+        .file_hash = file_hash,
+        .file_size = full_file.size(),
+        .chunks =
+            {
+                {.hash = hash_a,
+                 .offset = 0,
+                 .size = static_cast<std::uint32_t>(chunk_a.size())},
+                {.hash = hash_b,
+                 .offset = chunk_a.size(),
+                 .size = static_cast<std::uint32_t>(chunk_b.size())},
+            },
+    };
+    const auto anchor_enc =
+        kasumi::test::workspace_path(storage.workspace, "anchor.enc");
+    const auto anchor_res = kasumi::crypto::pack::write_encrypted_anchor(
+        raw_path, fastcdc, "big.bin", anchor_enc, test_key());
+    ASSERT_TRUE(anchor_res.has_value()) << anchor_res.error();
+    // Smallest chunk is index 1 ("bb").
+    EXPECT_EQ(anchor_res->anchor_index, 1U);
+
+    const auto chunk_a_enc =
+        kasumi::test::workspace_path(storage.workspace, "chunk_a.enc");
+    ASSERT_TRUE(kasumi::crypto::pack::encrypt_file_slice_with_hashes(
+        raw_path, 0, static_cast<std::uint32_t>(chunk_a.size()), hash_a,
+        chunk_a_enc, test_key()));
+
+    const auto anchor_id = kasumi::application::history_storage::content_object(
+        test_layout(), kasumi::crypto::anchor_identifier(test_key(), file_hash));
+    const auto chunk_a_id =
+        kasumi::application::history_storage::content_object(
+            test_layout(), kasumi::crypto::content_identifier(test_key(), hash_a));
+    ASSERT_TRUE(
+        kasumi::transport::put(storage.transport, anchor_enc, anchor_id));
+    ASSERT_TRUE(
+        kasumi::transport::put(storage.transport, chunk_a_enc, chunk_a_id));
+
+    NodeRow row{.path = "big.bin",
+                .hash = file_hash,
+                .size = full_file.size(),
+                .is_directory = false};
+    auto commit = make_tree_commit(
+        0, {}, {NodeRow{.path = "", .is_directory = true}, row});
+    commit.storage.chunked_files.push_back({
+        .file_hash = file_hash,
+        .file_size = full_file.size(),
+        .chunks = {{.hash = hash_a,
+                    .size = static_cast<std::uint32_t>(chunk_a.size())},
+                   {.hash = hash_b,
+                    .size = static_cast<std::uint32_t>(chunk_b.size())}},
+    });
+    publish(storage, commit);
+
+    const auto result = content_inventory(
+        storage.transport, kasumi::test::workspace_root(storage.workspace));
+    EXPECT_TRUE(result.missing_content_ids.empty());
+    EXPECT_TRUE(result.corrupt_content_ids.empty());
+    EXPECT_EQ(result.contents.size(), 2U);
+    EXPECT_EQ(find_content(result, anchor_id)->state,
+              ContentObjectState::Present);
+    EXPECT_EQ(find_content(result, chunk_a_id)->state,
+              ContentObjectState::Present);
 }
 
 } // namespace

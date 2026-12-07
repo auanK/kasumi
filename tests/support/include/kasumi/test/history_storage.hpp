@@ -99,13 +99,35 @@ Snapshot make_tree(std::string_view path, std::string_view contents) {
     return tree;
 }
 
+[[maybe_unused]] std::string default_test_history_root() {
+    return std::string(64, '7');
+}
+
+[[maybe_unused]] kasumi::application::history_storage::retention::RetentionState
+make_test_retention_state(
+    std::string history_root,
+    std::string genesis_commit_id,
+    std::uint64_t genesis_height = 0,
+    kasumi::application::history_storage::retention::RetentionPolicy policy =
+        {}) {
+    return kasumi::application::history_storage::retention::make_genesis_retention(
+               std::move(history_root),
+               policy,
+               std::move(genesis_commit_id),
+               genesis_height,
+               test_key())
+        .value()
+        .state;
+}
+
 [[maybe_unused]] CommitResult
 make_commit(std::uint64_t height,
             const std::vector<std::string>& parents,
             std::string_view path,
-            std::string_view contents) {
+            std::string_view contents,
+            std::string history_root = default_test_history_root()) {
     return kasumi::history::make_commit(
-        height, parents, make_tree(path, contents));
+        std::move(history_root), height, parents, make_tree(path, contents));
 }
 
 [[maybe_unused]] std::string commit_id(const Commit& commit) {
@@ -118,9 +140,29 @@ std::string object_path(const HeadReference& reference) {
                                                                reference);
 }
 
-std::string marker_path(const HeadReference& reference) {
-    return kasumi::application::history_storage::marker_object(test_layout(),
-                                                               reference);
+[[maybe_unused]] kasumi::application::history_storage::retention::SealedHead
+seal_test_head(
+    const HeadReference& reference,
+    const kasumi::application::history_storage::retention::RetentionState&
+        retention_state) {
+    const kasumi::application::history_storage::retention::HeadCertificate cert{
+        .commit_id = reference.commit_id,
+        .ciphertext_id = reference.ciphertext_id,
+        .retention = retention_state,
+    };
+    return kasumi::application::history_storage::retention::seal_head(
+               cert, test_key())
+        .value();
+}
+
+[[maybe_unused]] kasumi::application::history_storage::retention::SealedHead
+seal_test_head(const HeadReference& reference,
+               std::uint64_t height = 0,
+               std::string history_root = default_test_history_root()) {
+    return seal_test_head(
+        reference,
+        make_test_retention_state(
+            std::move(history_root), reference.commit_id, height));
 }
 
 struct LocalStorage {
@@ -164,15 +206,18 @@ publish_object(kasumi::transport::Transport& transport,
     EXPECT_TRUE(
         kasumi::transport::put(transport, ciphertext, object_path(reference)));
     if (marker) {
-        const auto encoded =
-            kasumi::application::history_storage::encode_marker(reference)
-                .value();
+        const auto ret = make_test_retention_state(
+            default_test_history_root(), std::string{commit_identifier}, 0);
+        const auto sealed = seal_test_head(reference, ret);
         const auto marker_file =
             kasumi::test::workspace_path(workspace, prefix + ".head");
         kasumi::test::write_binary(marker_file,
-                                   std::as_bytes(std::span{encoded}));
+                                   std::as_bytes(std::span{sealed.bytes}));
         EXPECT_TRUE(kasumi::transport::put(
-            transport, marker_file, marker_path(reference)));
+            transport,
+            marker_file,
+            kasumi::application::history_storage::head_object(
+                test_layout(), sealed.reference)));
     }
     return reference;
 }
@@ -227,8 +272,10 @@ add_variant_bytes(LocalStorage& storage,
 }
 
 [[maybe_unused]] std::string content_identifier(std::string_view contents) {
-    return kasumi::crypto::content_identifier(
-        test_key(), kasumi::hasher::hash_string(contents));
+    return kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::content_identifier(
+            test_key(), kasumi::hasher::hash_string(contents)));
 }
 
 [[maybe_unused]] std::string
@@ -252,9 +299,13 @@ publish(kasumi::transport::Transport& transport,
         TempWorkspace& workspace,
         const Commit& commit) {
     auto key = test_key();
+    const auto cid = commit_id(commit);
+    const auto root = commit.history_root.empty() ? default_test_history_root()
+                                                  : commit.history_root;
+    const auto ret = make_test_retention_state(root, cid, commit.height);
     auto result = kasumi::application::history_storage::publish_commit(
-        transport, key, commit, kasumi::test::workspace_root(workspace));
-    EXPECT_TRUE(result.has_value());
+        transport, key, commit, ret, kasumi::test::workspace_root(workspace));
+    EXPECT_TRUE(result.has_value()) << (result ? "" : result.error().detail);
     return result ? *result
                   : kasumi::application::history_storage::PublishedCommit{};
 }
@@ -311,7 +362,6 @@ struct FakeState {
     std::size_t marker_put_count = 0;
     std::size_t commit_get_count = 0;
     std::size_t marker_get_count = 0;
-    std::size_t epoch_get_count = 0;
     std::size_t orphan_payload_get_count = 0;
     std::size_t orphan_payload_get_bytes = 0;
     std::size_t physical_hash_count = 0;
@@ -418,7 +468,7 @@ FakeState* fake_state(void* context) {
     state.remove_batch_concurrency = 0;
     state.remove_batch_sizes.clear();
     state.batch_lifecycle_events.clear();
-    state.commit_get_count = state.marker_get_count = state.epoch_get_count = 0;
+    state.commit_get_count = state.marker_get_count = 0;
     state.orphan_payload_get_count = 0;
     state.orphan_payload_get_bytes = 0;
     state.physical_hash_count = state.physical_hash_batch_count = 0;
@@ -477,12 +527,6 @@ std::optional<std::string> find_active_barrier(
         }
     }
     return std::nullopt;
-}
-
-bool is_epoch(std::string_view identifier) {
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(test_key());
-    return identifier.starts_with(layout.epochs_prefix);
 }
 
 void replace_barrier_contents(FakeState* state, std::string_view identifier) {
@@ -585,9 +629,6 @@ kasumi::transport::Result fake_get(void* context,
     } else if (is_marker(identifier)) {
         ++state->marker_get_count;
         state->remote_events.emplace_back("GetHead");
-    } else if (is_epoch(identifier)) {
-        ++state->epoch_get_count;
-        state->remote_events.emplace_back("GetEpoch");
     }
     const bool observed_payload =
         identifier == state->observed_payload_identifier ||
@@ -908,10 +949,8 @@ kasumi::transport::RemovalResult fake_remove(void* context,
     if (removed) {
         state->gc_events.emplace_back("remove:" + std::string{identifier});
         const bool content_identifier =
-            identifier.size() == 64 &&
-            std::ranges::all_of(identifier, [](unsigned char c) {
-                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-            });
+            kasumi::application::history_storage::is_content_object(test_layout,
+                                                                    identifier);
         if (content_identifier &&
             ++state->source_remove_count ==
                 state->replace_barrier_after_source_remove_count) {

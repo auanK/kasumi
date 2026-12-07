@@ -45,17 +45,12 @@ TEST(GenesisAdmissionTest, RejectsOverlappingAndStaleInitializers) {
     EXPECT_FALSE(check(*second));
     EXPECT_FALSE(check(*first));
     const auto head = layout.heads_prefix + "first-head";
-    const auto epoch = layout.epochs_prefix + "first-epoch";
     state->objects[head] = {};
     ASSERT_TRUE(protocol::release_registration(*first));
     EXPECT_FALSE(check(*second));
     EXPECT_TRUE(check(*second, {.expected_head = head}));
-    state->objects[epoch] = {};
-    EXPECT_FALSE(check(*second, {.expected_head = head}));
-    EXPECT_TRUE(
-        check(*second, {.expected_head = head, .expected_epoch = epoch}));
     state->objects.erase(head);
-    EXPECT_FALSE(check(*second));
+    EXPECT_FALSE(check(*second, {.expected_head = head}));
     EXPECT_TRUE(protocol::verify_writer_admission(*second, layout));
     EXPECT_TRUE(protocol::release_registration(*second));
 }

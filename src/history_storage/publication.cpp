@@ -7,9 +7,7 @@
 #include "crypto/file_crypto.hpp"
 #include "crypto/physical_hash.hpp"
 
-#include <algorithm>
 #include <limits>
-#include <new>
 #include <string_view>
 #include <utility>
 
@@ -18,6 +16,7 @@ namespace kasumi::application::history_storage::detail {
 PublishResult publish_impl(transport::Transport& storage,
                            std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                            const history::Commit& commit,
+                           const retention::RetentionState& retention_state,
                            const std::filesystem::path& workspace_root,
                            bool scoped) {
     const auto layout = derive_remote_layout(key);
@@ -38,21 +37,45 @@ PublishResult publish_impl(transport::Transport& storage,
     if (!object_verified) {
         return std::unexpected(object_verified.error());
     }
-    auto marker = scoped ? publish_head_marker_scoped(
-                               storage, layout, object->head, workspace_root)
-                         : publish_head_marker(
-                               storage, layout, object->head, workspace_root);
-    if (!marker) {
-        return std::unexpected(marker.error());
+
+    const retention::HeadCertificate cert{
+        .commit_id = object->head.commit_id,
+        .ciphertext_id = object->head.ciphertext_id,
+        .retention = retention_state,
+    };
+    if (cert.retention.history_root != commit.history_root) {
+        return std::unexpected(detail::error(
+            ErrorCode::InvalidInput,
+            "HEAD retention history_root does not match commit history_root"));
     }
-    auto marker_verified = verify_head_marker(
-        storage, layout, object->head, workspace_root, marker->physical_hash);
-    if (!marker_verified) {
-        return std::unexpected(marker_verified.error());
+    auto sealed = retention::seal_head(cert, key);
+    if (!sealed) {
+        return std::unexpected(detail::retention_error(sealed.error()));
     }
-    return PublishedCommit{.head = object->head,
-                           .reused_existing_ciphertext =
-                               object->reused_existing_ciphertext};
+
+    auto published_head =
+        scoped ? publish_head_scoped(
+                     storage, layout, key, *sealed, workspace_root)
+               : publish_head(storage, layout, key, *sealed, workspace_root);
+    if (!published_head) {
+        return std::unexpected(published_head.error());
+    }
+    auto head_verified = verify_head(storage,
+                                     layout,
+                                     key,
+                                     cert,
+                                     sealed->reference,
+                                     workspace_root,
+                                     published_head->physical_hash);
+    if (!head_verified) {
+        return std::unexpected(head_verified.error());
+    }
+    return PublishedCommit{
+        .head = object->head,
+        .head_object_id = published_head->head_object_id,
+        .physical_head = sealed->reference,
+        .reused_existing_ciphertext = object->reused_existing_ciphertext,
+    };
 }
 
 } // namespace kasumi::application::history_storage::detail
@@ -118,18 +141,6 @@ publish_commit_object_impl(transport::Transport& storage,
             }
             auto loaded_bytes = history::serialize(loaded->commit->commit);
             if (loaded_bytes && *loaded_bytes == *canonical) {
-                auto marker_state =
-                    detail::inspect_marker(storage,
-                                           layout,
-                                           candidate,
-                                           (*temporary)->workspace.root,
-                                           sequence);
-                if (!marker_state) {
-                    return std::unexpected(marker_state.error());
-                }
-                if (*marker_state == detail::MarkerState::Invalid) {
-                    continue;
-                }
                 auto candidate_delta =
                     detail::publication_delta(*inventory, candidate, layout);
                 auto budget = detail::validate_publication_budget(
@@ -197,86 +208,115 @@ publish_commit_object_impl(transport::Transport& storage,
     }
 
     return PublishedCommitObject{.head = reference,
-                                 .marker_id = marker_object(layout, reference),
                                  .physical_hash = std::move(physical_hash),
                                  .reused_existing_ciphertext = reused};
 }
 
 PublishHeadResult
-publish_head_marker_impl(transport::Transport& storage,
-                         const RemoteLayout& layout,
-                         const HeadReference& reference,
-                         const std::filesystem::path& workspace_root,
-                         bool scoped) {
-    if (!transport::valid(storage) || !valid(reference)) {
+publish_head_impl(transport::Transport& storage,
+                  const RemoteLayout& layout,
+                  std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+                  const retention::SealedHead& sealed,
+                  const std::filesystem::path& workspace_root,
+                  bool scoped) {
+    if (!transport::valid(storage) ||
+        !retention::valid_physical_head_reference(sealed.reference) ||
+        sealed.bytes.empty()) {
         return std::unexpected(detail::error(
-            ErrorCode::InvalidInput, "invalid transport or head reference"));
+            ErrorCode::InvalidInput, "invalid transport or sealed HEAD"));
     }
+    auto opened_local = retention::open_head(
+        sealed.bytes, sealed.reference, key);
+    if (!opened_local) {
+        return std::unexpected(detail::retention_error(opened_local.error()));
+    }
+
+    const auto object_id = head_object(layout, sealed.reference);
     auto inventory = scoped ? std::expected<detail::HistoryInventory,
                                             Error>{detail::HistoryInventory{}}
                             : detail::build_history_inventory(storage, layout);
     if (!inventory) {
         return std::unexpected(inventory.error());
     }
-    auto delta = detail::publication_delta(*inventory, reference, layout);
-    if (auto budget = detail::validate_publication_budget(
-            *inventory, reference, delta, !scoped);
-        !budget) {
-        return std::unexpected(budget.error());
+    if (!scoped) {
+        if (auto budget = detail::validate_head_publication_budget(
+                *inventory, object_id, true);
+            !budget) {
+            return std::unexpected(budget.error());
+        }
     }
 
     auto temporary = detail::make_workspace(workspace_root);
     if (!temporary) {
         return std::unexpected(temporary.error());
     }
-    const auto marker = (*temporary)->workspace.root / "marker.head";
-    auto marker_bytes = encode_marker(reference);
-    if (!marker_bytes) {
-        return std::unexpected(marker_bytes.error());
-    }
-    if (auto written = detail::write_file(marker, *marker_bytes); !written) {
-        return std::unexpected(written.error());
+
+    if (!scoped && detail::inventory_contains(*inventory, object_id)) {
+        std::size_t sequence = 0;
+        auto existing = detail::try_load_head(storage,
+                                              layout,
+                                              key,
+                                              sealed.reference,
+                                              (*temporary)->workspace.root,
+                                              sequence);
+        if (!existing) {
+            return std::unexpected(existing.error());
+        }
+        if (existing->state == detail::HeadLoadState::Invalid) {
+            return std::unexpected(detail::error(
+                ErrorCode::InvalidMarker, "existing remote HEAD is invalid"));
+        }
+        if (existing->state == detail::HeadLoadState::Valid) {
+            if (!existing->head ||
+                existing->head->certificate != opened_local->certificate) {
+                return std::unexpected(detail::error(
+                    ErrorCode::InconsistentInventory,
+                    "existing remote HEAD collides with different certificate"));
+            }
+            return PublishedHeadObject{
+                .head_object_id = object_id,
+                .physical = sealed.reference,
+                .physical_hash = {},
+                .already_existed = true,
+            };
+        }
     }
 
-    auto state = detail::MarkerState::Absent;
-    if (!delta.adds_marker_object) {
-        std::size_t sequence = 0;
-        auto inspected = detail::inspect_marker(
-            storage, layout, reference, (*temporary)->workspace.root, sequence);
-        if (!inspected) {
-            return std::unexpected(inspected.error());
+    const auto source = (*temporary)->workspace.root / "head.sealed";
+    if (auto written = detail::write_file(source, sealed.bytes); !written) {
+        return std::unexpected(written.error());
+    }
+    auto local_physical_hash =
+        crypto::physical::hash_file(source, physical_hash_algorithm);
+    if (!local_physical_hash) {
+        return std::unexpected(detail::error(ErrorCode::CryptoFailure,
+                                             local_physical_hash.error()));
+    }
+    std::string physical_hash = std::move(*local_physical_hash);
+
+    if (auto uploaded = transport::put(storage, source, object_id);
+        !uploaded) {
+        if (!transport::mutation_result_is_ambiguous(uploaded.error())) {
+            return std::unexpected(detail::transport_error(uploaded.error()));
         }
-        state = *inspected;
-        if (state == detail::MarkerState::Invalid) {
-            return std::unexpected(detail::error(ErrorCode::InvalidMarker,
-                                                 "existing marker is invalid"));
+        if (auto verified = verify_head(storage,
+                                        layout,
+                                        key,
+                                        opened_local->certificate,
+                                        sealed.reference,
+                                        workspace_root,
+                                        physical_hash);
+            !verified) {
+            return std::unexpected(verified.error());
         }
     }
-    std::string physical_hash;
-    if (state == detail::MarkerState::Absent) {
-        auto local_physical_hash =
-            crypto::physical::hash_file(marker, physical_hash_algorithm);
-        if (!local_physical_hash) {
-            return std::unexpected(detail::error(ErrorCode::CryptoFailure,
-                                                 local_physical_hash.error()));
-        }
-        physical_hash = std::move(*local_physical_hash);
-        if (auto uploaded = transport::put(
-                storage, marker, marker_object(layout, reference));
-            !uploaded) {
-            if (!transport::mutation_result_is_ambiguous(uploaded.error())) {
-                return std::unexpected(
-                    detail::transport_error(uploaded.error()));
-            }
-            if (auto verified = verify_head_marker(
-                    storage, layout, reference, workspace_root, physical_hash);
-                !verified) {
-                return std::unexpected(verified.error());
-            }
-        }
-    }
-    return PublishedHeadMarker{.marker_id = marker_object(layout, reference),
-                               .physical_hash = std::move(physical_hash)};
+
+    return PublishedHeadObject{
+        .head_object_id = object_id,
+        .physical = sealed.reference,
+        .physical_hash = std::move(physical_hash),
+        .already_existed = false,
+    };
 }
 
 } // namespace
@@ -385,44 +425,48 @@ verify_commit_object(transport::Transport& storage,
 }
 
 PublishHeadResult
-publish_head_marker(transport::Transport& storage,
-                    const RemoteLayout& layout,
-                    const HeadReference& reference,
-                    const std::filesystem::path& workspace_root) {
+publish_head(transport::Transport& storage,
+             const RemoteLayout& layout,
+             std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+             const retention::SealedHead& sealed,
+             const std::filesystem::path& workspace_root) {
     return detail::guard_alloc([&] {
-        return publish_head_marker_impl(
-            storage, layout, reference, workspace_root, false);
+        return publish_head_impl(
+            storage, layout, key, sealed, workspace_root, false);
     });
 }
 
 PublishHeadResult
-publish_head_marker_scoped(transport::Transport& storage,
-                           const RemoteLayout& layout,
-                           const HeadReference& reference,
-                           const std::filesystem::path& workspace_root) {
+publish_head_scoped(transport::Transport& storage,
+                    const RemoteLayout& layout,
+                    std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+                    const retention::SealedHead& sealed,
+                    const std::filesystem::path& workspace_root) {
     return detail::guard_alloc([&] {
-        return publish_head_marker_impl(
-            storage, layout, reference, workspace_root, true);
+        return publish_head_impl(
+            storage, layout, key, sealed, workspace_root, true);
     });
 }
 
 std::expected<void, Error>
-verify_head_marker(transport::Transport& storage,
-                   const RemoteLayout& layout,
-                   const HeadReference& reference,
-                   const std::filesystem::path& workspace_root,
-                   std::string_view local_physical_hash) {
+verify_head(transport::Transport& storage,
+            const RemoteLayout& layout,
+            std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+            const retention::HeadCertificate& expected,
+            const retention::PhysicalHeadReference& physical_ref,
+            const std::filesystem::path& workspace_root,
+            std::string_view local_physical_hash) {
     return detail::guard_alloc([&]() -> std::expected<void, Error> {
-        if (!transport::valid(storage) || !valid(reference)) {
-            return std::unexpected(
-                detail::error(ErrorCode::InvalidInput,
-                              "invalid transport or head reference"));
+        if (!transport::valid(storage) ||
+            !retention::valid_physical_head_reference(physical_ref)) {
+            return std::unexpected(detail::error(
+                ErrorCode::InvalidInput, "invalid transport or HEAD reference"));
         }
         auto physical = detail::verify_remote_physical_hash(
             storage,
-            marker_object(layout, reference),
+            head_object(layout, physical_ref),
             local_physical_hash,
-            "remote physical hash does not match published object");
+            "remote physical hash does not match published HEAD");
         if (!physical) {
             return std::unexpected(physical.error());
         }
@@ -434,61 +478,73 @@ verify_head_marker(transport::Transport& storage,
             return std::unexpected(temporary.error());
         }
         std::size_t sequence = 0;
-        auto state = detail::inspect_marker(
-            storage, layout, reference, (*temporary)->workspace.root, sequence);
-        if (!state) {
-            return std::unexpected(state.error());
+        auto loaded = detail::try_load_head(storage,
+                                            layout,
+                                            key,
+                                            physical_ref,
+                                            (*temporary)->workspace.root,
+                                            sequence,
+                                            nullptr,
+                                            nullptr,
+                                            false);
+        if (!loaded) {
+            return std::unexpected(loaded.error());
         }
-        if (*state != detail::MarkerState::Valid) {
-            return std::unexpected(detail::error(ErrorCode::VerificationFailure,
-                                                 "head marker is not valid"));
+        if (loaded->state != detail::HeadLoadState::Valid || !loaded->head ||
+            loaded->head->certificate != expected) {
+            return std::unexpected(detail::error(
+                ErrorCode::VerificationFailure,
+                "remote K2 HEAD failed verification or diverged from expected"));
         }
         return {};
     });
 }
 
-HeadMarkerInspection
-inspect_head_marker(transport::Transport& storage,
-                    const RemoteLayout& layout,
-                    const HeadReference& reference,
-                    const std::filesystem::path& workspace_root) {
-    return detail::guard_alloc([&]() -> HeadMarkerInspection {
-        if (!transport::valid(storage) || !valid(reference)) {
-            return std::unexpected(
-                detail::error(ErrorCode::InvalidInput,
-                              "invalid transport or head reference"));
+HeadObjectInspection
+inspect_head(transport::Transport& storage,
+             const RemoteLayout& layout,
+             std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+             const retention::PhysicalHeadReference& physical,
+             const std::filesystem::path& workspace_root) {
+    return detail::guard_alloc([&]() -> HeadObjectInspection {
+        if (!transport::valid(storage) ||
+            !retention::valid_physical_head_reference(physical)) {
+            return std::unexpected(detail::error(
+                ErrorCode::InvalidInput, "invalid transport or HEAD reference"));
         }
         auto temporary = detail::make_workspace(workspace_root);
         if (!temporary) {
             return std::unexpected(temporary.error());
         }
         std::size_t sequence = 0;
-        auto state = detail::inspect_marker(
-            storage, layout, reference, (*temporary)->workspace.root, sequence);
-        if (!state) {
-            return std::unexpected(state.error());
+        auto loaded = detail::try_load_head(storage,
+                                            layout,
+                                            key,
+                                            physical,
+                                            (*temporary)->workspace.root,
+                                            sequence,
+                                            nullptr,
+                                            nullptr,
+                                            false);
+        if (!loaded) {
+            return std::unexpected(loaded.error());
         }
-        switch (*state) {
-            case detail::MarkerState::Absent:
-                return HeadMarkerState::Absent;
-            case detail::MarkerState::Valid:
-                return HeadMarkerState::Valid;
-            case detail::MarkerState::Invalid:
-                return HeadMarkerState::Invalid;
+        switch (loaded->state) {
+            case detail::HeadLoadState::Missing:
+                return HeadObjectState::Absent;
+            case detail::HeadLoadState::Valid:
+                return HeadObjectState::Valid;
+            case detail::HeadLoadState::Invalid:
+                return HeadObjectState::Invalid;
         }
         return std::unexpected(
-            detail::error(ErrorCode::InvalidMarker, "unknown marker state"));
+            detail::error(ErrorCode::InvalidMarker, "unknown HEAD state"));
     });
 }
 
-std::string marker_identifier(const RemoteLayout& layout,
-                              const HeadReference& reference) {
-    return marker_object(layout, reference);
-}
-
 std::expected<std::vector<std::string>, Error>
-list_remote_head_commit_ids(transport::Transport& storage,
-                            const RemoteLayout& layout) {
+list_remote_head_identifiers(transport::Transport& storage,
+                             const RemoteLayout& layout) {
     if (!transport::valid(storage)) {
         return std::unexpected(
             detail::error(ErrorCode::InvalidInput, "invalid transport"));
@@ -499,13 +555,14 @@ list_remote_head_commit_ids(transport::Transport& storage,
     }
     std::vector<std::string> heads;
     for (const auto& name : *listing) {
-        const auto object_path = layout.heads_prefix + name;
+        const auto object_path = name.starts_with(layout.heads_prefix)
+                                     ? name
+                                     : layout.heads_prefix + name;
         if (maintenance_protocol::is_control_object(layout, object_path)) {
             continue;
         }
-        auto ref = parse_marker_object(layout, object_path);
-        if (ref) {
-            heads.push_back(ref->commit_id);
+        if (parse_head_object(layout, object_path).has_value()) {
+            heads.push_back(object_path);
         }
     }
     detail::sort_unique(heads);

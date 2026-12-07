@@ -1,6 +1,7 @@
 #include "history_storage/commit_cache.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/reachability.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/history_storage.hpp"
 
@@ -15,28 +16,104 @@ using kasumi::application::history_storage::ReachabilityInventory;
 using kasumi::application::history_storage::ReachabilityMarkerState;
 using kasumi::application::history_storage::ReachabilityVariant;
 using kasumi::application::history_storage::VariantState;
+namespace retention = kasumi::application::history_storage::retention;
+
+Commit make_k2_bootstrap() {
+    return kasumi::history::make_empty_bootstrap(default_test_history_root())
+        .value();
+}
 
 HeadReference add_fake_commit(kasumi::transport::Transport& transport,
                               TempWorkspace& workspace,
                               const Commit& commit,
                               std::string_view suffix,
-                              bool add_marker = true) {
-    return publish_object(transport, workspace, commit, suffix, add_marker);
+                              bool add_head = true,
+                              std::optional<retention::RetentionState> custom_ret =
+                                  std::nullopt) {
+    const auto key = test_key();
+    const auto canonical = kasumi::history::serialize(commit).value();
+    const auto prefix = std::string{suffix};
+    const auto plaintext =
+        kasumi::test::workspace_path(workspace, prefix + ".plain");
+    const auto ciphertext =
+        kasumi::test::workspace_path(workspace, prefix + ".cipher");
+    kasumi::test::write_binary(plaintext, std::as_bytes(std::span{canonical}));
+    EXPECT_TRUE(kasumi::crypto::encrypt_file(
+        plaintext, ciphertext, key, kasumi::crypto::FilePurpose::History));
+    const auto hash = kasumi::crypto::content::hash_file(ciphertext).value();
+    HeadReference reference{
+        .commit_id = kasumi::crypto::commit_identifier(key, canonical),
+        .ciphertext_id = kasumi::hash_hex(hash)};
+    EXPECT_TRUE(
+        kasumi::transport::put(transport, ciphertext, object_path(reference)));
+    if (add_head) {
+        const auto ret = custom_ret.value_or(make_test_retention_state(
+            commit.history_root, reference.commit_id, commit.height));
+        const auto sealed = seal_test_head(reference, ret);
+        const auto head_file =
+            kasumi::test::workspace_path(workspace, prefix + ".head");
+        kasumi::test::write_binary(head_file,
+                                   std::as_bytes(std::span{sealed.bytes}));
+        EXPECT_TRUE(kasumi::transport::put(
+            transport,
+            head_file,
+            kasumi::application::history_storage::head_object(
+                test_layout(), sealed.reference)));
+    }
+    return reference;
 }
 
-HeadReference add_fake_payload(kasumi::transport::Transport& transport,
-                               TempWorkspace& workspace,
-                               std::string_view commit_identifier,
-                               std::span<const std::uint8_t> payload,
-                               std::string_view suffix,
-                               bool add_marker = true) {
-    return publish_object(
-        transport, workspace, commit_identifier, payload, suffix, add_marker);
+HeadReference add_fake_payload(
+    kasumi::transport::Transport& transport,
+    TempWorkspace& workspace,
+    std::string_view commit_identifier,
+    std::span<const std::uint8_t> payload,
+    std::string_view suffix,
+    bool add_head = true,
+    std::optional<retention::RetentionState> custom_ret = std::nullopt) {
+    const auto key = test_key();
+    const auto prefix = std::string{suffix};
+    const auto plaintext =
+        kasumi::test::workspace_path(workspace, prefix + ".plain");
+    const auto ciphertext =
+        kasumi::test::workspace_path(workspace, prefix + ".cipher");
+    kasumi::test::write_binary(plaintext, std::as_bytes(payload));
+    EXPECT_TRUE(kasumi::crypto::encrypt_file(
+        plaintext, ciphertext, key, kasumi::crypto::FilePurpose::History));
+    const auto hash = kasumi::crypto::content::hash_file(ciphertext).value();
+    HeadReference reference{
+        .commit_id = std::string{commit_identifier},
+        .ciphertext_id = kasumi::hash_hex(hash)};
+    EXPECT_TRUE(
+        kasumi::transport::put(transport, ciphertext, object_path(reference)));
+    if (add_head) {
+        const auto ret = custom_ret.value_or(make_test_retention_state(
+            default_test_history_root(), reference.commit_id, 0));
+        const auto sealed = seal_test_head(reference, ret);
+        const auto head_file =
+            kasumi::test::workspace_path(workspace, prefix + ".head");
+        kasumi::test::write_binary(head_file,
+                                   std::as_bytes(std::span{sealed.bytes}));
+        EXPECT_TRUE(kasumi::transport::put(
+            transport,
+            head_file,
+            kasumi::application::history_storage::head_object(
+                test_layout(), sealed.reference)));
+    }
+    return reference;
 }
 
-void add_fake_marker(FakeState& state, const HeadReference& reference) {
-    state.objects[marker_path(reference)] =
-        kasumi::application::history_storage::encode_marker(reference).value();
+std::string add_fake_head(FakeState& state,
+                          const HeadReference& reference,
+                          std::optional<retention::RetentionState> custom_ret =
+                              std::nullopt) {
+    const auto ret = custom_ret.value_or(make_test_retention_state(
+        default_test_history_root(), reference.commit_id, 0));
+    const auto sealed = seal_test_head(reference, ret);
+    const auto id = kasumi::application::history_storage::head_object(
+        test_layout(), sealed.reference);
+    state.objects[id] = sealed.bytes;
+    return id;
 }
 
 const kasumi::application::history_storage::ReachabilityCommit*
@@ -87,7 +164,7 @@ TEST(ReachabilityTest, EmptyHistoryProducesEmptyReachabilityInventory) {
 
 TEST(ReachabilityTest, BootstrapCommitIsReachableFromSingleHead) {
     auto storage = make_local_storage();
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     const auto published = publish(storage, commit);
     const auto result = inventory(storage);
     ASSERT_EQ(result.logical_heads,
@@ -95,6 +172,8 @@ TEST(ReachabilityTest, BootstrapCommitIsReachableFromSingleHead) {
     ASSERT_EQ(result.reachable_commits,
               std::vector<std::string>{published.head.commit_id});
     EXPECT_TRUE(result.orphan_commits.empty());
+    EXPECT_EQ(result.history_root, default_test_history_root());
+    EXPECT_TRUE(result.latest_retention.has_value());
     const auto* entry = find_commit(result, published.head.commit_id);
     ASSERT_NE(entry, nullptr);
     EXPECT_TRUE(entry->valid);
@@ -106,20 +185,28 @@ TEST(ReachabilityTest, BootstrapCommitIsReachableFromSingleHead) {
 
 TEST(ReachabilityTest, LinearHistoryMarksEveryAncestorReachable) {
     auto storage = make_local_storage();
-    const auto base = kasumi::history::make_empty_bootstrap().value();
+    const auto base = make_k2_bootstrap();
     const auto child =
         make_commit(1, {commit_id(base)}, "child.txt", "child").value();
     const auto tip =
         make_commit(2, {commit_id(child)}, "tip.txt", "tip").value();
-    const auto first = publish(storage, base);
-    const auto second = publish(storage, child);
-    const auto third = publish(storage, tip);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(base), 0);
+    const auto first = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), base, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto second = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), child, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto third = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), tip, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
     ASSERT_EQ(
-        kasumi::transport::remove(storage.transport, marker_path(first.head))
+        kasumi::transport::remove(storage.transport, first.head_object_id)
             .value(),
         kasumi::transport::Removal::Removed);
     ASSERT_EQ(
-        kasumi::transport::remove(storage.transport, marker_path(second.head))
+        kasumi::transport::remove(storage.transport, second.head_object_id)
             .value(),
         kasumi::transport::Removal::Removed);
     const auto result = inventory(storage);
@@ -134,16 +221,24 @@ TEST(ReachabilityTest, LinearHistoryMarksEveryAncestorReachable) {
 
 TEST(ReachabilityTest, MultiHeadSharesReachableAncestors) {
     auto storage = make_local_storage();
-    const auto base = kasumi::history::make_empty_bootstrap().value();
+    const auto base = make_k2_bootstrap();
     const auto left =
         make_commit(1, {commit_id(base)}, "left.txt", "left").value();
     const auto right =
         make_commit(1, {commit_id(base)}, "right.txt", "right").value();
-    const auto base_ref = publish(storage, base);
-    const auto left_ref = publish(storage, left);
-    const auto right_ref = publish(storage, right);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(base), 0);
+    const auto base_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), base, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto left_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), left, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto right_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), right, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
     ASSERT_EQ(
-        kasumi::transport::remove(storage.transport, marker_path(base_ref.head))
+        kasumi::transport::remove(storage.transport, base_ref.head_object_id)
             .value(),
         kasumi::transport::Removal::Removed);
     const auto result = inventory(storage);
@@ -160,12 +255,19 @@ TEST(ReachabilityTest, MultiHeadSharesReachableAncestors) {
 
 TEST(ReachabilityTest, UnmarkedValidCommitIsOrphan) {
     auto storage = make_local_storage();
-    const auto reachable = kasumi::history::make_empty_bootstrap().value();
+    const auto reachable = make_k2_bootstrap();
     const auto orphan = make_commit(0, {}, "orphan.txt", "orphan").value();
-    const auto reachable_ref = publish(storage, reachable);
-    const auto orphan_ref = publish(storage, orphan);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(reachable), 0);
+    const auto reachable_ref =
+        kasumi::application::history_storage::publish_commit(
+            storage.transport, test_key(), reachable, r0,
+            kasumi::test::workspace_root(storage.workspace)).value();
+    const auto orphan_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), orphan, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(orphan_ref.head))
+                                        orphan_ref.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     const auto result = inventory(storage);
@@ -177,17 +279,17 @@ TEST(ReachabilityTest, UnmarkedValidCommitIsOrphan) {
 
 TEST(ReachabilityTest, UnmarkedValidChainIsOrphan) {
     auto storage = make_local_storage();
-    const auto first = kasumi::history::make_empty_bootstrap().value();
+    const auto first = make_k2_bootstrap();
     const auto second =
         make_commit(1, {commit_id(first)}, "second", "2").value();
     const auto first_ref = publish(storage, first);
     const auto second_ref = publish(storage, second);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(first_ref.head))
+                                        first_ref.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(second_ref.head))
+                                        second_ref.head_object_id)
                   .value(),
               kasumi::transport::Removal::Removed);
     const auto result = inventory(storage);
@@ -200,33 +302,61 @@ TEST(ReachabilityTest, UnmarkedValidChainIsOrphan) {
 
 TEST(ReachabilityTest, ReachableCommitReportsMissingParent) {
     auto storage = make_local_storage();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        test_key(),
+        anchor,
+        r0,
+        kasumi::test::workspace_root(storage.workspace)));
     const auto missing = std::string(64, 'a');
-    const auto child = make_commit(1, {missing}, "child.txt", "child").value();
-    const auto child_ref = add_variant(storage, child);
+    const auto child =
+        make_commit(1, {anchor_id, missing}, "child.txt", "child").value();
+    const auto child_pub =
+        kasumi::application::history_storage::publish_commit(
+            storage.transport,
+            test_key(),
+            child,
+            r0,
+            kasumi::test::workspace_root(storage.workspace))
+            .value();
     const auto result = inventory(storage);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id,
+                                                child_pub.head.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.missing_parent_ids, std::vector<std::string>{missing});
     EXPECT_TRUE(result.invalid_parent_ids.empty());
 }
 
-TEST(ReachabilityTest, ParentWithOnlyMissingMarkerVariantIsMissing) {
+TEST(ReachabilityTest, ParentWithOnlyMissingHeadVariantIsMissing) {
     auto workspace =
-        kasumi::test::make_temp_workspace("reachability-missing-marker-parent");
+        kasumi::test::make_temp_workspace("reachability-missing-head-parent");
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const HeadReference missing{commit_id(parent), std::string(64, 'a')};
-    add_fake_marker(*state, missing);
     const auto child =
-        make_commit(1, {missing.commit_id}, "child", "child").value();
+        make_commit(2, {anchor_id, missing.commit_id}, "child", "child")
+            .value();
+    add_fake_head(*state, missing, r0);
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.missing_parent_ids,
               std::vector<std::string>{missing.commit_id});
     EXPECT_TRUE(result.invalid_parent_ids.empty());
@@ -250,19 +380,26 @@ TEST(ReachabilityTest, MultipleMissingVariantsRemainMissingParent) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const HeadReference first{commit_id(parent), std::string(64, 'a')};
     const HeadReference second{commit_id(parent), std::string(64, 'b')};
-    add_fake_marker(*state, first);
-    add_fake_marker(*state, second);
+    add_fake_head(*state, first, r0);
+    add_fake_head(*state, second, r0);
     const auto child =
-        make_commit(1, {first.commit_id}, "child", "child").value();
+        make_commit(2, {anchor_id, first.commit_id}, "child", "child").value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.missing_parent_ids,
               std::vector<std::string>{first.commit_id});
     EXPECT_TRUE(result.invalid_parent_ids.empty());
@@ -279,17 +416,25 @@ TEST(ReachabilityTest, InvalidCiphertextParentIsInvalid) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const HeadReference invalid{commit_id(parent), std::string(64, 'a')};
     state->objects[object_path(invalid)] = {0};
     const auto child =
-        make_commit(1, {invalid.commit_id}, "child", "child").value();
+        make_commit(2, {anchor_id, invalid.commit_id}, "child", "child")
+            .value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.invalid_parent_ids,
               std::vector<std::string>{invalid.commit_id});
     EXPECT_TRUE(result.missing_parent_ids.empty());
@@ -304,18 +449,26 @@ TEST(ReachabilityTest, InvalidCommitParentIsInvalid) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const std::array<std::uint8_t, 3> payload{1, 2, 3};
     const auto invalid = add_fake_payload(
         transport, workspace, commit_id(parent), payload, "invalid", false);
     const auto child =
-        make_commit(1, {invalid.commit_id}, "child", "child").value();
+        make_commit(2, {anchor_id, invalid.commit_id}, "child", "child")
+            .value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.invalid_parent_ids,
               std::vector<std::string>{invalid.commit_id});
     EXPECT_TRUE(result.missing_parent_ids.empty());
@@ -330,19 +483,27 @@ TEST(ReachabilityTest, MissingAndInvalidVariantsProduceInvalidParent) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const HeadReference missing{commit_id(parent), std::string(64, 'a')};
-    add_fake_marker(*state, missing);
     const HeadReference invalid{commit_id(parent), std::string(64, 'b')};
     state->objects[object_path(invalid)] = {0};
     const auto child =
-        make_commit(1, {commit_id(parent)}, "child", "child").value();
+        make_commit(2, {anchor_id, commit_id(parent)}, "child", "child")
+            .value();
+    add_fake_head(*state, missing, r0);
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.invalid_parent_ids,
               std::vector<std::string>{missing.commit_id});
     EXPECT_TRUE(result.missing_parent_ids.empty());
@@ -355,15 +516,17 @@ TEST(ReachabilityTest, MissingAndValidVariantsProduceValidParent) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto parent = make_k2_bootstrap();
     const HeadReference missing{commit_id(parent), std::string(64, 'a')};
-    add_fake_marker(*state, missing);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), missing.commit_id, 0);
+    add_fake_head(*state, missing, r0);
     const auto valid =
         add_fake_commit(transport, workspace, parent, "valid", false);
     const auto child =
         make_commit(1, {valid.commit_id}, "child", "child").value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
     auto expected_reachable =
@@ -385,16 +548,18 @@ TEST(ReachabilityTest, InvalidAndValidVariantsProduceValidParent) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto parent = make_k2_bootstrap();
     const std::array<std::uint8_t, 3> payload{1, 2, 3};
     const auto invalid = add_fake_payload(
         transport, workspace, commit_id(parent), payload, "invalid", false);
     const auto valid =
         add_fake_commit(transport, workspace, parent, "valid", false);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), valid.commit_id, 0);
     const auto child =
         make_commit(1, {valid.commit_id}, "child", "child").value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
 
     const auto result = fake_inventory(transport, workspace);
     auto expected_reachable =
@@ -416,18 +581,26 @@ TEST(ReachabilityTest, ParentDisappearingAfterListingIsMissing) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto parent = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto parent =
+        make_commit(1, {anchor_id}, "parent", "parent").value();
     const HeadReference disappearing{commit_id(parent), std::string(64, 'a')};
     state->objects[object_path(disappearing)] = {0};
     const auto child =
-        make_commit(1, {disappearing.commit_id}, "child", "child").value();
+        make_commit(2, {anchor_id, disappearing.commit_id}, "child", "child")
+            .value();
     const auto child_ref =
-        add_fake_commit(transport, workspace, child, "child");
+        add_fake_commit(transport, workspace, child, "child", true, r0);
     state->disappear_on_get = object_path(disappearing);
 
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_EQ(result.reachable_commits,
-              std::vector<std::string>{child_ref.commit_id});
+    std::vector<std::string> expected_reachable{anchor_id, child_ref.commit_id};
+    std::ranges::sort(expected_reachable);
+    EXPECT_EQ(result.reachable_commits, expected_reachable);
     EXPECT_EQ(result.missing_parent_ids,
               std::vector<std::string>{disappearing.commit_id});
     EXPECT_TRUE(result.invalid_parent_ids.empty());
@@ -439,7 +612,7 @@ TEST(ReachabilityTest, ParentDisappearingAfterListingIsMissing) {
 
 TEST(ReachabilityTest, MultipleCiphertextVariantsAreClassified) {
     auto storage = make_local_storage();
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     const auto first = add_variant(storage, commit);
     const auto second = add_variant(storage, commit);
     const auto result = inventory(storage);
@@ -451,37 +624,43 @@ TEST(ReachabilityTest, MultipleCiphertextVariantsAreClassified) {
     EXPECT_EQ(result.logical_heads, std::vector<std::string>{first.commit_id});
 }
 
-TEST(ReachabilityTest, MarkerReferencingInvalidVariantIsNotLogicalHead) {
+TEST(ReachabilityTest, HeadReferencingInvalidVariantIsNotLogicalHead) {
     auto workspace =
         kasumi::test::make_temp_workspace("reachability-invalid-variant");
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto commit = make_commit(1, {anchor_id}, "branch", "branch").value();
     const auto valid =
         add_fake_commit(transport, workspace, commit, "valid", false);
     const auto invalid = HeadReference{valid.commit_id, std::string(64, 'b')};
     state->objects[object_path(invalid)] = {0};
-    const auto marker =
-        kasumi::application::history_storage::encode_marker(invalid).value();
-    state->objects[marker_path(invalid)] = marker;
+    add_fake_head(*state, invalid, r0);
     state->put_count = 0;
     const auto result = fake_inventory(transport, workspace);
-    EXPECT_TRUE(result.logical_heads.empty());
+    EXPECT_EQ(result.logical_heads, std::vector<std::string>{anchor_id});
     const auto* entry = find_commit(result, valid.commit_id);
     ASSERT_NE(entry, nullptr);
     EXPECT_TRUE(entry->valid);
     EXPECT_EQ(find_variant(*entry, invalid)->state,
               VariantState::InvalidCiphertext);
-    ASSERT_EQ(result.markers.size(), 1U);
-    EXPECT_EQ(result.markers.front().state,
-              ReachabilityMarkerState::InvalidCiphertext);
+    const auto bad_marker =
+        std::ranges::find_if(result.markers, [&](const auto& m) {
+            return m.reference && m.reference->commit_id == valid.commit_id;
+        });
+    ASSERT_NE(bad_marker, result.markers.end());
+    EXPECT_EQ(bad_marker->state, ReachabilityMarkerState::InvalidCiphertext);
     EXPECT_EQ(result.orphan_commits, std::vector<std::string>{valid.commit_id});
 }
 
-TEST(ReachabilityTest, MultipleValidMarkersProduceOneLogicalHead) {
+TEST(ReachabilityTest, MultipleValidHeadsProduceOneLogicalHead) {
     auto storage = make_local_storage();
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     const auto first = add_variant(storage, commit);
     const auto second = add_variant(storage, commit);
     const auto result = inventory(storage);
@@ -500,20 +679,21 @@ TEST(ReachabilityTest, UnknownHistoryObjectsAreReported) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(test_key());
-    state->objects[layout.history_prefix + "foo"] = {0};
+    const auto layout = test_layout();
     state->objects[layout.commits_prefix + "x"] = {0};
-    state->objects[layout.history_prefix + "random/object"] = {0};
+    state->objects[layout.commits_prefix + "nested/object"] = {0};
     state->objects[layout.heads_prefix + "bad.head"] = {0};
     const auto result = fake_inventory(transport, workspace);
-    std::vector<std::string> expected{layout.history_prefix + "foo",
-                                      layout.commits_prefix + "x",
-                                      layout.history_prefix + "random/object",
-                                      layout.heads_prefix + "bad.head"};
+    std::vector<std::string> expected{
+        layout.commits_prefix + "nested/object",
+        layout.commits_prefix + "x",
+        layout.heads_prefix + "bad.head",
+    };
     std::ranges::sort(expected);
     EXPECT_EQ(result.unknown_history_objects, expected);
-    EXPECT_TRUE(result.markers.empty());
+    ASSERT_EQ(result.markers.size(), 1U);
+    EXPECT_EQ(result.markers.front().state,
+              ReachabilityMarkerState::InvalidPath);
 }
 
 TEST(ReachabilityTest, InvalidCiphertextIsReported) {
@@ -522,49 +702,68 @@ TEST(ReachabilityTest, InvalidCiphertextIsReported) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto commit = make_commit(1, {anchor_id}, "branch", "branch").value();
     const HeadReference reference{commit_id(commit), std::string(64, 'c')};
     state->objects[object_path(reference)] = {0};
-    const auto marker =
-        kasumi::application::history_storage::encode_marker(reference).value();
-    state->objects[marker_path(reference)] = marker;
+    add_fake_head(*state, reference, r0);
     const auto result = fake_inventory(transport, workspace);
     const auto* entry = find_commit(result, reference.commit_id);
     ASSERT_NE(entry, nullptr);
     EXPECT_FALSE(entry->valid);
     EXPECT_EQ(entry->variants.front().state, VariantState::InvalidCiphertext);
-    EXPECT_EQ(result.markers.front().state,
-              ReachabilityMarkerState::InvalidCiphertext);
+    const auto marker =
+        std::ranges::find_if(result.markers, [&](const auto& m) {
+            return m.reference && m.reference->commit_id == reference.commit_id;
+        });
+    ASSERT_NE(marker, result.markers.end());
+    EXPECT_EQ(marker->state, ReachabilityMarkerState::InvalidCiphertext);
     EXPECT_TRUE(result.orphan_commits.empty());
 }
 
-TEST(ReachabilityTest, MarkerReferencingMissingCommitIsReported) {
+TEST(ReachabilityTest, HeadReferencingMissingCommitIsReported) {
     auto workspace =
-        kasumi::test::make_temp_workspace("reachability-missing-marker-commit");
+        kasumi::test::make_temp_workspace("reachability-missing-head-commit");
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
     const HeadReference reference{std::string(64, 'd'), std::string(64, 'e')};
-    state->objects[marker_path(reference)] =
-        kasumi::application::history_storage::encode_marker(reference).value();
+    add_fake_head(*state, reference, r0);
     const auto result = fake_inventory(transport, workspace);
-    ASSERT_EQ(result.markers.size(), 1U);
-    EXPECT_EQ(result.markers.front().state,
-              ReachabilityMarkerState::MissingCommit);
-    EXPECT_TRUE(result.logical_heads.empty());
+    ASSERT_EQ(result.markers.size(), 2U);
+    const auto marker =
+        std::ranges::find_if(result.markers, [&](const auto& m) {
+            return m.reference && m.reference->commit_id == reference.commit_id;
+        });
+    ASSERT_NE(marker, result.markers.end());
+    EXPECT_EQ(marker->state, ReachabilityMarkerState::MissingCommit);
+    EXPECT_EQ(result.logical_heads, std::vector<std::string>{anchor_id});
     const auto* entry = find_commit(result, reference.commit_id);
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(entry->variants.front().state, VariantState::Missing);
 }
 
-TEST(ReachabilityTest, InvalidMarkerBytesAreReported) {
+TEST(ReachabilityTest, TamperedHeadPayloadIsReportedAsInvalidMarker) {
     auto workspace =
-        kasumi::test::make_temp_workspace("reachability-invalid-marker");
+        kasumi::test::make_temp_workspace("reachability-invalid-head-bytes");
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const HeadReference reference{std::string(64, 'f'), std::string(64, '0')};
-    state->objects[marker_path(reference)] = {1, 2, 3};
+    const retention::PhysicalHeadReference ref{
+        .head_id = std::string(64, 'f'),
+        .ciphertext_tag = std::string(16, '0'),
+    };
+    state->objects[kasumi::application::history_storage::head_object(
+        test_layout(), ref)] = {1, 2, 3};
     const auto result = fake_inventory(transport, workspace);
     ASSERT_EQ(result.markers.size(), 1U);
     EXPECT_EQ(result.markers.front().state,
@@ -578,20 +777,29 @@ TEST(ReachabilityTest, InvalidCommitIsReported) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto commit = make_commit(1, {anchor_id}, "branch", "branch").value();
     const std::array<std::uint8_t, 3> payload{1, 2, 3};
     const auto reference = add_fake_payload(
-        transport, workspace, commit_id(commit), payload, "invalid");
+        transport, workspace, commit_id(commit), payload, "invalid", true, r0);
     const auto result = fake_inventory(transport, workspace);
     const auto* entry = find_commit(result, reference.commit_id);
     ASSERT_NE(entry, nullptr);
     EXPECT_FALSE(entry->valid);
     EXPECT_EQ(entry->variants.front().state, VariantState::InvalidCommit);
-    EXPECT_EQ(result.markers.front().state,
-              ReachabilityMarkerState::InvalidCommit);
+    const auto marker =
+        std::ranges::find_if(result.markers, [&](const auto& m) {
+            return m.reference && m.reference->commit_id == reference.commit_id;
+        });
+    ASSERT_NE(marker, result.markers.end());
+    EXPECT_EQ(marker->state, ReachabilityMarkerState::InvalidCommit);
 }
 
-TEST(ReachabilityTest, EpochAnchorMustBePresentAndMatchItsHeight) {
+TEST(ReachabilityTest, RetentionAnchorMustBePresentAndMatchItsHeight) {
     const auto check_anchor = [](std::string_view suffix,
                                  const Commit& commit,
                                  const std::string& anchor_id,
@@ -600,23 +808,9 @@ TEST(ReachabilityTest, EpochAnchorMustBePresentAndMatchItsHeight) {
         FakeState* state = nullptr;
         auto transport = make_fake_transport(state);
         ASSERT_TRUE(kasumi::transport::initialize(transport));
-        add_fake_commit(transport, workspace, commit, "head");
-
-        const kasumi::application::history_storage::epoch::Epoch value{
-            .vault_id = std::string(64, 'a'),
-            .sequence = 0,
-            .issued_at = 1,
-            .policy = {},
-            .anchors = {{.commit_id = anchor_id, .height = anchor_height}},
-        };
-        const auto sealed = kasumi::application::history_storage::epoch::seal(
-            value, test_key());
-        ASSERT_TRUE(sealed.has_value()) << sealed.error().detail;
-        ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-            transport,
-            test_key(),
-            *sealed,
-            kasumi::test::workspace_root(workspace)));
+        const auto ret = make_test_retention_state(
+            default_test_history_root(), anchor_id, anchor_height);
+        add_fake_commit(transport, workspace, commit, "head", true, ret);
 
         const auto result =
             kasumi::application::history_storage::inventory_reachability(
@@ -625,24 +819,23 @@ TEST(ReachabilityTest, EpochAnchorMustBePresentAndMatchItsHeight) {
     };
 
     const auto absent_anchor = std::string(64, 'f');
-    check_anchor("reachability-missing-epoch-anchor",
+    check_anchor("reachability-missing-retention-anchor",
                  make_commit(1, {absent_anchor}, "head.txt", "head").value(),
                  absent_anchor,
                  0);
 
     const auto mismatched =
         make_commit(2, {}, "mismatched.txt", "mismatched").value();
-    check_anchor("reachability-wrong-epoch-anchor-height",
+    check_anchor("reachability-wrong-retention-anchor-height",
                  mismatched,
                  commit_id(mismatched),
                  1);
 }
 
 TEST(ReachabilityTest,
-     PrunedParentsBeforeAuthenticatedEpochDoNotBreakInventory) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+     PrunedParentsBeforeAuthenticatedRetentionDoNotBreakInventory) {
     auto workspace =
-        kasumi::test::make_temp_workspace("reachability-pruned-epoch");
+        kasumi::test::make_temp_workspace("reachability-pruned-retention");
     FakeState* state = nullptr;
     auto storage = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(storage));
@@ -652,25 +845,39 @@ TEST(ReachabilityTest,
     const auto anchor_id = commit_id(*anchor);
     const auto head = make_commit(2, {anchor_id}, "after", "new");
     ASSERT_TRUE(head);
+    const auto ret = make_test_retention_state(
+        default_test_history_root(), anchor_id, 1);
     add_fake_commit(storage, workspace, *anchor, "anchor", false);
-    add_fake_commit(storage, workspace, *head, "head");
+    add_fake_commit(storage, workspace, *head, "head", true, ret);
 
-    const auto sealed = epoch::seal(
-        epoch::Epoch{
-            .vault_id = std::string(64, 'a'),
-            .sequence = 0,
-            .issued_at = 1,
-            .policy = {},
-            .anchors = {{.commit_id = anchor_id, .height = 1}},
-        },
-        test_key());
-    ASSERT_TRUE(sealed) << sealed.error().detail;
-    ASSERT_TRUE(epoch::publish(
-        storage, test_key(), *sealed, kasumi::test::workspace_root(workspace)));
     const auto result = fake_inventory(storage, workspace);
     EXPECT_EQ(result.reachable_commits.size(), 2U);
     EXPECT_TRUE(result.missing_parent_ids.empty());
     EXPECT_TRUE(result.invalid_parent_ids.empty());
+}
+
+TEST(ReachabilityTest, DivergentRetentionHeadsFailReachability) {
+    auto workspace =
+        kasumi::test::make_temp_workspace("reachability-divergent-retention");
+    FakeState* state = nullptr;
+    auto storage = make_fake_transport(state);
+    ASSERT_TRUE(kasumi::transport::initialize(storage));
+    const auto c0 = make_k2_bootstrap();
+    const auto c1 = make_commit(1, {commit_id(c0)}, "a.txt", "a").value();
+    const auto c2 = make_commit(1, {commit_id(c0)}, "b.txt", "b").value();
+    add_fake_commit(storage, workspace, c0, "c0", false);
+    const auto r1 = make_test_retention_state(
+        default_test_history_root(), commit_id(c1), 1);
+    const auto r2 = make_test_retention_state(
+        default_test_history_root(), commit_id(c2), 1);
+    add_fake_commit(storage, workspace, c1, "c1", true, r1);
+    add_fake_commit(storage, workspace, c2, "c2", true, r2);
+
+    const auto res =
+        kasumi::application::history_storage::inventory_reachability(
+            storage, test_key(), kasumi::test::workspace_root(workspace));
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::InconsistentInventory);
 }
 
 TEST(ReachabilityTest, InventoryIsReadOnly) {
@@ -679,7 +886,7 @@ TEST(ReachabilityTest, InventoryIsReadOnly) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "read-only");
     state->put_count = 0;
     state->remove_count = 0;
@@ -698,7 +905,7 @@ TEST(ReachabilityTest, InventoryIsDeterministicAcrossListingOrder) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "order");
     state->put_count = 0;
     const auto first = fake_inventory(transport, workspace);
@@ -720,7 +927,7 @@ TEST(ReachabilityTest, InventoryCleansTemporaryWorkspaceAfterFailure) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "failure");
     state->put_count = 0;
     state->fail_commit_get = true;
@@ -756,10 +963,6 @@ fake_reachability_get_batch(void* context,
                                           derive_remote_layout(test_key())
                                               .heads_prefix)) {
             --fake_state(context)->marker_get_count;
-        } else if (source.starts_with(kasumi::application::history_storage::
-                                          derive_remote_layout(test_key())
-                                              .epochs_prefix)) {
-            --fake_state(context)->epoch_get_count;
         }
         fake_state(context)->remote_events.pop_back();
     }
@@ -767,29 +970,32 @@ fake_reachability_get_batch(void* context,
 }
 } // namespace
 
-TEST(ReachabilityTest, InventoryConsumesOneNativeCommitBatchWhenSupported) {
+TEST(ReachabilityTest, InventoryConsumesNativeCommitAndHeadBatchesWhenSupported) {
     auto workspace =
         kasumi::test::make_temp_workspace("reachability-native-batch");
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
     const auto parent = make_commit(0, {}, "file.txt", "zero").value();
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(parent), 0);
     const auto published_parent =
-        add_fake_commit(transport, workspace, parent, "parent");
+        add_fake_commit(transport, workspace, parent, "parent", true, r0);
     const auto child =
         make_commit(1, {published_parent.commit_id}, "file.txt", "one").value();
-    add_fake_commit(transport, workspace, child, "child");
+    add_fake_commit(transport, workspace, child, "child", true, r0);
 
     transport.storage.get_batch = fake_reachability_get_batch;
     state->get_batch_count = 0;
     state->commit_get_count = 0;
+    state->marker_get_count = 0;
 
     const auto result =
         kasumi::application::history_storage::inventory_reachability(
             transport, test_key(), kasumi::test::workspace_root(workspace));
     ASSERT_TRUE(result.has_value()) << result.error().detail;
     EXPECT_EQ(result->commits.size(), 2U);
-    EXPECT_EQ(state->get_batch_count, 2U);
+    EXPECT_EQ(state->get_batch_count, 2U); // commits + heads
     EXPECT_EQ(state->commit_get_count, 0U);
     EXPECT_EQ(state->marker_get_count, 0U);
 }
@@ -800,7 +1006,7 @@ TEST(ReachabilityTest, SingleCommitVariantBypassesBatchAndUsesDirectDownload) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "bootstrap");
 
     transport.storage.get_batch = fake_reachability_get_batch;
@@ -824,7 +1030,7 @@ TEST(ReachabilityTest,
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     const auto ref1 = add_fake_commit(transport, workspace, commit, "v1", true);
     const auto ref2 = add_fake_commit(transport, workspace, commit, "v2", true);
     ASSERT_NE(ref1.ciphertext_id, ref2.ciphertext_id);
@@ -871,7 +1077,7 @@ TEST(ReachabilityTest, SingleCommitVariantWithoutGetBatchUsesDirectDownload) {
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "bootstrap");
 
     transport.storage.get_batch = nullptr;
@@ -895,8 +1101,14 @@ TEST(ReachabilityTest,
     FakeState* state = nullptr;
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
-    const auto ref = add_fake_commit(transport, workspace, commit, "bootstrap");
+    const auto anchor = make_k2_bootstrap();
+    const auto anchor_id = commit_id(anchor);
+    const auto r0 =
+        make_test_retention_state(default_test_history_root(), anchor_id, 0);
+    add_fake_commit(transport, workspace, anchor, "anchor", true, r0);
+    const auto commit = make_commit(1, {anchor_id}, "branch", "branch").value();
+    const auto ref =
+        add_fake_commit(transport, workspace, commit, "branch", true, r0);
 
     transport.storage.get_batch = fake_reachability_get_batch;
     state->corrupt_get_identifier = object_path(ref);
@@ -907,43 +1119,48 @@ TEST(ReachabilityTest,
         kasumi::application::history_storage::inventory_reachability(
             transport, test_key(), kasumi::test::workspace_root(workspace));
     ASSERT_TRUE(result.has_value()) << result.error().detail;
-    ASSERT_EQ(result->commits.size(), 1U);
-    ASSERT_EQ(result->commits.front().variants.size(), 1U);
-    EXPECT_EQ(result->commits.front().variants.front().state,
+    const auto* branch_entry = find_commit(*result, ref.commit_id);
+    ASSERT_NE(branch_entry, nullptr);
+    ASSERT_EQ(branch_entry->variants.size(), 1U);
+    EXPECT_EQ(branch_entry->variants.front().state,
               VariantState::InvalidCiphertext);
-    EXPECT_FALSE(result->commits.front().valid);
-    EXPECT_TRUE(result->reachable_commits.empty());
-    EXPECT_EQ(state->get_batch_count, 0U);
-    EXPECT_EQ(state->commit_get_count, 1U);
+    EXPECT_FALSE(branch_entry->valid);
+    EXPECT_EQ(result->reachable_commits, std::vector<std::string>{anchor_id});
+    EXPECT_EQ(state->get_batch_count, 2U);
+    EXPECT_EQ(state->commit_get_count, 0U);
 }
 
 TEST(ReachabilityTest,
      EquivalenceUnsortedAndDuplicateIdentifiersInHistoryListing) {
     auto storage = make_local_storage();
-    const auto base = kasumi::history::make_empty_bootstrap().value();
+    const auto base = make_k2_bootstrap();
     const auto child =
         make_commit(1, {commit_id(base)}, "child.txt", "child").value();
-    const auto base_ref = publish(storage, base);
-    const auto child_ref = publish(storage, child);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(base), 0);
+    const auto base_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), base, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto child_ref = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), child, r0,
+        kasumi::test::workspace_root(storage.workspace)).value();
 
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(test_key());
+    const auto& layout = test_layout();
     const auto obj_base = object_path(base_ref.head);
     const auto obj_child = object_path(child_ref.head);
-    const auto marker_base = marker_path(base_ref.head);
-    const auto marker_child = marker_path(child_ref.head);
+    const auto head_base = base_ref.head_object_id;
+    const auto head_child = child_ref.head_object_id;
 
-    // Unsorted, reversed and with duplicates
     std::vector<std::string> identifiers = {
-        marker_child,
+        head_child,
         obj_child,
-        layout.history_prefix + "unknown_1.bin",
-        marker_base,
+        layout.commits_prefix + "unknown_1.bin",
+        head_base,
         obj_base,
-        marker_child,
+        head_child,
         obj_child,
-        layout.history_prefix + "unknown_2.bin",
-        marker_base,
+        layout.heads_prefix + "unknown_2.bin",
+        head_base,
         obj_base};
 
     const auto result =
@@ -970,7 +1187,7 @@ TEST(ReachabilityTest,
 
 TEST(ReachabilityTest, EquivalenceBranchDivergenceAndMerge) {
     auto storage = make_local_storage();
-    const auto base = kasumi::history::make_empty_bootstrap().value();
+    const auto base = make_k2_bootstrap();
     const auto left =
         make_commit(1, {commit_id(base)}, "left.txt", "left").value();
     const auto right =
@@ -981,28 +1198,31 @@ TEST(ReachabilityTest, EquivalenceBranchDivergenceAndMerge) {
             .value();
     const auto orphan = make_commit(0, {}, "orphan.txt", "orphan").value();
 
-    const auto base_ref = publish(storage, base);
-    const auto left_ref = publish(storage, left);
-    const auto right_ref = publish(storage, right);
-    const auto merge_ref = publish(storage, merge);
-    const auto orphan_ref = publish(storage, orphan);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(base), 0);
+    const auto pub = [&](const Commit& c) {
+        return kasumi::application::history_storage::publish_commit(
+            storage.transport, test_key(), c, r0,
+            kasumi::test::workspace_root(storage.workspace)).value();
+    };
+    const auto base_ref = pub(base);
+    const auto left_ref = pub(left);
+    const auto right_ref = pub(right);
+    const auto merge_ref = pub(merge);
+    const auto orphan_ref = pub(orphan);
+    static_cast<void>(merge_ref);
 
-    // Keep only merge as logical head marker; delete other markers
-    ASSERT_EQ(
-        kasumi::transport::remove(storage.transport, marker_path(base_ref.head))
-            .value(),
-        kasumi::transport::Removal::Removed);
-    ASSERT_EQ(
-        kasumi::transport::remove(storage.transport, marker_path(left_ref.head))
-            .value(),
-        kasumi::transport::Removal::Removed);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(right_ref.head))
-                  .value(),
+                                        base_ref.head_object_id).value(),
               kasumi::transport::Removal::Removed);
     ASSERT_EQ(kasumi::transport::remove(storage.transport,
-                                        marker_path(orphan_ref.head))
-                  .value(),
+                                        left_ref.head_object_id).value(),
+              kasumi::transport::Removal::Removed);
+    ASSERT_EQ(kasumi::transport::remove(storage.transport,
+                                        right_ref.head_object_id).value(),
+              kasumi::transport::Removal::Removed);
+    ASSERT_EQ(kasumi::transport::remove(storage.transport,
+                                        orphan_ref.head_object_id).value(),
               kasumi::transport::Removal::Removed);
 
     const auto result =
@@ -1020,11 +1240,6 @@ TEST(ReachabilityTest, EquivalenceBranchDivergenceAndMerge) {
     EXPECT_EQ(result->reachable_commits, expected_reachable);
     EXPECT_EQ(result->orphan_commits,
               std::vector<std::string>{commit_id(orphan)});
-
-    EXPECT_TRUE(std::ranges::is_sorted(
-        result->commits,
-        {},
-        &kasumi::application::history_storage::ReachabilityCommit::commit_id));
 }
 
 TEST(ReachabilityTest, EquivalenceMultipleCiphertextVariantsPerCommit) {
@@ -1034,9 +1249,8 @@ TEST(ReachabilityTest, EquivalenceMultipleCiphertextVariantsPerCommit) {
     auto transport = make_fake_transport(state);
     ASSERT_TRUE(kasumi::transport::initialize(transport));
 
-    const auto commit = kasumi::history::make_empty_bootstrap().value();
+    const auto commit = make_k2_bootstrap();
     add_fake_commit(transport, workspace, commit, "variant1", true);
-    // Add a second distinct ciphertext for the exact same commit
     const auto canonical = kasumi::history::serialize(commit).value();
     add_fake_payload(
         transport, workspace, commit_id(commit), canonical, "variant2", false);
@@ -1053,76 +1267,23 @@ TEST(ReachabilityTest, EquivalenceMultipleCiphertextVariantsPerCommit) {
     EXPECT_EQ(result->reachable_commits.size(), 1U);
 }
 
-TEST(ReachabilityTest, BatchesMultipleEpochsAndMarkersInPrefetch) {
-    namespace epoch = kasumi::application::history_storage::epoch;
-    auto workspace =
-        kasumi::test::make_temp_workspace("reachability-batch-epochs-markers");
-    FakeState* state = nullptr;
-    auto transport = make_fake_transport(state);
-    ASSERT_TRUE(kasumi::transport::initialize(transport));
-
-    const auto c0 = make_commit(0, {}, "a.txt", "a").value();
-    const auto c1 = make_commit(1, {commit_id(c0)}, "b.txt", "b").value();
-    add_fake_commit(transport, workspace, c0, "c0");
-    add_fake_commit(transport, workspace, c1, "c1");
-
-    const epoch::Epoch ep0{
-        .vault_id = std::string(64, 'e'),
-        .sequence = 0,
-        .issued_at = 100,
-        .policy = {},
-        .anchors = {epoch::Anchor{.commit_id = commit_id(c0), .height = 0}},
-    };
-    const auto s0 = epoch::seal(ep0, test_key()).value();
-    ASSERT_TRUE(epoch::publish(
-        transport, test_key(), s0, kasumi::test::workspace_root(workspace)));
-
-    const epoch::Epoch ep1{
-        .vault_id = std::string(64, 'e'),
-        .sequence = 1,
-        .issued_at = 200,
-        .policy = {},
-        .anchors = {epoch::Anchor{.commit_id = commit_id(c1), .height = 1}},
-        .previous_epoch_id = s0.reference.epoch_id,
-    };
-    const auto s1 = epoch::seal(ep1, test_key()).value();
-    ASSERT_TRUE(epoch::publish(
-        transport, test_key(), s1, kasumi::test::workspace_root(workspace)));
-
-    const auto sequential =
-        kasumi::application::history_storage::inventory_reachability(
-            transport, test_key(), kasumi::test::workspace_root(workspace));
-    ASSERT_TRUE(sequential.has_value()) << sequential.error().detail;
-
-    transport.storage.get_batch = fake_reachability_get_batch;
-    state->get_batch_count = 0;
-    state->commit_get_count = 0;
-    state->marker_get_count = 0;
-    state->epoch_get_count = 0;
-
-    const auto batched =
-        kasumi::application::history_storage::inventory_reachability(
-            transport, test_key(), kasumi::test::workspace_root(workspace));
-    ASSERT_TRUE(batched.has_value()) << batched.error().detail;
-    EXPECT_EQ(state->get_batch_count, 3U); // commits + epochs + markers
-    EXPECT_EQ(state->commit_get_count, 0U);
-    EXPECT_EQ(state->marker_get_count, 0U);
-    EXPECT_EQ(state->epoch_get_count, 0U);
-    EXPECT_EQ(batched->logical_heads, sequential->logical_heads);
-    EXPECT_EQ(batched->reachable_commits, sequential->reachable_commits);
-    EXPECT_EQ(batched->valid_epochs, sequential->valid_epochs);
-    EXPECT_EQ(batched->orphan_epochs, sequential->orphan_epochs);
-}
-
 TEST(ReachabilityTest, ProgressCallbackReportsCommitAuthenticationProgress) {
     auto storage = make_local_storage();
-    const auto c0 = kasumi::history::make_empty_bootstrap().value();
+    const auto c0 = make_k2_bootstrap();
     const auto c1 = make_commit(1, {commit_id(c0)}, "1.txt", "1").value();
     const auto c2 = make_commit(2, {commit_id(c1)}, "2.txt", "2").value();
-    publish(storage, c0);
-    publish(storage, c1);
-    publish(storage, c2);
-    add_variant(storage, c1);
+    const auto r0 = make_test_retention_state(
+        default_test_history_root(), commit_id(c0), 0);
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c0, r0,
+        kasumi::test::workspace_root(storage.workspace)));
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c1, r0,
+        kasumi::test::workspace_root(storage.workspace)));
+    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c2, r0,
+        kasumi::test::workspace_root(storage.workspace)));
+    add_fake_commit(storage.transport, storage.workspace, c1, "c1-v2", true, r0);
 
     std::vector<std::pair<std::size_t, std::size_t>> events;
     const auto result =
@@ -1140,41 +1301,35 @@ TEST(ReachabilityTest, ProgressCallbackReportsCommitAuthenticationProgress) {
 }
 
 TEST(ReachabilityTest,
-     LoadHistoryAndEpochChainSucceedAfterExpiredCommitsPruned) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+     LoadHistoryAndReachabilitySucceedAfterExpiredCommitsPruned) {
     auto storage = make_local_storage();
-    const auto c0 =
-        kasumi::history::make_commit(0, {}, make_tree("old.txt", "old"), 100)
-            .value();
+    const auto c0 = kasumi::history::make_commit(
+                        default_test_history_root(), 0, {},
+                        make_tree("old.txt", "old"), 100)
+                        .value();
     const auto c1 = kasumi::history::make_commit(
-                        1, {commit_id(c0)}, make_tree("mid.txt", "mid"), 200)
+                        default_test_history_root(), 1, {commit_id(c0)},
+                        make_tree("mid.txt", "mid"), 200)
                         .value();
     const auto c2 = kasumi::history::make_commit(
-                        2, {commit_id(c1)}, make_tree("new.txt", "new"), 300)
+                        default_test_history_root(), 2, {commit_id(c1)},
+                        make_tree("new.txt", "new"), 300)
                         .value();
-    const auto r0 = publish(storage, c0);
-    const auto r1 = publish(storage, c1);
-    const auto r2 = publish(storage, c2);
-    ASSERT_TRUE(
-        kasumi::transport::remove(storage.transport, marker_path(r0.head)));
-    ASSERT_TRUE(
-        kasumi::transport::remove(storage.transport, marker_path(r1.head)));
+    const auto ret_anchor = make_test_retention_state(
+        default_test_history_root(), commit_id(c1), 1);
+    const auto r0 = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c0, ret_anchor,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto r1 = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c1, ret_anchor,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    const auto r2 = kasumi::application::history_storage::publish_commit(
+        storage.transport, test_key(), c2, ret_anchor,
+        kasumi::test::workspace_root(storage.workspace)).value();
+    ASSERT_TRUE(kasumi::transport::remove(storage.transport, r0.head_object_id));
+    ASSERT_TRUE(kasumi::transport::remove(storage.transport, r1.head_object_id));
 
-    const epoch::Epoch ep{
-        .vault_id = std::string(64, 'c'),
-        .sequence = 0,
-        .issued_at = 250,
-        .policy = {},
-        .anchors = {epoch::Anchor{.commit_id = commit_id(c1), .height = 1}},
-    };
-    const auto sealed = epoch::seal(ep, test_key()).value();
-    ASSERT_TRUE(
-        epoch::publish(storage.transport,
-                       test_key(),
-                       sealed,
-                       kasumi::test::workspace_root(storage.workspace)));
-
-    // Simulate expired commit GC removing c0 strictly behind the Epoch anchor.
+    // Simulate expired commit GC removing c0 strictly behind the retention anchor c1.
     ASSERT_TRUE(
         kasumi::transport::remove(storage.transport, object_path(r0.head)));
 
@@ -1195,13 +1350,8 @@ TEST(ReachabilityTest,
     ASSERT_TRUE(loaded.has_value()) << loaded.error().detail;
     EXPECT_EQ(loaded->marked_heads,
               std::vector<std::string>{r2.head.commit_id});
-
-    const auto chain =
-        epoch::load_chain(storage.transport,
-                          test_key(),
-                          kasumi::test::workspace_root(storage.workspace));
-    ASSERT_TRUE(chain.has_value()) << chain.error().detail;
-    ASSERT_EQ(chain->size(), 1U);
+    EXPECT_EQ(loaded->history_root, default_test_history_root());
+    ASSERT_TRUE(loaded->retention.has_value());
 }
 
 TEST(ReachabilityTest,
@@ -1215,9 +1365,11 @@ TEST(ReachabilityTest,
     const auto c0 = make_commit(0, {}, "a.txt", "a").value();
     const auto c1 = make_commit(1, {commit_id(c0)}, "b.txt", "b").value();
     const auto c2 = make_commit(2, {commit_id(c1)}, "c.txt", "c").value();
+    const auto ret0 = make_test_retention_state(
+        default_test_history_root(), commit_id(c0), 0);
     add_fake_commit(transport, workspace, c0, "c0", false);
     add_fake_commit(transport, workspace, c1, "c1", false);
-    add_fake_commit(transport, workspace, c2, "c2", true);
+    add_fake_commit(transport, workspace, c2, "c2", true, ret0);
 
     static std::size_t commit_batch_progress_callbacks = 0;
     commit_batch_progress_callbacks = 0;

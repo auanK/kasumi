@@ -1,6 +1,7 @@
 #include "history_storage/activity.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/history_storage.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "core/hasher.hpp"
 #include "core/history.hpp"
 #include "core/node.hpp"
@@ -70,41 +71,53 @@ std::vector<std::uint8_t> make_kpak_plaintext_seed() {
     struct Item {
         kasumi::Hash hash{};
         std::string payload;
+        std::string aux_name;
     };
     std::array<Item, 2> items{
-        Item{kasumi::hasher::hash_string("alpha-member"), "alpha-member"},
-        Item{kasumi::hasher::hash_string("beta-member"), "beta-member"},
+        Item{kasumi::hasher::hash_string("alpha-member"),
+             "alpha-member",
+             "alpha.txt"},
+        Item{kasumi::hasher::hash_string("beta-member"),
+             "beta-member",
+             "beta.txt"},
     };
     std::ranges::sort(items, {}, &Item::hash);
 
     constexpr std::size_t header_size = 9;
-    constexpr std::size_t entry_size = kasumi::HASH_SIZE + 8U;
+    constexpr std::size_t fixed_entry_size = kasumi::HASH_SIZE + 9U;
+    std::size_t table_size = 0;
     std::size_t payload_total = 0;
     for (const auto& item : items) {
+        table_size += fixed_entry_size + item.aux_name.size();
         payload_total += item.payload.size();
     }
 
-    std::vector<std::uint8_t> buffer(header_size + items.size() * entry_size +
-                                     payload_total);
+    std::vector<std::uint8_t> buffer(header_size + table_size + payload_total);
     buffer[0] = 'K';
     buffer[1] = 'P';
     buffer[2] = 'A';
     buffer[3] = 'K';
-    buffer[4] = 1U;
+    buffer[4] = 2U;
     wire::encode_le<std::uint32_t>(static_cast<std::uint32_t>(items.size()),
                                    buffer.data() + 5U);
 
+    std::size_t cursor = header_size;
     std::uint32_t payload_offset = 0;
-    const std::size_t data_base = header_size + items.size() * entry_size;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto size = static_cast<std::uint32_t>(items[i].payload.size());
-        std::uint8_t* entry = buffer.data() + header_size + i * entry_size;
-        std::memcpy(entry, items[i].hash.data(), kasumi::HASH_SIZE);
+    const std::size_t data_base = header_size + table_size;
+    for (const auto& item : items) {
+        const auto size = static_cast<std::uint32_t>(item.payload.size());
+        const auto name_len = static_cast<std::uint8_t>(item.aux_name.size());
+        std::uint8_t* entry = buffer.data() + cursor;
+        std::memcpy(entry, item.hash.data(), kasumi::HASH_SIZE);
         wire::encode_le<std::uint32_t>(payload_offset,
                                        entry + kasumi::HASH_SIZE);
         wire::encode_le<std::uint32_t>(size, entry + kasumi::HASH_SIZE + 4U);
+        entry[kasumi::HASH_SIZE + 8U] = name_len;
+        cursor += fixed_entry_size;
+        std::memcpy(buffer.data() + cursor, item.aux_name.data(), name_len);
+        cursor += name_len;
         std::memcpy(buffer.data() + data_base + payload_offset,
-                    items[i].payload.data(),
+                    item.payload.data(),
                     size);
         payload_offset += size;
     }
@@ -138,7 +151,7 @@ std::vector<std::uint8_t> make_kcom_manifest_seed() {
                 kasumi::NodeRow{
                     .path = "big.bin",
                     .hash = large_hash,
-                    .size = 9'000'000ULL,
+                    .size = 8'000'000ULL,
                     .mtime = 1'700'000'000'000'000'000LL,
                     .is_directory = false,
                 },
@@ -166,17 +179,18 @@ std::vector<std::uint8_t> make_kcom_manifest_seed() {
             {
                 kasumi::history::ChunkedFileEntry{
                     .file_hash = large_hash,
-                    .file_size = 9'000'000ULL,
+                    .file_size = 8'000'000ULL,
                     .chunks =
                         {
-                            {.hash = c1_hash, .size = 4'500'000U},
-                            {.hash = c2_hash, .size = 4'500'000U},
+                            {.hash = c1_hash, .size = 4'000'000U},
+                            {.hash = c2_hash, .size = 4'000'000U},
                         },
                 },
             },
     };
 
     kasumi::history::Commit commit{
+        .history_root = std::string(64, '7'),
         .height = 1,
         .created_at = 1'700'000'000LL,
         .parents = {std::string(64, '0')},
@@ -250,29 +264,43 @@ void mutate(std::vector<std::uint8_t>& bytes, std::uint64_t& state) {
 struct SeedCorpus {
     std::vector<std::uint8_t> kcom_bootstrap;
     std::vector<std::uint8_t> kcom_manifest;
-    std::vector<std::uint8_t> marker;
+    std::vector<std::uint8_t> head_plaintext;
+    std::vector<std::uint8_t> head_sealed;
     std::vector<std::uint8_t> transaction;
     std::vector<std::uint8_t> kpak_plaintext;
     std::vector<std::uint8_t> kact_plaintext;
-    std::vector<std::uint8_t> epoch_plaintext;
-    std::vector<std::uint8_t> epoch_sealed;
     std::vector<std::uint8_t> aead_content;
     std::vector<std::uint8_t> aead_pack;
-    kasumi::application::history_storage::epoch::Reference epoch_ref;
+    kasumi::application::history_storage::retention::PhysicalHeadReference
+        head_ref;
     std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key;
 };
 
 SeedCorpus build_corpus() {
     const auto key = test_master_key();
-    const auto bootstrap = kasumi::history::make_empty_bootstrap().value();
+    const std::string test_history_root(64, '7');
+    const auto bootstrap =
+        kasumi::history::make_empty_bootstrap(test_history_root).value();
     const auto encoded_bootstrap =
         kasumi::history::serialize(bootstrap).value();
     auto encoded_manifest = make_kcom_manifest_seed();
 
-    const auto marker = kasumi::application::history_storage::encode_marker(
-                            {.commit_id = std::string(64, 'a'),
-                             .ciphertext_id = std::string(64, 'b')})
-                            .value();
+    const auto retention =
+        kasumi::application::history_storage::retention::make_genesis_retention(
+            test_history_root, {}, std::string(64, '1'), 0, key)
+            .value();
+    const kasumi::application::history_storage::retention::HeadCertificate
+        cert{
+            .commit_id = std::string(64, 'a'),
+            .ciphertext_id = std::string(64, 'b'),
+            .retention = retention.state,
+        };
+    auto head_plain =
+        kasumi::application::history_storage::retention::encode_head(cert)
+            .value();
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
+                      cert, key)
+                      .value();
 
     const auto plan = kasumi::make_sync_plan(
         {kasumi::Operation{.action = kasumi::Action::Download,
@@ -281,11 +309,22 @@ SeedCorpus build_corpus() {
                            .alt_path = {},
                            .size = 4,
                            .exclusive_destination = false}},
-        7);
-    const auto record =
-        kasumi::transaction::make_record(
-            std::string(32, '1'), 1, 7, plan, false, std::string(64, 'c'))
-            .value();
+        8);
+    auto record = kasumi::transaction::make_record(
+                      std::string(32, '1'),
+                      1,
+                      7,
+                      plan,
+                      true,
+                      std::string(64, 'c'))
+                      .value();
+    record.phase = kasumi::transaction::Phase::CommitPrepared;
+    record.commit_id = std::string(64, 'e');
+    record.history_root = test_history_root;
+    record.retention_id = retention.reference().retention_id;
+    record.retention_sequence = retention.sequence();
+    record.retention_min_history_depth = 5U;
+    record.retention_min_history_age_hours = 6U;
     const auto encoded_record =
         kasumi::transaction::codec::encode(record).value();
     std::vector<std::uint8_t> transaction(encoded_record.size());
@@ -317,25 +356,12 @@ SeedCorpus build_corpus() {
     auto kact_plain =
         kasumi::application::history_storage::activity::encode(act).value();
 
-    const kasumi::application::history_storage::epoch::Epoch epoch{
-        .vault_id = std::string(64, 'e'),
-        .sequence = 0,
-        .issued_at = 1'700'000'000LL,
-        .policy = {.min_history_depth = 5U, .min_history_age_hours = 6U},
-        .anchors = {{.commit_id = std::string(64, '1'), .height = 1}},
-        .previous_epoch_id = {},
-    };
-    auto epoch_plain =
-        kasumi::application::history_storage::epoch::encode(epoch).value();
-    auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, key).value();
-
-    const std::string payload = "protocol-v3-seed-payload";
+    const std::string payload = "protocol-k2-seed-payload";
     const std::span<const std::uint8_t> payload_span{
         reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()};
     auto aead_content =
         kasumi::crypto::encrypt_bytes(
-            payload_span, key, kasumi::crypto::FilePurpose::Content)
+            payload_span, key, kasumi::crypto::FilePurpose::LooseFile)
             .value();
     auto aead_pack = kasumi::crypto::encrypt_bytes(
                          kpak_plain, key, kasumi::crypto::FilePurpose::Pack)
@@ -344,15 +370,14 @@ SeedCorpus build_corpus() {
     return SeedCorpus{
         .kcom_bootstrap = encoded_bootstrap,
         .kcom_manifest = std::move(encoded_manifest),
-        .marker = marker,
+        .head_plaintext = std::move(head_plain),
+        .head_sealed = std::move(sealed.bytes),
         .transaction = std::move(transaction),
         .kpak_plaintext = std::move(kpak_plain),
         .kact_plaintext = std::move(kact_plain),
-        .epoch_plaintext = std::move(epoch_plain),
-        .epoch_sealed = std::move(sealed.bytes),
         .aead_content = std::move(aead_content),
         .aead_pack = std::move(aead_pack),
-        .epoch_ref = std::move(sealed.reference),
+        .head_ref = std::move(sealed.reference),
         .key = key,
     };
 }
@@ -362,9 +387,12 @@ TEST(CodecFuzzTest, SeedCorpusDecodesCleanlyBeforeMutation) {
     EXPECT_TRUE(
         kasumi::history::deserialize(corpus.kcom_bootstrap).has_value());
     EXPECT_TRUE(kasumi::history::deserialize(corpus.kcom_manifest).has_value());
-    EXPECT_TRUE(
-        kasumi::application::history_storage::decode_marker(corpus.marker)
-            .has_value());
+    EXPECT_TRUE(kasumi::application::history_storage::retention::decode_head(
+                    corpus.head_plaintext)
+                    .has_value());
+    EXPECT_TRUE(kasumi::application::history_storage::retention::open_head(
+                    corpus.head_sealed, corpus.head_ref, corpus.key)
+                    .has_value());
     std::vector<std::byte> journal(corpus.transaction.size());
     std::ranges::transform(corpus.transaction, journal.begin(), [](auto byte) {
         return static_cast<std::byte>(byte);
@@ -376,16 +404,10 @@ TEST(CodecFuzzTest, SeedCorpusDecodesCleanlyBeforeMutation) {
     EXPECT_TRUE(kasumi::application::history_storage::activity::decode(
                     corpus.kact_plaintext)
                     .has_value());
-    EXPECT_TRUE(kasumi::application::history_storage::epoch::decode(
-                    corpus.epoch_plaintext)
-                    .has_value());
-    EXPECT_TRUE(kasumi::application::history_storage::epoch::open(
-                    corpus.epoch_sealed, corpus.epoch_ref, corpus.key)
-                    .has_value());
     EXPECT_TRUE(
         kasumi::crypto::decrypt_bytes(corpus.aead_content,
                                       corpus.key,
-                                      kasumi::crypto::FilePurpose::Content)
+                                      kasumi::crypto::FilePurpose::LooseFile)
             .has_value());
     EXPECT_TRUE(kasumi::crypto::decrypt_bytes(corpus.aead_pack,
                                               corpus.key,
@@ -395,15 +417,14 @@ TEST(CodecFuzzTest, SeedCorpusDecodesCleanlyBeforeMutation) {
 
 TEST(CodecFuzzTest, MutatedBinaryCodecsAndEnvelopesDoNotCrash) {
     const auto corpus = build_corpus();
-    const std::array<const std::vector<std::uint8_t>*, 10> seeds{
+    const std::array<const std::vector<std::uint8_t>*, 9> seeds{
         &corpus.kcom_bootstrap,
         &corpus.kcom_manifest,
-        &corpus.marker,
+        &corpus.head_plaintext,
+        &corpus.head_sealed,
         &corpus.transaction,
         &corpus.kpak_plaintext,
         &corpus.kact_plaintext,
-        &corpus.epoch_plaintext,
-        &corpus.epoch_sealed,
         &corpus.aead_content,
         &corpus.aead_pack,
     };
@@ -420,9 +441,15 @@ TEST(CodecFuzzTest, MutatedBinaryCodecsAndEnvelopesDoNotCrash) {
                 break;
             case 2:
                 static_cast<void>(
-                    kasumi::application::history_storage::decode_marker(bytes));
+                    kasumi::application::history_storage::retention::
+                        decode_head(bytes));
                 break;
-            case 3: {
+            case 3:
+                static_cast<void>(
+                    kasumi::application::history_storage::retention::open_head(
+                        bytes, corpus.head_ref, corpus.key));
+                break;
+            case 4: {
                 std::vector<std::byte> journal(bytes.size());
                 std::ranges::transform(bytes, journal.begin(), [](auto byte) {
                     return static_cast<std::byte>(byte);
@@ -430,28 +457,19 @@ TEST(CodecFuzzTest, MutatedBinaryCodecsAndEnvelopesDoNotCrash) {
                 static_cast<void>(kasumi::transaction::codec::decode(journal));
                 break;
             }
-            case 4:
+            case 5:
                 static_cast<void>(
                     kasumi::crypto::pack::decode_verified_pack_plaintext(
                         std::move(bytes)));
                 break;
-            case 5:
+            case 6:
                 static_cast<void>(
                     kasumi::application::history_storage::activity::decode(
                         bytes));
                 break;
-            case 6:
-                static_cast<void>(
-                    kasumi::application::history_storage::epoch::decode(bytes));
-                break;
             case 7:
-                static_cast<void>(
-                    kasumi::application::history_storage::epoch::open(
-                        bytes, corpus.epoch_ref, corpus.key));
-                break;
-            case 8:
                 static_cast<void>(kasumi::crypto::decrypt_bytes(
-                    bytes, corpus.key, kasumi::crypto::FilePurpose::Content));
+                    bytes, corpus.key, kasumi::crypto::FilePurpose::LooseFile));
                 break;
             default:
                 static_cast<void>(kasumi::crypto::decrypt_bytes(

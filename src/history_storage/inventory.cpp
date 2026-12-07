@@ -21,8 +21,44 @@ Error history_error(const history::Error& source) {
     return error(code, source.detail);
 }
 
+Error retention_error(const retention::Error& source) {
+    ErrorCode code = ErrorCode::InvalidMarker;
+    switch (source.code) {
+        case retention::ErrorCode::InvalidInput:
+            code = ErrorCode::InvalidInput;
+            break;
+        case retention::ErrorCode::LimitExceeded:
+            code = ErrorCode::LimitExceeded;
+            break;
+        case retention::ErrorCode::TransportFailure:
+            code = ErrorCode::TransportFailure;
+            break;
+        case retention::ErrorCode::WorkspaceFailure:
+            code = ErrorCode::WorkspaceFailure;
+            break;
+        case retention::ErrorCode::VerificationFailure:
+            code = ErrorCode::VerificationFailure;
+            break;
+        case retention::ErrorCode::Conflict:
+            code = ErrorCode::InconsistentInventory;
+            break;
+        case retention::ErrorCode::InvalidEncoding:
+        case retention::ErrorCode::UnsupportedVersion:
+        case retention::ErrorCode::AuthenticationFailure:
+        case retention::ErrorCode::NotFound:
+            code = ErrorCode::InvalidMarker;
+            break;
+    }
+    return error(code, source.detail);
+}
+
 bool valid_hex_id(std::string_view id) noexcept {
     return history::valid_commit_id(id);
+}
+
+bool valid_hex_tag(std::string_view tag) noexcept {
+    return tag.size() == retention::ciphertext_tag_hex_size &&
+           kasumi::is_lowercase_hex(tag);
 }
 
 void sort_unique(std::vector<HeadReference>& references) {
@@ -83,19 +119,21 @@ finalize_history_inventory(HistoryInventory& inventory) {
         return std::unexpected(
             error(ErrorCode::LimitExceeded, "too many storage objects"));
     }
-    for (auto* objects :
-         {&inventory.commit_variants, &inventory.marker_variants}) {
-        for (auto& entry : *objects) {
-            sort_unique(entry.second);
-            if (entry.second.size() > maximum_ciphertext_variants_per_commit) {
-                return std::unexpected(error(ErrorCode::LimitExceeded,
-                                             "too many ciphertext variants"));
-            }
+    for (auto& entry : inventory.commit_variants) {
+        sort_unique(entry.second);
+        if (entry.second.size() > maximum_ciphertext_variants_per_commit) {
+            return std::unexpected(error(ErrorCode::LimitExceeded,
+                                         "too many ciphertext variants"));
         }
     }
-    if (inventory.marker_variants.size() > history::maximum_marked_head_count) {
+    std::ranges::sort(inventory.head_objects);
+    inventory.head_objects.erase(
+        std::ranges::unique(inventory.head_objects).begin(),
+        inventory.head_objects.end());
+    if (inventory.head_objects.size() >
+        history::maximum_marked_head_count * 4U) {
         return std::unexpected(
-            error(ErrorCode::LimitExceeded, "too many logical heads"));
+            error(ErrorCode::LimitExceeded, "too many physical HEAD objects"));
     }
     return {};
 }
@@ -134,10 +172,12 @@ build_history_inventory(std::span<const std::string> identifiers,
         if (auto commit_reference = parse_commit_object(layout, identifier)) {
             inventory.commit_variants[commit_reference->commit_id].push_back(
                 std::move(*commit_reference));
-        } else if (auto marker_reference =
-                       parse_marker_object(layout, identifier)) {
-            inventory.marker_variants[marker_reference->commit_id].push_back(
-                std::move(*marker_reference));
+        } else if (auto head_reference =
+                       parse_head_object(layout, identifier)) {
+            inventory.head_objects.push_back(HeadObjectEntry{
+                .identifier = identifier,
+                .reference = std::move(*head_reference),
+            });
         }
     }
     if (auto finalized = finalize_history_inventory(inventory); !finalized) {
@@ -151,15 +191,7 @@ PublicationDelta publication_delta(const HistoryInventory& inventory,
                                    const RemoteLayout& layout) {
     const bool adds_commit_object =
         !inventory_contains(inventory, commit_object(layout, reference));
-    const bool adds_marker_object =
-        !inventory_contains(inventory, marker_object(layout, reference));
-    return PublicationDelta{
-        .adds_commit_object = adds_commit_object,
-        .adds_marker_object = adds_marker_object,
-        .adds_marked_commit =
-            adds_marker_object &&
-            !inventory.marker_variants.contains(reference.commit_id),
-    };
+    return PublicationDelta{.adds_commit_object = adds_commit_object};
 }
 
 std::expected<void, Error>
@@ -167,8 +199,7 @@ validate_publication_budget(const HistoryInventory& inventory,
                             const HeadReference& reference,
                             const PublicationDelta& delta,
                             bool check_global_count) {
-    const auto additions = static_cast<std::size_t>(delta.adds_commit_object) +
-                           static_cast<std::size_t>(delta.adds_marker_object);
+    const auto additions = static_cast<std::size_t>(delta.adds_commit_object);
     if (check_global_count && (additions > maximum_history_object_count ||
                                inventory.identifiers.size() >
                                    maximum_history_object_count - additions)) {
@@ -186,21 +217,27 @@ validate_publication_budget(const HistoryInventory& inventory,
                       "publication exceeds commit variant limit"));
         }
     }
+    return {};
+}
 
-    if (delta.adds_marker_object) {
-        const auto it = inventory.marker_variants.find(reference.commit_id);
-        if (it != inventory.marker_variants.end() &&
-            it->second.size() >= maximum_ciphertext_variants_per_commit) {
-            return std::unexpected(
-                error(ErrorCode::LimitExceeded,
-                      "publication exceeds marker variant limit"));
-        }
+std::expected<void, Error>
+validate_head_publication_budget(const HistoryInventory& inventory,
+                                 std::string_view head_object_id,
+                                 bool check_global_count) {
+    const bool already_listed = inventory_contains(inventory, head_object_id);
+    if (already_listed) {
+        return {};
     }
-
-    if (delta.adds_marked_commit && inventory.marker_variants.size() >=
-                                        history::maximum_marked_head_count) {
-        return std::unexpected(error(ErrorCode::LimitExceeded,
-                                     "publication exceeds marked head limit"));
+    if (check_global_count &&
+        inventory.identifiers.size() >= maximum_history_object_count) {
+        return std::unexpected(
+            error(ErrorCode::LimitExceeded,
+                  "HEAD publication exceeds history object limit"));
+    }
+    if (inventory.head_objects.size() >=
+        history::maximum_marked_head_count * 4U) {
+        return std::unexpected(error(
+            ErrorCode::LimitExceeded, "HEAD publication exceeds head limit"));
     }
     return {};
 }

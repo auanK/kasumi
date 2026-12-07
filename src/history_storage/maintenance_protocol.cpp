@@ -964,21 +964,20 @@ verify_writer_admission(const RegistrationState& registration,
         }
         // Read publication evidence AFTER establishing that our marker was
         // alone. A peer could have finished since the original observation.
-        for (const auto& [prefix, expected] :
-             {std::pair{layout.heads_prefix, genesis->expected_head},
-              std::pair{layout.epochs_prefix, genesis->expected_epoch}}) {
+        {
+            const auto& prefix = layout.heads_prefix;
+            const auto& expected = genesis->expected_head;
             auto entries = list_children(*registration.storage, prefix);
             if (!entries)
                 return std::unexpected(entries.error());
             if (entries->empty()) {
-                if (prefix == layout.heads_prefix && !expected.empty()) {
+                if (!expected.empty()) {
                     return std::unexpected(error(
                         ErrorCode::Blocked,
                         "journaled genesis HEAD disappeared during recovery"));
                 }
-                continue;
-            }
-            if (entries->size() != 1 || prefix + entries->front() != expected) {
+            } else if (entries->size() != 1 ||
+                       prefix + entries->front() != expected) {
                 return std::unexpected(
                     error(ErrorCode::Blocked,
                           "remote history changed during vault initialization; "

@@ -292,7 +292,7 @@ kasumi_add_test_suite(
     "unit.history_storage"
     SOURCES
         unit/history_storage/test_activity.cpp
-        unit/history_storage/test_epoch.cpp
+        unit/history_storage/test_retention.cpp
         unit/history_storage/test_epoch_planner.cpp
         unit/history_storage/test_history_storage.cpp
         unit/history_storage/test_content_reachability.cpp

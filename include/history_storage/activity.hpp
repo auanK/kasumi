@@ -1,9 +1,9 @@
 #ifndef KASUMI_APPLICATION_HISTORY_STORAGE_ACTIVITY_HPP
 #define KASUMI_APPLICATION_HISTORY_STORAGE_ACTIVITY_HPP
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "crypto/key_derivation.hpp"
 #include "transport/transport.hpp"
 
@@ -108,7 +108,7 @@ encode(const ActivityRecord& record);
 std::expected<ActivityRecord, Error>
 decode(std::span<const std::uint8_t> bytes);
 
-// Encrypts with FilePurpose::Activity and uploads an immutable KACT v1 record.
+// Encrypts with FilePurpose::Activity and uploads an immutable KACT v2 record.
 std::expected<std::string, Error>
 publish(transport::Transport& storage,
         const RemoteLayout& layout,
@@ -126,10 +126,10 @@ load_all(transport::Transport& storage,
              std::nullopt);
 
 // Selects old activity identifiers eligible for GC removal under retention
-// policy aligned with sync/epoch history retention, keeping recent depth, age
+// policy aligned with sync/retention history policy, keeping recent depth, age
 // window, and the latest Succeeded event per (machine_id, operation).
 std::vector<std::string> plan_pruning(std::span<const LoadedActivity> valid,
-                                      const epoch::RetentionPolicy& policy,
+                                      const retention::RetentionPolicy& policy,
                                       std::int64_t reference_now);
 
 } // namespace kasumi::application::history_storage::activity

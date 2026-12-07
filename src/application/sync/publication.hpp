@@ -37,8 +37,8 @@ struct PruneResult {
 // Types used by publication stages.
 using PrepareResult = std::expected<PreparedCommit, Error>;
 using PublishResult = std::expected<history_storage::PublishedCommit, Error>;
-using history_storage::HeadMarkerInspection;
-using history_storage::HeadMarkerState;
+using history_storage::HeadObjectInspection;
+using history_storage::HeadObjectState;
 using history_storage::PublishHeadResult;
 using history_storage::PublishObjectResult;
 using ReachableResult =
@@ -92,19 +92,20 @@ verify_commit_object(transport::Transport& storage,
                      const std::filesystem::path& workspace_root,
                      std::string_view local_physical_hash = {});
 
-// Publishes the marker that makes the commit visible.
+// Publishes the sealed K2 HEAD object that makes the commit visible.
 inline PublishHeadResult
-publish_head_marker(transport::Transport& storage,
-                    const history_storage::RemoteLayout& layout,
-                    const history_storage::HeadReference& reference,
-                    const std::filesystem::path& workspace_root) {
-    return history_storage::publish_head_marker_scoped(
-        storage, layout, reference, workspace_root);
+publish_head(transport::Transport& storage,
+             const history_storage::RemoteLayout& layout,
+             std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+             const history_storage::retention::SealedHead& sealed,
+             const std::filesystem::path& workspace_root) {
+    return history_storage::publish_head_scoped(
+        storage, layout, key, sealed, workspace_root);
 }
 
-using history_storage::inspect_head_marker;
-using history_storage::list_remote_head_commit_ids;
-using history_storage::verify_head_marker;
+using history_storage::inspect_head;
+using history_storage::list_remote_head_identifiers;
+using history_storage::verify_head;
 
 // Publishes the commit object and its marker.
 PublishResult

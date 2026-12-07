@@ -78,7 +78,9 @@ struct StorageView {
     std::size_t orphan_content_count = 0;
     bool history_present = false;
     bool has_conflicts = false;
-    std::optional<history_storage::epoch::VerifiedEpoch> epoch;
+    std::optional<history_storage::retention::VerifiedRetention> retention;
+    std::vector<history_storage::retention::VerifiedHead> verified_heads;
+    std::string history_root;
     // Raw physical namespace identifiers observed in the remote snapshot.
     std::vector<std::string> physical_identifiers;
 };

@@ -20,7 +20,7 @@ namespace {
 
 inline constexpr std::array<std::byte, 4> kact_magic{
     std::byte{'K'}, std::byte{'A'}, std::byte{'C'}, std::byte{'T'}};
-inline constexpr std::uint8_t kact_version = 1U;
+inline constexpr std::uint8_t kact_version = 2U;
 inline constexpr std::size_t timestamp_width = 20;
 inline constexpr std::uint32_t known_flags_mask =
     flag_analysis_only | flag_barrier_already_absent |
@@ -594,7 +594,7 @@ load_all(transport::Transport& storage,
 }
 
 std::vector<std::string> plan_pruning(std::span<const LoadedActivity> valid,
-                                      const epoch::RetentionPolicy& policy,
+                                      const retention::RetentionPolicy& policy,
                                       std::int64_t reference_now) {
     using GroupKey = std::pair<std::array<std::uint8_t, machine_id_byte_count>,
                                ActivityOperation>;

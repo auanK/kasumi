@@ -1,7 +1,7 @@
 #ifndef KASUMI_APPLICATION_HISTORY_STORAGE_HISTORY_STORAGE_HPP
 #define KASUMI_APPLICATION_HISTORY_STORAGE_HISTORY_STORAGE_HPP
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "core/history.hpp"
 #include "crypto/file_crypto.hpp"
 #include "transport/transport.hpp"
@@ -78,42 +78,31 @@ find_bootstrap_conflict(transport::Transport& storage,
 enum class FrontierComparison {
     Unchanged,
     HeadsChanged,
-    UnrecognizedEpoch,
-    NewEpoch,
-    EpochDiverged,
 };
 
-// Compares physical marker names only. Unchanged does not authenticate any
-// newly observed payloads or replace a full history verification.
+// Compares remote physical HEAD names against the locally accepted exact
+// physical HEAD identifier via a single LIST heads/. Unchanged does not
+// authenticate newly observed payloads or replace a full history verification.
 std::expected<FrontierComparison, Error>
 compare_remote_frontier(transport::Transport& storage,
                         const RemoteLayout& layout,
-                        const HeadReference& accepted_head,
-                        const std::optional<epoch::Reference>& accepted_epoch);
+                        std::string_view accepted_head_object_id);
 
-// Result of marker encoding.
-using MarkerResult = std::expected<std::vector<std::uint8_t>, Error>;
-
-// Encodes a reference into the canonical marker format.
-MarkerResult encode_marker(const HeadReference& reference);
-// Decodes and validates a remote marker.
-std::expected<HeadReference, Error>
-decode_marker(std::span<const std::uint8_t> bytes);
-
-// Published commit and its encrypted variant.
+// Published commit and its encrypted/authenticated K2 HEAD object.
 struct PublishedCommit {
     HeadReference head;
-    // Indicates reuse of an already valid variant.
+    std::string head_object_id;
+    retention::PhysicalHeadReference physical_head;
+    // Indicates reuse of an already valid commit ciphertext variant.
     bool reused_existing_ciphertext = false;
 };
 
-// Count of removed markers.
-struct RemovedMarkers {
+// Count of removed physical HEAD objects.
+struct RemovedHeads {
     std::size_t removed = 0;
 };
 
-// Result of marker removal.
-using RemoveMarkersResult = std::expected<RemovedMarkers, Error>;
+using RemoveHeadsResult = std::expected<RemovedHeads, Error>;
 
 // Validated history loaded from storage.
 struct LoadedHistory {
@@ -121,12 +110,16 @@ struct LoadedHistory {
     // Physical variants authenticated during this load.
     std::vector<HeadReference> authenticated_commit_variants;
     std::vector<std::string> marked_heads;
-    // Physical identifiers of valid markers.
+    // Exact physical identifiers of authenticated remote HEAD objects.
     std::vector<std::string> marked_head_identifiers;
+    // Authenticated HEAD certificates with their verified retention chains.
+    std::vector<retention::VerifiedHead> verified_heads;
     // Authenticated frontier used to terminate traversal.
     std::vector<std::string> trusted_anchor_ids;
-    // Authenticated remote Epoch accepted during load.
-    std::optional<epoch::VerifiedEpoch> epoch;
+    // Authenticated consensus retention state accepted during load.
+    std::optional<retention::VerifiedRetention> retention;
+    // Permanent immutable vault history identity enforced across the DAG.
+    std::string history_root;
 };
 
 enum class PhysicalCommitVariantState : std::uint8_t {
@@ -162,15 +155,15 @@ struct KnownHistoryAnchor {
     std::int64_t created_at = 0;
 };
 
-// Local trust used to detect rollback and, without a remote Epoch, shorten
-// traversal via an already validated base.
+// Local trust used to detect rollback/divergence and shorten traversal via an
+// already validated base when permitted by consensus retention.
 struct KnownHistoryFrontier {
     std::vector<KnownHistoryAnchor> anchors;
-    std::optional<epoch::Reference> accepted_epoch;
+    std::string history_root;
+    std::optional<retention::RetentionReference> accepted_retention;
     // Address hints only; all objects are read and authenticated again.
     std::vector<HeadReference> observed_variants;
-    std::vector<std::string> observed_markers;
-    std::optional<epoch::Reference> observed_epoch;
+    std::vector<std::string> observed_head_identifiers;
 };
 
 // Result of publishing a commit.
@@ -178,11 +171,13 @@ using PublishResult = std::expected<PublishedCommit, Error>;
 // Result of loading history.
 using LoadResult = std::expected<LoadedHistory, Error>;
 
-// Publishes, verifies, and marks a commit as head.
+// Publishes, verifies, and seals an immutable K2 HEAD object referencing commit
+// with the given RetentionState.
 PublishResult
 publish_commit(transport::Transport& storage,
                std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                const history::Commit& commit,
+               const retention::RetentionState& retention_state,
                const std::filesystem::path& workspace_root);
 
 // Loads and validates all remote history.
@@ -198,7 +193,7 @@ LoadResult load_history(transport::Transport& storage,
                         std::span<const std::string> identifiers,
                         CommitCache* commit_cache = nullptr);
 
-// Loads using a validated local anchor.
+// Loads using a validated local frontier/checkpoint.
 LoadResult load_history(transport::Transport& storage,
                         std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                         const std::filesystem::path& workspace_root,
@@ -211,10 +206,10 @@ LoadResult load_history_scoped(
     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
     const std::filesystem::path& workspace_root,
     const KnownHistoryFrontier* frontier = nullptr,
-    std::span<const std::string> trusted_marker_identifiers = {},
+    std::span<const std::string> trusted_head_identifiers = {},
     CommitCache* commit_cache = nullptr);
 
-// Combines the observed listing with a local anchor.
+// Combines the observed listing with a local frontier/checkpoint.
 LoadResult load_history(transport::Transport& storage,
                         std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                         const std::filesystem::path& workspace_root,
@@ -222,18 +217,11 @@ LoadResult load_history(transport::Transport& storage,
                         const KnownHistoryFrontier& frontier,
                         CommitCache* commit_cache = nullptr);
 
-// Removes all marker variants for the given commits.
-RemoveMarkersResult
-remove_marker_variants(transport::Transport& storage,
-                       const RemoteLayout& layout,
-                       std::span<const std::string> commit_ids);
-
-// Removes variants using an already observed listing.
-RemoveMarkersResult
-remove_marker_variants(transport::Transport& storage,
-                       const RemoteLayout& layout,
-                       std::span<const std::string> commit_ids,
-                       std::span<const std::string> identifiers);
+// Removes exact remote physical HEAD objects (k2/<ns8>/heads/<head_id>-<ct16>).
+RemoveHeadsResult
+remove_exact_head_objects(transport::Transport& storage,
+                          const RemoteLayout& layout,
+                          std::span<const std::string> head_object_identifiers);
 
 } // namespace kasumi::application::history_storage
 

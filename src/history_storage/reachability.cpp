@@ -2,7 +2,6 @@
 
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/detail.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
 
 #include <algorithm>
@@ -91,8 +90,6 @@ ReachabilityResult inventory_impl(
     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
     const std::filesystem::path& workspace_root,
     std::optional<std::span<const std::string>> identifiers = std::nullopt,
-    std::optional<std::span<const epoch::VerifiedEpoch>> verified_epochs =
-        std::nullopt,
     ReachabilityProgressCallback on_progress = {},
     CommitCache* commit_cache = nullptr) {
     if (!transport::valid(storage)) {
@@ -104,8 +101,6 @@ ReachabilityResult inventory_impl(
         return std::unexpected(temporary.error());
     }
     const auto layout = derive_remote_layout(key);
-    // The listing freezes the observation; new markers are deferred to the next
-    // run.
     auto listed = identifiers
                       ? detail::build_history_inventory(*identifiers, layout)
                       : detail::build_history_inventory(storage, layout);
@@ -127,7 +122,6 @@ ReachabilityResult inventory_impl(
         try {
             on_progress(reported_commit_progress, total_commit_variants);
         } catch (...) {
-            // Progress reporting cannot alter reachability analysis.
         }
     };
     notify_commit_progress(0);
@@ -144,7 +138,7 @@ ReachabilityResult inventory_impl(
                                           layout,
                                           listed->commit_variants,
                                           (*temporary)->workspace.root,
-                                          2,
+                                          2U,
                                           commit_cache,
                                           std::move(prefetch_progress));
         !prefetched) {
@@ -152,10 +146,8 @@ ReachabilityResult inventory_impl(
     }
 
     std::size_t processed_commit_variants = 0;
-
     CommitList commits;
-    commits.reserve(listed->commit_variants.size() +
-                    listed->marker_variants.size());
+    commits.reserve(listed->commit_variants.size() + listed->head_objects.size());
     std::size_t sequence = 0;
     for (const auto& [commit_id, references] : listed->commit_variants) {
         commits.push_back(ReachabilityCommit{.commit_id = commit_id});
@@ -188,298 +180,118 @@ ReachabilityResult inventory_impl(
         }
     }
 
-    const auto epochs_dir = (*temporary)->workspace.root / "prefetched-epochs";
-    if (!verified_epochs && storage.storage.get_batch != nullptr) {
-        transport::GetBatch epoch_batch{
-            .source_prefix =
-                std::string{detail::trim_trailing_slash(layout.epochs_prefix)},
-            .destination_root = epochs_dir,
-        };
-        for (const auto& identifier : listed->identifiers) {
-            if (!identifier.starts_with(layout.heads_prefix) &&
-                !parse_commit_object(layout, identifier)) {
-                auto ep_ref =
-                    epoch::parse_object_identifier(layout, identifier);
-                if (ep_ref && identifier.starts_with(layout.epochs_prefix)) {
-                    if (commit_cache != nullptr &&
-                        (lookup_cached_epoch(
-                             *commit_cache, layout.epochs_prefix, *ep_ref)
-                             .has_value() ||
-                         read_cached_sealed_epoch(
-                             *commit_cache, layout.epochs_prefix, *ep_ref)
-                             .has_value())) {
-                        continue;
-                    }
-                    epoch_batch.identifiers.push_back(
-                        identifier.substr(layout.epochs_prefix.size()));
-                }
-            }
-        }
-        if (epoch_batch.identifiers.size() >= 2) {
-            std::error_code dir_ec;
-            std::filesystem::create_directories(epochs_dir, dir_ec);
-            if (dir_ec) {
-                return std::unexpected(detail::error(
-                    ErrorCode::WorkspaceFailure,
-                    "failed to prepare epoch prefetch workspace: " +
-                        dir_ec.message()));
-            }
-            auto prefetched = transport::get_batch(storage, epoch_batch);
-            if (!prefetched &&
-                prefetched.error().code != transport::ErrorCode::Unsupported &&
-                prefetched.error().code !=
-                    transport::ErrorCode::ObjectNotFound) {
-                return std::unexpected(
-                    detail::transport_error(prefetched.error()));
-            }
-        }
-    }
-
     ReachabilityInventory result;
-    std::vector<std::pair<std::string, epoch::VerifiedEpoch>> loaded_epochs;
-    if (verified_epochs) {
-        loaded_epochs.reserve(verified_epochs->size());
-        for (const auto& value : *verified_epochs) {
-            auto identifier = epoch::object_identifier(layout, value.reference);
-            if (!identifier) {
-                return std::unexpected(detail::error(
-                    ErrorCode::InvalidInput, identifier.error().detail));
-            }
-            loaded_epochs.emplace_back(std::move(*identifier), value);
-        }
-    }
+    std::vector<detail::HeadObjectEntry> valid_path_heads;
     for (const auto& identifier : listed->identifiers) {
         if (identifier.starts_with(layout.heads_prefix)) {
-            const auto parsed = parse_marker_object(layout, identifier);
+            auto parsed = parse_head_object(layout, identifier);
             if (!parsed) {
                 result.unknown_history_objects.push_back(identifier);
+                result.markers.push_back(ReachabilityMarker{
+                    .identifier = identifier,
+                    .state = ReachabilityMarkerState::InvalidPath,
+                });
                 continue;
             }
-            add_missing_variant(commits, *parsed);
-            result.markers.push_back(
-                ReachabilityMarker{.identifier = identifier,
-                                   .reference = *parsed,
-                                   .state = ReachabilityMarkerState::Missing});
+            valid_path_heads.push_back(detail::HeadObjectEntry{
+                .identifier = identifier,
+                .reference = *parsed,
+            });
+            result.markers.push_back(ReachabilityMarker{
+                .identifier = identifier,
+                .physical_head = std::move(*parsed),
+                .state = ReachabilityMarkerState::Missing,
+            });
         } else if (!parse_commit_object(layout, identifier)) {
-            auto epoch_reference =
-                epoch::parse_object_identifier(layout, identifier);
-            if (!epoch_reference) {
-                result.unknown_history_objects.push_back(identifier);
-                continue;
-            }
-            if (verified_epochs) {
-                const auto known =
-                    std::ranges::find_if(loaded_epochs, [&](const auto& value) {
-                        return value.first == identifier;
-                    });
-                if (known == loaded_epochs.end()) {
-                    result.unknown_history_objects.push_back(identifier);
-                }
-                continue;
-            }
-            if (commit_cache != nullptr) {
-                if (auto cached_epoch =
-                        lookup_cached_epoch(*commit_cache,
-                                            layout.epochs_prefix,
-                                            *epoch_reference)) {
-                    loaded_epochs.emplace_back(identifier,
-                                               std::move(*cached_epoch));
-                    continue;
-                }
-            }
-            std::filesystem::path path;
-            std::error_code fs_err;
-            const auto prefetched_epoch =
-                identifier.starts_with(layout.epochs_prefix)
-                    ? epochs_dir /
-                          identifier.substr(layout.epochs_prefix.size())
-                    : std::filesystem::path{};
-            const bool has_prefetched =
-                !prefetched_epoch.empty() &&
-                std::filesystem::is_regular_file(prefetched_epoch, fs_err) &&
-                !std::filesystem::is_symlink(prefetched_epoch, fs_err);
-            if (has_prefetched) {
-                path = prefetched_epoch;
-            } else {
-                if (commit_cache != nullptr) {
-                    if (auto cached_sealed =
-                            read_cached_sealed_epoch(*commit_cache,
-                                                     layout.epochs_prefix,
-                                                     *epoch_reference)) {
-                        auto opened_cached =
-                            epoch::open(*cached_sealed, *epoch_reference, key);
-                        if (opened_cached) {
-                            store_cached_epoch(*commit_cache,
-                                               layout.epochs_prefix,
-                                               *opened_cached,
-                                               nullptr);
-                            loaded_epochs.emplace_back(
-                                identifier, std::move(*opened_cached));
-                            continue;
-                        }
-                        evict_cached_epoch(*commit_cache,
-                                           layout.epochs_prefix,
-                                           *epoch_reference);
-                    }
-                }
-                path = (*temporary)->workspace.root /
-                       ("epoch-" + std::to_string(sequence++));
-                auto downloaded = detail::download(storage, identifier, path);
-                if (!downloaded) {
-                    return std::unexpected(downloaded.error());
-                }
-            }
-            auto bytes =
-                detail::read_file(path, epoch::maximum_encoded_size + 64U);
-            if (bytes) {
-                auto opened = epoch::open(*bytes, *epoch_reference, key);
-                if (opened) {
-                    if (commit_cache != nullptr) {
-                        store_cached_epoch(*commit_cache,
-                                           layout.epochs_prefix,
-                                           *opened,
-                                           &path);
-                    }
-                    loaded_epochs.push_back(
-                        std::make_pair(identifier, std::move(*opened)));
-                } else {
-                    result.unknown_history_objects.push_back(identifier);
-                }
-            } else {
-                result.unknown_history_objects.push_back(identifier);
-            }
-            if (has_prefetched) {
-                detail::remove_file(path);
-            }
+            result.unknown_history_objects.push_back(identifier);
         }
     }
 
-    std::map<std::string, std::uint64_t> epoch_anchors;
-    if (!loaded_epochs.empty()) {
-        std::vector<epoch::VerifiedEpoch> epoch_values;
-        for (const auto& [_, ep] : loaded_epochs) {
-            epoch_values.push_back(ep);
-        }
-        auto latest_epoch = epoch::select_latest(epoch_values);
-        if (!latest_epoch) {
-            return std::unexpected(detail::error(ErrorCode::InvalidInput,
-                                                 latest_epoch.error().detail));
-        }
-        result.latest_epoch = *latest_epoch;
-        for (const auto& anchor : latest_epoch->value.anchors) {
-            epoch_anchors.emplace(anchor.commit_id, anchor.height);
-        }
-        for (const auto& [id, ep] : loaded_epochs) {
-            if (ep.reference == latest_epoch->reference) {
-                result.valid_epochs.push_back(id);
-            } else {
-                result.orphan_epochs.push_back(id);
-            }
-        }
+    const auto heads_dir = (*temporary)->workspace.root / "prefetched-heads";
+    if (auto prefetched_heads = detail::prefetch_head_batch(
+            storage, layout, valid_path_heads, heads_dir, 2U, commit_cache);
+        !prefetched_heads) {
+        return std::unexpected(prefetched_heads.error());
     }
 
+    for (auto& marker : result.markers) {
+        if (!marker.physical_head.has_value()) {
+            continue;
+        }
+        const auto prefetched_file =
+            heads_dir / (marker.physical_head->head_id + "-" +
+                         marker.physical_head->ciphertext_tag);
+        auto loaded = detail::try_load_head(storage,
+                                            layout,
+                                            key,
+                                            *marker.physical_head,
+                                            (*temporary)->workspace.root,
+                                            sequence,
+                                            commit_cache,
+                                            &prefetched_file,
+                                            true);
+        if (!loaded) {
+            return std::unexpected(loaded.error());
+        }
+        if (loaded->state == detail::HeadLoadState::Missing) {
+            marker.state = ReachabilityMarkerState::Missing;
+            continue;
+        }
+        if (loaded->state == detail::HeadLoadState::Invalid ||
+            !loaded->head.has_value()) {
+            marker.state = ReachabilityMarkerState::InvalidMarker;
+            continue;
+        }
+
+        const HeadReference commit_ref{
+            .commit_id = loaded->head->certificate.commit_id,
+            .ciphertext_id = loaded->head->certificate.ciphertext_id,
+        };
+        marker.verified_head = *loaded->head;
+        marker.reference = commit_ref;
+        result.verified_heads.push_back(*loaded->head);
+        add_missing_variant(commits, commit_ref);
+    }
+
+    // Commit sorting after potential add_missing_variant insertions.
     if (commits.size() > history::maximum_loaded_commit_count) {
         return std::unexpected(detail::error(
             ErrorCode::LimitExceeded, "history contains too many commits"));
     }
 
-    const auto markers_dir =
-        (*temporary)->workspace.root / "prefetched-markers";
-    if (storage.storage.get_batch != nullptr) {
-        transport::GetBatch marker_batch{
-            .source_prefix =
-                std::string{detail::trim_trailing_slash(layout.heads_prefix)},
-            .destination_root = markers_dir,
-        };
-        for (const auto& marker : result.markers) {
-            if (!marker.reference.has_value()) {
-                continue;
-            }
-            const auto marker_id = marker_object(layout, *marker.reference);
-            if (marker_id.starts_with(layout.heads_prefix)) {
-                marker_batch.identifiers.push_back(
-                    marker_id.substr(layout.heads_prefix.size()));
-            }
+    std::map<std::string, std::uint64_t> retention_anchors;
+    if (!result.verified_heads.empty()) {
+        auto consensus =
+            retention::select_retention_consensus(result.verified_heads);
+        if (!consensus) {
+            return std::unexpected(detail::retention_error(consensus.error()));
         }
-        detail::sort_unique(marker_batch.identifiers);
-        if (marker_batch.identifiers.size() >= 2) {
-            std::error_code dir_ec;
-            std::filesystem::create_directories(markers_dir, dir_ec);
-            if (dir_ec) {
-                return std::unexpected(detail::error(
-                    ErrorCode::WorkspaceFailure,
-                    "failed to prepare marker prefetch workspace: " +
-                        dir_ec.message()));
-            }
-            auto prefetched = transport::get_batch(storage, marker_batch);
-            if (!prefetched &&
-                prefetched.error().code != transport::ErrorCode::Unsupported &&
-                prefetched.error().code !=
-                    transport::ErrorCode::ObjectNotFound) {
-                return std::unexpected(
-                    detail::transport_error(prefetched.error()));
-            }
+        result.latest_retention = *consensus;
+        result.history_root = consensus->state.history_root;
+        for (const auto& anchor : consensus->state.current_frontier) {
+            retention_anchors.emplace(anchor.commit_id, anchor.height);
         }
     }
 
     for (auto& marker : result.markers) {
-        if (!marker.reference.has_value()) {
-            continue;
-        }
-        std::expected<detail::MarkerState, Error> inspected;
-        const auto marker_id = marker_object(layout, *marker.reference);
-        const auto prefetched_marker =
-            marker_id.starts_with(layout.heads_prefix)
-                ? markers_dir / marker_id.substr(layout.heads_prefix.size())
-                : std::filesystem::path{};
-        std::error_code fs_err;
-        const bool has_prefetched_marker =
-            !prefetched_marker.empty() &&
-            std::filesystem::is_regular_file(prefetched_marker, fs_err) &&
-            !std::filesystem::is_symlink(prefetched_marker, fs_err);
-        if (has_prefetched_marker) {
-            auto bytes =
-                detail::read_file(prefetched_marker, detail::marker_size);
-            detail::remove_file(prefetched_marker);
-            if (!bytes) {
-                if (bytes.error().code == ErrorCode::LimitExceeded) {
-                    inspected = detail::MarkerState::Invalid;
-                } else {
-                    inspected = std::unexpected(bytes.error());
-                }
-            } else if (bytes->size() != detail::marker_size) {
-                inspected = detail::MarkerState::Invalid;
-            } else {
-                const auto decoded = decode_marker(*bytes);
-                inspected = (decoded && *decoded == *marker.reference)
-                                ? detail::MarkerState::Valid
-                                : detail::MarkerState::Invalid;
-            }
-        } else {
-            inspected = detail::inspect_marker(storage,
-                                               layout,
-                                               *marker.reference,
-                                               (*temporary)->workspace.root,
-                                               sequence);
-        }
-        if (!inspected) {
-            return std::unexpected(inspected.error());
-        }
-        if (*inspected == detail::MarkerState::Absent) {
-            marker.state = ReachabilityMarkerState::Missing;
-            continue;
-        }
-        if (*inspected == detail::MarkerState::Invalid) {
-            marker.state = ReachabilityMarkerState::InvalidMarker;
+        if (!marker.verified_head.has_value() || !marker.reference.has_value()) {
             continue;
         }
         auto* commit = find_commit(commits, marker.reference->commit_id);
         const auto* variant = commit == nullptr
                                   ? nullptr
                                   : find_variant(*commit, *marker.reference);
-        marker.state = variant == nullptr
-                           ? ReachabilityMarkerState::MissingCommit
-                           : marker_state(variant->state);
+        if (variant == nullptr) {
+            marker.state = ReachabilityMarkerState::MissingCommit;
+            continue;
+        }
+        marker.state = marker_state(variant->state);
+        if (marker.state == ReachabilityMarkerState::Valid &&
+            commit->tree.has_value() && !result.history_root.empty() &&
+            commit->tree->history_root != result.history_root) {
+            marker.state = ReachabilityMarkerState::InvalidCommit;
+            continue;
+        }
         if (marker.state == ReachabilityMarkerState::Valid) {
             result.logical_heads.push_back(marker.reference->commit_id);
         }
@@ -500,8 +312,14 @@ ReachabilityResult inventory_impl(
         if (found == nullptr || !found->valid || found->reachable) {
             continue;
         }
+        if (!result.history_root.empty() && found->tree.has_value() &&
+            found->tree->history_root != result.history_root) {
+            return std::unexpected(detail::error(
+                ErrorCode::InvalidCommit,
+                "reachable commit history_root diverges from HEAD consensus"));
+        }
         found->reachable = true;
-        if (epoch_anchors.contains(commit_id)) {
+        if (retention_anchors.contains(commit_id)) {
             continue;
         }
         for (const auto& parent : found->parents) {
@@ -523,14 +341,14 @@ ReachabilityResult inventory_impl(
         }
     }
 
-    for (const auto& [anchor_id, height] : epoch_anchors) {
+    for (const auto& [anchor_id, height] : retention_anchors) {
         const auto* anchor = find_commit(commits, anchor_id);
         if (anchor == nullptr || !anchor->valid || !anchor->reachable ||
             !anchor->tree || anchor->tree->height != height) {
             return std::unexpected(
                 detail::error(ErrorCode::InvalidCommit,
-                              "Epoch anchor is missing, invalid, unreachable, "
-                              "or has a mismatched height"));
+                              "retention anchor is missing, invalid, "
+                              "unreachable, or has a mismatched height"));
         }
     }
 
@@ -558,12 +376,8 @@ inventory_reachability(transport::Transport& storage,
                        const std::filesystem::path& workspace_root,
                        ReachabilityProgressCallback on_progress) {
     return detail::guard_alloc([&] {
-        return inventory_impl(storage,
-                              key,
-                              workspace_root,
-                              std::nullopt,
-                              std::nullopt,
-                              std::move(on_progress));
+        return inventory_impl(
+            storage, key, workspace_root, std::nullopt, std::move(on_progress));
     });
 }
 
@@ -579,26 +393,8 @@ inventory_reachability(transport::Transport& storage,
                               key,
                               workspace_root,
                               identifiers,
-                              std::nullopt,
                               std::move(on_progress),
                               commit_cache);
-    });
-}
-
-ReachabilityResult
-inventory_reachability(transport::Transport& storage,
-                       std::span<const std::uint8_t, crypto::KEY_SIZE> key,
-                       std::span<const std::string> identifiers,
-                       std::span<const epoch::VerifiedEpoch> verified_epochs,
-                       const std::filesystem::path& workspace_root,
-                       ReachabilityProgressCallback on_progress) {
-    return detail::guard_alloc([&] {
-        return inventory_impl(storage,
-                              key,
-                              workspace_root,
-                              identifiers,
-                              verified_epochs,
-                              std::move(on_progress));
     });
 }
 

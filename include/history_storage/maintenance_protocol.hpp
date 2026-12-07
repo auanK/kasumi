@@ -93,7 +93,6 @@ verify_registration(const RegistrationState& registration);
 // journaled root. Names are complete physical identifiers.
 struct GenesisAdmission {
     std::string expected_head;
-    std::string expected_epoch;
 };
 std::expected<void, Error>
 verify_writer_admission(const RegistrationState& registration,

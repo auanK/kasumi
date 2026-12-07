@@ -1,7 +1,7 @@
 #ifndef KASUMI_APPLICATION_SYNC_COORDINATOR_STATE_HPP
 #define KASUMI_APPLICATION_SYNC_COORDINATOR_STATE_HPP
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "core/history.hpp"
 #include "core/transaction/types.hpp"
@@ -10,6 +10,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 
 namespace kasumi::application::sync::coordinator::detail {
 
@@ -42,7 +43,9 @@ std::expected<void, Error> persist_recovered_publication(
     const std::filesystem::path& database_path,
     const transaction::Record& record,
     const history::LoadedCommit& commit,
-    const std::optional<history_storage::epoch::Reference>& accepted_epoch);
+    const std::optional<history_storage::retention::RetentionReference>&
+        accepted_retention,
+    std::string_view head_object_id = {});
 
 std::expected<void, Error>
 verify_recovered_publication(const std::filesystem::path& database_path,

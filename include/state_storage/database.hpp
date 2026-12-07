@@ -24,9 +24,11 @@ struct StoredState {
     std::uint64_t height = 0;
     std::string commit_id;
     std::string ciphertext_id;
-    // Latest Epoch certificate accepted locally.
-    std::string epoch_id;
-    std::uint64_t epoch_sequence = 0;
+    // Permanent vault history identity and latest accepted HEAD/retention checkpoint.
+    std::string history_root;
+    std::string head_object_id;
+    std::string retention_id;
+    std::uint64_t retention_sequence = 0;
     // Logical files accepted but not yet materialized locally.
     std::vector<NodeRow> pending_materializations;
     // Physical packing/chunking layout persisted with the accepted commit.
@@ -159,23 +161,23 @@ struct LocalTreeSnapshot {
     std::optional<LocalActivitySnapshot> activity;
 };
 
-// Creates or validates the canonical v1 database schema.
+// Creates or validates the canonical v2 database schema.
 bool initialize(const std::filesystem::path& database_path);
 
-// Validates an existing v1 database schema without modifying it.
+// Validates an existing v2 database schema without modifying it.
 bool validate(const std::filesystem::path& database_path);
 
 // Loads the state or returns nullopt when it does not exist yet.
 std::expected<std::optional<StoredState>, std::string>
 load_state(const std::filesystem::path& database_path);
 
-// Validates and replaces the state within a transaction; preserves Epoch if
-// omitted.
+// Validates and replaces the state within a transaction; preserves existing
+// retention/HEAD/history_root checkpoint fields if omitted.
 bool save_state(const std::filesystem::path& database_path,
                 const StoredState& state);
 
 // Validates and replaces the state and accepted commit authorship atomically
-// within a single transaction; preserves Epoch if omitted.
+// within a single transaction; preserves retention/HEAD/history_root if omitted.
 bool save_state(const std::filesystem::path& database_path,
                 const StoredState& state,
                 const AcceptedCommitMeta& accepted_meta);

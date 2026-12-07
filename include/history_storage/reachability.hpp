@@ -1,18 +1,19 @@
 #ifndef KASUMI_APPLICATION_HISTORY_STORAGE_REACHABILITY_HPP
 #define KASUMI_APPLICATION_HISTORY_STORAGE_REACHABILITY_HPP
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/history_storage.hpp"
+#include "history_storage/retention.hpp"
 
 #include <functional>
 #include <optional>
-#include <string_view>
+#include <string>
+#include <vector>
 
 namespace kasumi::application::history_storage {
 
 struct CommitCache;
 
-// Observed state of a head marker.
+// Observed state of a physical K2 HEAD object.
 enum class ReachabilityMarkerState {
     InvalidPath,
     Missing,
@@ -42,10 +43,14 @@ struct ReachabilityCommit {
     std::vector<ReachabilityVariant> variants;
 };
 
-// Inventoried remote marker.
+// Inventoried remote physical K2 HEAD object.
 struct ReachabilityMarker {
     std::string identifier;
-    // Absent when the remote identifier is invalid.
+    // Physical HEAD name parts when the path matches heads/<head_id>-<ct16>.
+    std::optional<retention::PhysicalHeadReference> physical_head;
+    // Authenticated HEAD certificate and retention when opened cleanly.
+    std::optional<retention::VerifiedHead> verified_head;
+    // Referenced commit + ciphertext variant once the HEAD is authenticated.
     std::optional<HeadReference> reference;
     ReachabilityMarkerState state = ReachabilityMarkerState::InvalidPath;
 };
@@ -61,9 +66,9 @@ struct ReachabilityInventory {
     std::vector<std::string> unknown_history_objects;
     std::vector<ReachabilityCommit> commits;
     std::vector<ReachabilityMarker> markers;
-    std::vector<std::string> valid_epochs;
-    std::vector<std::string> orphan_epochs;
-    std::optional<epoch::VerifiedEpoch> latest_epoch;
+    std::vector<retention::VerifiedHead> verified_heads;
+    std::optional<retention::VerifiedRetention> latest_retention;
+    std::string history_root;
 };
 
 // Result of the history reachability inventory.
@@ -73,7 +78,7 @@ using ReachabilityResult = std::expected<ReachabilityInventory, Error>;
 using ReachabilityProgressCallback = std::function<void(
     std::size_t commits_processed, std::size_t commits_total)>;
 
-// Inventories markers, commits, and reachability without removing objects.
+// Inventories HEAD objects, commits, and reachability without removing objects.
 ReachabilityResult
 inventory_reachability(transport::Transport& storage,
                        std::span<const std::uint8_t, crypto::KEY_SIZE> key,
@@ -88,15 +93,6 @@ inventory_reachability(transport::Transport& storage,
                        const std::filesystem::path& workspace_root,
                        ReachabilityProgressCallback on_progress = {},
                        CommitCache* commit_cache = nullptr);
-
-// Also reuses the Epoch chain already authenticated in this observation.
-ReachabilityResult
-inventory_reachability(transport::Transport& storage,
-                       std::span<const std::uint8_t, crypto::KEY_SIZE> key,
-                       std::span<const std::string> identifiers,
-                       std::span<const epoch::VerifiedEpoch> verified_epochs,
-                       const std::filesystem::path& workspace_root,
-                       ReachabilityProgressCallback on_progress = {});
 
 } // namespace kasumi::application::history_storage
 

@@ -148,7 +148,7 @@ TEST(HistoryStorageActivityTest,
      PlanPruningMatchesDepthAgeWindowAndPreservesLatestSuccess) {
     const auto layout = derive_remote_layout(kTestKey);
     const std::int64_t now = 1700100000;
-    const epoch::RetentionPolicy policy{
+    const retention::RetentionPolicy policy{
         .min_history_depth = 2,
         .min_history_age_hours = 6,
     };

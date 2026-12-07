@@ -1,15 +1,13 @@
 #include "history_storage/remote_layout.hpp"
 
 #include <algorithm>
-#include <array>
-#include <charconv>
+#include <cstddef>
 
 namespace kasumi::application::history_storage {
 
 namespace {
 
-constexpr std::size_t HASH_HEX_SIZE = 64;
-constexpr std::size_t SEQUENCE_WIDTH = 20;
+constexpr std::size_t kHashHexSize = 64;
 
 bool valid_lower_hex(std::string_view value) noexcept {
     return std::ranges::all_of(value, [](char character) {
@@ -18,54 +16,121 @@ bool valid_lower_hex(std::string_view value) noexcept {
     });
 }
 
-std::optional<HeadReference> parse_head_reference(std::string_view identifier,
-                                                  std::string_view prefix,
-                                                  char separator) {
-    if (!identifier.starts_with(prefix)) {
-        return std::nullopt;
+bool valid_lower_hex_of_length(std::string_view value,
+                               std::size_t expected_length) noexcept {
+    return value.size() == expected_length && valid_lower_hex(value);
+}
+
+bool valid_k2_gc_token_path(std::string_view identifier,
+                            std::string_view mid_component) noexcept {
+    // Shape: k2/<8hex>/gc/<4hex>/<mid_component>/<32hex>
+    constexpr std::string_view kRoot = "k2/";
+    constexpr std::string_view kGc = "/gc/";
+    if (!identifier.starts_with(kRoot)) {
+        return false;
     }
-    const auto body = identifier.substr(prefix.size());
-    if (body.size() != 129 || body[64] != separator) {
-        return std::nullopt;
+    std::size_t offset = kRoot.size();
+    if (identifier.size() < offset + 8U + kGc.size() + 4U + 2U +
+                                mid_component.size() + 32U) {
+        return false;
     }
-    HeadReference result{
-        .commit_id = std::string{body.substr(0, 64)},
-        .ciphertext_id = std::string{body.substr(65)},
-    };
-    return valid(result) ? std::optional{std::move(result)} : std::nullopt;
+    if (!valid_lower_hex(identifier.substr(offset, 8U))) {
+        return false;
+    }
+    offset += 8U;
+    if (identifier.substr(offset, kGc.size()) != kGc) {
+        return false;
+    }
+    offset += kGc.size();
+    if (!valid_lower_hex(identifier.substr(offset, 4U))) {
+        return false;
+    }
+    offset += 4U;
+    if (offset >= identifier.size() || identifier[offset] != '/') {
+        return false;
+    }
+    ++offset;
+    if (identifier.substr(offset, mid_component.size()) != mid_component) {
+        return false;
+    }
+    offset += mid_component.size();
+    if (offset >= identifier.size() || identifier[offset] != '/') {
+        return false;
+    }
+    ++offset;
+    const auto token = identifier.substr(offset);
+    return valid_lower_hex_of_length(token, 32U);
 }
 
 } // namespace
 
 RemoteLayout derive_remote_layout(
     std::span<const std::uint8_t, crypto::KEY_SIZE> master_key) {
-    auto ns = [&](std::string_view label, std::size_t bytes = 8) {
-        return crypto::namespace_identifier(master_key, label, bytes);
-    };
-    const auto v1_hash = ns("v1", 4);
+    const auto ns8 = crypto::namespace_identifier(master_key, "vault", 8);
+    const auto v2_4 = crypto::namespace_identifier(master_key, "v2", 4);
     RemoteLayout layout;
-    layout.history_prefix = ns("history") + "/";
-    layout.commits_prefix = layout.history_prefix + ns("commits") + "/";
-    layout.heads_prefix = layout.history_prefix + ns("heads") + "/";
-    layout.epochs_prefix =
-        layout.history_prefix + ns("epochs") + "/" + v1_hash + "/";
-    layout.gc_prefix = layout.history_prefix + ns("gc") + "/" + v1_hash + "/";
-    layout.barriers_prefix = layout.gc_prefix + ns("barriers") + "/";
-    layout.writers_prefix = layout.gc_prefix + ns("writers") + "/";
-    layout.probes_prefix = layout.gc_prefix + ns("probes") + "/";
-    layout.activity_prefix = ns("activity") + "/" + v1_hash + "/";
+    layout.root_prefix = "k2/";
+    layout.objects_prefix = layout.root_prefix + ns8 + "/";
+    layout.history_prefix = layout.objects_prefix;
+    layout.commits_prefix = layout.objects_prefix + "commits/";
+    layout.heads_prefix = layout.objects_prefix + "heads/";
+    layout.gc_prefix = layout.objects_prefix + "gc/" + v2_4 + "/";
+    layout.barriers_prefix = layout.gc_prefix + "barriers/";
+    layout.writers_prefix = layout.gc_prefix + "writers/";
+    layout.probes_prefix = layout.gc_prefix + "probes/";
+    layout.activity_prefix = layout.objects_prefix + "activity/" + v2_4 + "/";
     return layout;
 }
 
-std::string marker_object(const RemoteLayout& layout,
-                          const HeadReference& reference) {
-    return layout.heads_prefix + reference.commit_id + "-" +
-           reference.ciphertext_id;
+std::string content_object(const RemoteLayout& layout,
+                           std::string_view content_hex) {
+    return layout.objects_prefix + std::string{content_hex};
 }
 
-std::optional<HeadReference> parse_marker_object(const RemoteLayout& layout,
-                                                 std::string_view identifier) {
-    return parse_head_reference(identifier, layout.heads_prefix, '-');
+std::optional<std::string> parse_content_object(const RemoteLayout& layout,
+                                                std::string_view identifier) {
+    if (!identifier.starts_with(layout.objects_prefix)) {
+        return std::nullopt;
+    }
+    const auto body = identifier.substr(layout.objects_prefix.size());
+    if (!valid_hex_hash(body)) {
+        return std::nullopt;
+    }
+    return std::string{body};
+}
+
+bool is_content_object(const RemoteLayout& layout,
+                       std::string_view identifier) noexcept {
+    if (!identifier.starts_with(layout.objects_prefix)) {
+        return false;
+    }
+    return valid_hex_hash(identifier.substr(layout.objects_prefix.size()));
+}
+
+std::string head_object(const RemoteLayout& layout,
+                        const retention::PhysicalHeadReference& reference) {
+    return layout.heads_prefix + reference.head_id + "-" +
+           reference.ciphertext_tag;
+}
+
+std::optional<retention::PhysicalHeadReference>
+parse_head_object(const RemoteLayout& layout, std::string_view identifier) {
+    if (!identifier.starts_with(layout.heads_prefix)) {
+        return std::nullopt;
+    }
+    const auto body = identifier.substr(layout.heads_prefix.size());
+    constexpr std::size_t kExpectedSize =
+        kHashHexSize + 1U + retention::ciphertext_tag_hex_size;
+    if (body.size() != kExpectedSize || body[kHashHexSize] != '-') {
+        return std::nullopt;
+    }
+    retention::PhysicalHeadReference result{
+        .head_id = std::string{body.substr(0, kHashHexSize)},
+        .ciphertext_tag = std::string{body.substr(kHashHexSize + 1U)},
+    };
+    return retention::valid_physical_head_reference(result)
+               ? std::optional{std::move(result)}
+               : std::nullopt;
 }
 
 std::string commit_object(const RemoteLayout& layout,
@@ -76,58 +141,18 @@ std::string commit_object(const RemoteLayout& layout,
 
 std::optional<HeadReference> parse_commit_object(const RemoteLayout& layout,
                                                  std::string_view identifier) {
-    return parse_head_reference(identifier, layout.commits_prefix, '_');
-}
-
-std::string epoch_object(const RemoteLayout& layout,
-                         std::uint64_t sequence,
-                         std::string_view epoch_id) {
-    auto sequence_text = std::to_string(sequence);
-    if (sequence_text.size() < SEQUENCE_WIDTH) {
-        sequence_text.insert(
-            sequence_text.begin(), SEQUENCE_WIDTH - sequence_text.size(), '0');
-    }
-    return layout.epochs_prefix + sequence_text + '-' + std::string{epoch_id};
-}
-
-std::string epoch_object(const RemoteLayout& layout,
-                         const epoch::Reference& reference) {
-    return epoch_object(layout, reference.sequence, reference.epoch_id);
-}
-
-std::optional<epoch::Reference>
-parse_epoch_object(const RemoteLayout& layout, std::string_view identifier) {
-    if (!identifier.starts_with(layout.epochs_prefix)) {
+    if (!identifier.starts_with(layout.commits_prefix)) {
         return std::nullopt;
     }
-    const auto body = identifier.substr(layout.epochs_prefix.size());
-    const auto expected_size = SEQUENCE_WIDTH + 1 + HASH_HEX_SIZE;
-    if (body.size() != expected_size || body[SEQUENCE_WIDTH] != '-') {
+    const auto body = identifier.substr(layout.commits_prefix.size());
+    if (body.size() != kHashHexSize * 2U + 1U || body[kHashHexSize] != '_') {
         return std::nullopt;
     }
-
-    const auto sequence_text = body.substr(0, SEQUENCE_WIDTH);
-    if (!std::ranges::all_of(sequence_text, [](char c) {
-            return c >= '0' && c <= '9';
-        })) {
-        return std::nullopt;
-    }
-
-    std::uint64_t sequence = 0;
-    const auto parsed =
-        std::from_chars(sequence_text.data(),
-                        sequence_text.data() + sequence_text.size(),
-                        sequence);
-    if (parsed.ec != std::errc{} ||
-        parsed.ptr != sequence_text.data() + sequence_text.size()) {
-        return std::nullopt;
-    }
-
-    const auto epoch_id = body.substr(SEQUENCE_WIDTH + 1, HASH_HEX_SIZE);
-    epoch::Reference result{.sequence = sequence,
-                            .epoch_id = std::string{epoch_id}};
-    return valid_hex_hash(result.epoch_id) ? std::optional{std::move(result)}
-                                           : std::nullopt;
+    HeadReference result{
+        .commit_id = std::string{body.substr(0, kHashHexSize)},
+        .ciphertext_id = std::string{body.substr(kHashHexSize + 1U)},
+    };
+    return valid(result) ? std::optional{std::move(result)} : std::nullopt;
 }
 
 bool is_control_object(const RemoteLayout& layout,
@@ -139,7 +164,8 @@ bool is_control_object(const RemoteLayout& layout,
 
 bool is_history_object(const RemoteLayout& layout,
                        std::string_view identifier) noexcept {
-    return identifier.starts_with(layout.history_prefix);
+    return identifier.starts_with(layout.commits_prefix) ||
+           identifier.starts_with(layout.heads_prefix);
 }
 
 bool is_activity_object(const RemoteLayout& layout,
@@ -148,67 +174,41 @@ bool is_activity_object(const RemoteLayout& layout,
 }
 
 bool valid_hex_hash(std::string_view value) noexcept {
-    return value.size() == HASH_HEX_SIZE && valid_lower_hex(value);
+    return valid_lower_hex_of_length(value, kHashHexSize);
 }
 
 bool valid_writer_identifier(std::string_view identifier) noexcept {
-    constexpr std::array<std::size_t, 5> component_sizes{8, 8, 4, 8, 32};
-    std::size_t offset = 0;
-    for (std::size_t index = 0; index < component_sizes.size(); ++index) {
-        const auto component =
-            identifier.substr(offset, component_sizes[index]);
-        if (component.size() != component_sizes[index] ||
-            !valid_lower_hex(component)) {
-            return false;
-        }
-        offset += component_sizes[index];
-        if (index + 1 < component_sizes.size()) {
-            if (offset >= identifier.size() || identifier[offset] != '/') {
-                return false;
-            }
-            ++offset;
-        }
-    }
-    return offset == identifier.size();
+    return valid_k2_gc_token_path(identifier, "writers");
 }
-
-namespace {
-
-bool valid_prefixed_token(std::string_view prefix,
-                          std::string_view identifier) noexcept {
-    if (!identifier.starts_with(prefix)) {
-        return false;
-    }
-    const auto token = identifier.substr(prefix.size());
-    return token.size() == 32 && valid_lower_hex(token);
-}
-
-} // namespace
 
 bool valid_writer_identifier(const RemoteLayout& layout,
                              std::string_view identifier) noexcept {
-    return valid_prefixed_token(layout.writers_prefix, identifier);
+    if (!identifier.starts_with(layout.writers_prefix)) {
+        return false;
+    }
+    return valid_lower_hex_of_length(
+        identifier.substr(layout.writers_prefix.size()), 32U);
 }
 
 bool valid_barrier_identifier(std::string_view identifier) noexcept {
-    const auto pos = identifier.rfind('/');
-    if (pos == std::string_view::npos) {
-        return false;
-    }
-    const auto token = identifier.substr(pos + 1);
-    return token.size() == 32 && valid_lower_hex(token);
+    return valid_k2_gc_token_path(identifier, "barriers");
 }
 
 bool valid_barrier_identifier(const RemoteLayout& layout,
                               std::string_view identifier) noexcept {
-    return valid_prefixed_token(layout.barriers_prefix, identifier);
+    if (!identifier.starts_with(layout.barriers_prefix)) {
+        return false;
+    }
+    return valid_lower_hex_of_length(
+        identifier.substr(layout.barriers_prefix.size()), 32U);
 }
 
 bool is_unknown_physical_object(const RemoteLayout& layout,
                                 std::string_view identifier) noexcept {
     return !is_history_object(layout, identifier) &&
+           !is_control_object(layout, identifier) &&
            !is_activity_object(layout, identifier) &&
-           !valid_hex_hash(identifier);
+           !is_content_object(layout, identifier);
 }
 
 } // namespace kasumi::application::history_storage

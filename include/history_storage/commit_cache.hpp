@@ -2,6 +2,7 @@
 #define KASUMI_APPLICATION_HISTORY_STORAGE_COMMIT_CACHE_HPP
 
 #include "history_storage/history_storage.hpp"
+#include "history_storage/retention.hpp"
 #include "core/history.hpp"
 
 #include <cstddef>
@@ -13,7 +14,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace kasumi::application::history_storage {
@@ -37,23 +37,22 @@ struct CommitCacheEntry {
     std::list<CommitCacheKey>::iterator lru_it;
 };
 
-// Key identifying an authenticated remote epoch object within a repository's
-// keyed epochs namespace.
-struct EpochCacheKey {
-    std::string epochs_prefix;
-    epoch::Reference reference;
+// Key identifying an authenticated immutable remote K2 HEAD object within a
+// repository's keyed heads namespace.
+struct HeadCacheKey {
+    std::string heads_prefix;
+    retention::PhysicalHeadReference reference;
 
-    bool operator==(const EpochCacheKey&) const noexcept = default;
+    bool operator==(const HeadCacheKey&) const noexcept = default;
 };
 
-struct EpochCacheKeyHash {
-    std::size_t operator()(const EpochCacheKey& key) const noexcept;
+struct HeadCacheKeyHash {
+    std::size_t operator()(const HeadCacheKey& key) const noexcept;
 };
 
-// Two-tier cache for immutable, authenticated commit and epoch objects, plus
-// validated head markers in RAM:
-// 1) Bounded in-memory LRU of parsed LoadedCommits + verified epochs/markers
-// 2) Bounded encrypted ciphertext / sealed epoch disk cache under
+// Two-tier cache for immutable, authenticated commit and K2 HEAD objects:
+// 1) Bounded in-memory LRU of parsed LoadedCommits + verified K2 HEADs
+// 2) Bounded encrypted ciphertext / sealed HEAD disk cache under
 //    disk_cache_root (cross-run)
 // Cached disk files are always decrypted and authenticated before use, and
 // corrupted entries self-evict.
@@ -64,15 +63,13 @@ struct CommitCache {
     std::size_t max_memory_entries = 1024U;
     std::size_t max_disk_files = 512U;
     std::size_t max_disk_bytes = 256U * 1024U * 1024U;
-    std::size_t max_epoch_entries = 128U;
-    std::size_t max_validated_markers = 512U;
+    std::size_t max_head_entries = 512U;
     std::size_t current_memory_bytes = 0;
     std::list<CommitCacheKey> lru_order;
     std::unordered_map<CommitCacheKey, CommitCacheEntry, CommitCacheKeyHash>
         memory_entries;
-    std::unordered_map<EpochCacheKey, epoch::VerifiedEpoch, EpochCacheKeyHash>
-        epoch_entries;
-    std::unordered_set<std::string> validated_markers;
+    std::unordered_map<HeadCacheKey, retention::VerifiedHead, HeadCacheKeyHash>
+        head_entries;
 };
 
 // Looks up an authenticated commit in memory, promoting it in LRU order and
@@ -116,39 +113,37 @@ void evict_cached_ciphertext(CommitCache& cache,
                              std::string_view commits_prefix,
                              const HeadReference& reference) noexcept;
 
-// Looks up a verified epoch in memory, returning a copy.
-std::optional<epoch::VerifiedEpoch>
-lookup_cached_epoch(CommitCache& cache,
-                    std::string_view epochs_prefix,
-                    const epoch::Reference& reference);
+// Looks up an authenticated K2 HEAD in memory, returning a copy.
+std::optional<retention::VerifiedHead>
+lookup_cached_head(CommitCache& cache,
+                   std::string_view heads_prefix,
+                   const retention::PhysicalHeadReference& reference);
 
-// Reads sealed epoch bytes from the disk cache if present and bounded; callers
-// must still authenticate and open them via epoch::open.
+// Reads sealed K2 HEAD bytes from the disk cache if present and bounded;
+// callers must still authenticate and open them via retention::open_head.
 std::optional<std::vector<std::uint8_t>>
-read_cached_sealed_epoch(CommitCache& cache,
-                         std::string_view epochs_prefix,
-                         const epoch::Reference& reference);
+read_cached_sealed_head(CommitCache& cache,
+                        std::string_view heads_prefix,
+                        const retention::PhysicalHeadReference& reference);
 
-// Stores an authenticated VerifiedEpoch in memory and optionally copies its
-// sealed KEPA envelope into the disk cache (best-effort).
-void store_cached_epoch(
+// Returns true if the K2 HEAD is cached in memory or as a sealed file on disk.
+bool has_cached_head(CommitCache& cache,
+                     std::string_view heads_prefix,
+                     const retention::PhysicalHeadReference& reference);
+
+// Stores an authenticated VerifiedHead in memory and optionally copies its
+// sealed K2 HEAD envelope into the disk cache (best-effort).
+void store_cached_head(
     CommitCache& cache,
-    std::string_view epochs_prefix,
-    const epoch::VerifiedEpoch& verified,
-    const std::filesystem::path* sealed_epoch_path = nullptr);
+    std::string_view heads_prefix,
+    const retention::VerifiedHead& verified,
+    const std::filesystem::path* sealed_head_path = nullptr);
 
-// Evicts a cached epoch from both memory and disk cache.
-void evict_cached_epoch(CommitCache& cache,
-                        std::string_view epochs_prefix,
-                        const epoch::Reference& reference) noexcept;
-
-// Returns true if marker_id was already cryptographically validated in this
-// cache instance.
-bool has_validated_marker(CommitCache& cache, std::string_view marker_id);
-
-// Records marker_id as cryptographically validated up to
-// max_validated_markers.
-void record_validated_marker(CommitCache& cache, std::string_view marker_id);
+// Evicts a cached K2 HEAD from both memory and disk cache.
+void evict_cached_head(
+    CommitCache& cache,
+    std::string_view heads_prefix,
+    const retention::PhysicalHeadReference& reference) noexcept;
 
 // Removes cached commits for commits_prefix from memory when a complete
 // commits/ listing shows they no longer exist on the remote.
@@ -158,8 +153,8 @@ void prune_unlisted_memory_commits(
     const std::map<std::string, std::vector<HeadReference>>&
         live_commit_variants) noexcept;
 
-// Clears all in-memory cached commits, epochs, and markers (e.g. on profile
-// lock or key change).
+// Clears all in-memory cached commits and HEADs (e.g. on profile lock or key
+// change).
 void clear_memory_cache(CommitCache& cache) noexcept;
 
 } // namespace kasumi::application::history_storage

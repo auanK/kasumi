@@ -21,6 +21,15 @@ enum class ContentObjectState {
     Corrupt,
 };
 
+// K2 envelope content kind under objects/<hash>.
+enum class ContentObjectKind : std::uint8_t {
+    Any = 0,
+    LooseFile = 1,
+    Chunk = 2,
+    Anchor = 3,
+    Pack = 4,
+};
+
 // Usage of a content item by a reachable commit.
 struct ContentReference {
     std::string commit_id;
@@ -57,12 +66,14 @@ using ContentReachabilityResult =
 // Outcome of downloading, decrypting, and verifying a remote content object.
 struct ContentAuditResult {
     ContentObjectState state = ContentObjectState::Missing;
+    ContentObjectKind detected_kind = ContentObjectKind::Any;
     std::string plaintext_hash;
     std::uint64_t size = 0;
 };
 
-// Downloads and verifies a remote object. A caller may retain verified loose
-// plaintext at a private workspace path for ordered file reconstruction.
+// Downloads and verifies a remote content object (`k2/<ns8>/<64hex>`). A caller
+// may retain verified loose or chunk plaintext at a private workspace path for
+// ordered file reconstruction.
 std::expected<ContentAuditResult, Error> audit_content_object(
     transport::Transport& storage,
     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
@@ -71,7 +82,7 @@ std::expected<ContentAuditResult, Error> audit_content_object(
     std::optional<std::uint64_t> expected_size,
     const std::filesystem::path& workspace,
     std::size_t sequence,
-    bool expect_pack = false,
+    ContentObjectKind expected_kind = ContentObjectKind::Any,
     const std::filesystem::path* retain_plaintext_at = nullptr);
 
 // Audits referenced and orphan objects without removing them.

@@ -1,7 +1,7 @@
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/detail.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/maintenance_protocol.hpp"
+#include "history_storage/retention.hpp"
 #include "crypto/content.hpp"
 #include "crypto/file_crypto.hpp"
 #include "platform/cancellation.hpp"
@@ -12,8 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
-#include <future>
 #include <limits>
+#include <map>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -154,41 +155,108 @@ download_commit_candidate(transport::Transport& storage,
     return {};
 }
 
-std::expected<MarkerState, Error>
-inspect_marker(transport::Transport& storage,
-               const RemoteLayout& layout,
-               const HeadReference& reference,
-               const std::filesystem::path& workspace,
-               std::size_t& sequence) {
-    const auto path =
-        workspace / ("marker-inspect-" + std::to_string(sequence++));
-    remove_file(path);
-    auto fetched =
-        transport::get(storage, marker_object(layout, reference), path);
-    if (!fetched) {
-        remove_file(path);
-        if (fetched.error().code == transport::ErrorCode::ObjectNotFound) {
-            return MarkerState::Absent;
+std::expected<HeadLoadResult, Error>
+try_load_head(transport::Transport& storage,
+              const RemoteLayout& layout,
+              std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+              const retention::PhysicalHeadReference& physical,
+              const std::filesystem::path& workspace,
+              std::size_t& sequence,
+              CommitCache* commit_cache,
+              const std::filesystem::path* prefetched_path,
+              bool allow_cache_read) {
+    if (!retention::valid_physical_head_reference(physical)) {
+        return HeadLoadResult{
+            .state = HeadLoadState::Invalid,
+            .detail = "invalid physical HEAD reference",
+        };
+    }
+    const auto object_id = head_object(layout, physical);
+
+    if (allow_cache_read && commit_cache != nullptr) {
+        if (auto cached =
+                lookup_cached_head(*commit_cache, layout.heads_prefix, physical)) {
+            cached->object_identifier = object_id;
+            return HeadLoadResult{
+                .state = HeadLoadState::Valid,
+                .head = std::move(*cached),
+            };
         }
-        return std::unexpected(transport_error(fetched.error()));
+        if (auto sealed = read_cached_sealed_head(
+                *commit_cache, layout.heads_prefix, physical)) {
+            auto opened =
+                retention::open_head(*sealed, physical, key, object_id);
+            if (opened) {
+                store_cached_head(
+                    *commit_cache, layout.heads_prefix, *opened, nullptr);
+                return HeadLoadResult{
+                    .state = HeadLoadState::Valid,
+                    .head = std::move(*opened),
+                };
+            }
+            evict_cached_head(*commit_cache, layout.heads_prefix, physical);
+        }
     }
 
-    auto bytes = read_file(path, marker_size);
-    remove_file(path);
+    std::error_code fs_err;
+    const bool use_prefetched =
+        prefetched_path != nullptr && !prefetched_path->empty() &&
+        std::filesystem::is_regular_file(*prefetched_path, fs_err) &&
+        !std::filesystem::is_symlink(*prefetched_path, fs_err);
+    const std::filesystem::path path =
+        use_prefetched
+            ? *prefetched_path
+            : workspace / ("head-" + std::to_string(sequence++));
+
+    if (!use_prefetched) {
+        remove_file(path);
+        auto fetched = transport::get(storage, object_id, path);
+        if (!fetched) {
+            remove_file(path);
+            if (fetched.error().code == transport::ErrorCode::ObjectNotFound) {
+                return HeadLoadResult{
+                    .state = HeadLoadState::Missing,
+                    .detail = "HEAD object is missing",
+                };
+            }
+            return std::unexpected(transport_error(fetched.error()));
+        }
+        auto secured = platform::private_storage::protect_file(path);
+        if (!secured) {
+            remove_file(path);
+            return std::unexpected(
+                error(ErrorCode::WorkspaceFailure, secured.error()));
+        }
+    }
+
+    auto bytes = read_file(path, maximum_head_envelope_bytes);
     if (!bytes) {
+        remove_file(path);
         if (bytes.error().code == ErrorCode::LimitExceeded) {
-            return MarkerState::Invalid;
+            return HeadLoadResult{
+                .state = HeadLoadState::Invalid,
+                .detail = bytes.error().detail,
+            };
         }
         return std::unexpected(bytes.error());
     }
-    if (bytes->size() != marker_size) {
-        return MarkerState::Invalid;
+
+    auto opened = retention::open_head(*bytes, physical, key, object_id);
+    if (!opened) {
+        remove_file(path);
+        return HeadLoadResult{
+            .state = HeadLoadState::Invalid,
+            .detail = opened.error().detail,
+        };
     }
-    const auto decoded = decode_marker(*bytes);
-    if (decoded && *decoded == reference) {
-        return MarkerState::Valid;
+    if (commit_cache != nullptr) {
+        store_cached_head(*commit_cache, layout.heads_prefix, *opened, &path);
     }
-    return MarkerState::Invalid;
+    remove_file(path);
+    return HeadLoadResult{
+        .state = HeadLoadState::Valid,
+        .head = std::move(*opened),
+    };
 }
 
 std::expected<bool, Error> ciphertext_matches(const std::filesystem::path& path,
@@ -328,8 +396,6 @@ try_load_local_variant_only(const RemoteLayout& layout,
     remove_file(plaintext);
     if (auth.status != LocalAuthResult::Status::Ok ||
         !auth.commit.has_value()) {
-        // Leave ciphertext intact so sequential fallback performs exact error
-        // classification or corrupt disk-cache self-healing.
         return std::nullopt;
     }
     if (commit_cache != nullptr) {
@@ -587,6 +653,46 @@ prefetch_commit_batch(transport::Transport& storage,
     return {};
 }
 
+std::expected<void, Error>
+prefetch_head_batch(transport::Transport& storage,
+                    const RemoteLayout& layout,
+                    std::span<const HeadObjectEntry> head_objects,
+                    const std::filesystem::path& destination_root,
+                    std::size_t min_objects,
+                    CommitCache* commit_cache) {
+    if (storage.storage.get_batch == nullptr) {
+        return {};
+    }
+    transport::GetBatch batch{
+        .source_prefix =
+            std::string{trim_trailing_slash(layout.heads_prefix)},
+        .destination_root = destination_root,
+    };
+    for (const auto& entry : head_objects) {
+        if (commit_cache != nullptr &&
+            has_cached_head(*commit_cache, layout.heads_prefix, entry.reference)) {
+            continue;
+        }
+        batch.identifiers.push_back(entry.reference.head_id + "-" +
+                                    entry.reference.ciphertext_tag);
+    }
+    if (batch.identifiers.size() < min_objects) {
+        return {};
+    }
+    std::error_code dir_ec;
+    std::filesystem::create_directories(destination_root, dir_ec);
+    if (dir_ec) {
+        return std::unexpected(
+            error(ErrorCode::WorkspaceFailure,
+                  "failed to create HEAD prefetch directory: " +
+                      dir_ec.message()));
+    }
+    if (auto prefetched = transport::get_batch(storage, batch); !prefetched) {
+        return std::unexpected(transport_error(prefetched.error()));
+    }
+    return {};
+}
+
 std::expected<bool, Error>
 verify_remote_physical_hash(transport::Transport& storage,
                             std::string_view identifier,
@@ -633,13 +739,17 @@ build_scoped_history_inventory(transport::Transport& storage,
         if (is_control_object(layout, identifier)) {
             continue;
         }
-        auto reference = parse_marker_object(layout, identifier);
+        auto reference = parse_head_object(layout, identifier);
         if (!reference) {
-            continue;
+            return std::unexpected(
+                error(ErrorCode::InvalidMarker,
+                      "unrecognized physical HEAD identifier: " + identifier));
         }
         inventory.identifiers.push_back(identifier);
-        inventory.marker_variants[reference->commit_id].push_back(
-            std::move(*reference));
+        inventory.head_objects.push_back(HeadObjectEntry{
+            .identifier = identifier,
+            .reference = std::move(*reference),
+        });
     }
     sort_unique(inventory.identifiers);
     if (auto finalized = finalize_history_inventory(inventory); !finalized) {
@@ -704,7 +814,7 @@ LoadResult load_impl(transport::Transport& storage,
                      std::optional<std::span<const std::string>> identifiers,
                      const KnownHistoryFrontier* frontier,
                      bool scoped,
-                     std::span<const std::string> trusted_marker_identifiers,
+                     std::span<const std::string> trusted_head_identifiers,
                      CommitCache* commit_cache) {
     if (!transport::valid(storage)) {
         return std::unexpected(
@@ -735,56 +845,6 @@ LoadResult load_impl(transport::Transport& storage,
         return std::nullopt;
     };
 
-    auto load_latest_epoch = [&](std::optional<epoch::Reference> accepted_epoch,
-                                 bool check_cancellation)
-        -> std::expected<std::optional<epoch::VerifiedEpoch>, Error> {
-        if (auto cancel = cancelled(check_cancellation)) {
-            return std::unexpected(*cancel);
-        }
-        auto raw_epoch = identifiers ? epoch::load_latest(storage,
-                                                          key,
-                                                          workspace_root,
-                                                          *identifiers,
-                                                          accepted_epoch,
-                                                          commit_cache)
-                                     : epoch::load_latest(storage,
-                                                          key,
-                                                          workspace_root,
-                                                          accepted_epoch,
-                                                          commit_cache);
-        if (auto cancel = cancelled(check_cancellation)) {
-            return std::unexpected(*cancel);
-        }
-        if (!raw_epoch) {
-            const auto code = [&] {
-                switch (raw_epoch.error().code) {
-                    case epoch::ErrorCode::TransportFailure:
-                        return ErrorCode::TransportFailure;
-                    case epoch::ErrorCode::WorkspaceFailure:
-                        return ErrorCode::WorkspaceFailure;
-                    case epoch::ErrorCode::LimitExceeded:
-                        return ErrorCode::LimitExceeded;
-                    default:
-                        return ErrorCode::InconsistentInventory;
-                }
-            }();
-            return std::unexpected(error(code, raw_epoch.error().detail));
-        }
-        return *raw_epoch;
-    };
-
-    const auto stop_token = platform::cancellation::current_stop_token();
-    std::future<std::expected<std::optional<epoch::VerifiedEpoch>, Error>>
-        scoped_epoch;
-    // Native batch backends already support concurrent history reads.
-    if (scoped && storage.storage.get_batch != nullptr) {
-        scoped_epoch = std::async(std::launch::async, [&, stop_token] {
-            const platform::cancellation::ScopedStopToken stop_scope{
-                stop_token};
-            return load_latest_epoch(
-                frontier ? frontier->accepted_epoch : std::nullopt, true);
-        });
-    }
     auto inventory = [&]() {
         if (scoped) {
             return build_scoped_history_inventory(storage, layout);
@@ -796,105 +856,155 @@ LoadResult load_impl(transport::Transport& storage,
         return std::unexpected(inventory.error());
     }
 
-    std::optional<epoch::VerifiedEpoch> discovered_epoch;
-    std::map<std::string, std::vector<HeadReference>> marker_candidates;
-    std::map<std::string, std::uint64_t> epoch_anchors;
-    const KnownHistoryAnchor* cached_anchor = nullptr;
+    // In full listing mode, any unparseable object inside heads/ must be
+    // rejected fail-closed.
+    for (const auto& id : inventory->identifiers) {
+        if (id.starts_with(layout.heads_prefix) &&
+            !is_control_object(layout, id) &&
+            !parse_head_object(layout, id).has_value()) {
+            return std::unexpected(error(
+                ErrorCode::InvalidMarker,
+                "unrecognized physical HEAD identifier: " + id));
+        }
+    }
 
-    auto load_markers = [&](const std::filesystem::path& workspace_dir,
-                            bool check_cancellation)
-        -> std::expected<std::map<std::string, std::vector<HeadReference>>,
-                         Error> {
-        std::map<std::string, std::vector<HeadReference>> candidates;
-        std::size_t sequence = 0;
-        for (const auto& [commit_id, references] : inventory->marker_variants) {
+    if (frontier != nullptr) {
+        if (frontier->anchors.size() > 1U) {
+            return std::unexpected(error(
+                ErrorCode::InvalidInput,
+                "local history frontier contains unsupported cached anchors"));
+        }
+        if (!frontier->history_root.empty() &&
+            !valid_hex_id(frontier->history_root)) {
+            return std::unexpected(error(ErrorCode::InvalidInput,
+                                         "invalid local history_root"));
+        }
+        if (frontier->accepted_retention.has_value() &&
+            !valid_hex_id(frontier->accepted_retention->retention_id)) {
+            return std::unexpected(error(ErrorCode::InvalidInput,
+                                         "invalid local retention checkpoint"));
+        }
+    }
+
+    if (inventory->head_objects.empty()) {
+        if (frontier != nullptr &&
+            (!frontier->history_root.empty() ||
+             frontier->accepted_retention.has_value())) {
+            return std::unexpected(error(
+                ErrorCode::InconsistentInventory,
+                "remote HEADs disappeared while local vault checkpoint exists"));
+        }
+        return LoadedHistory{};
+    }
+
+    const KnownHistoryAnchor* cached_anchor = nullptr;
+    if (frontier != nullptr && !frontier->anchors.empty()) {
+        cached_anchor = &frontier->anchors.front();
+        if (!valid_hex_id(cached_anchor->commit_id) ||
+            !valid_snapshot(cached_anchor->tree, false) ||
+            !history::valid_storage_manifest(cached_anchor->storage,
+                                             cached_anchor->tree)) {
+            return std::unexpected(
+                error(ErrorCode::InvalidInput, "invalid history anchor"));
+        }
+    }
+
+    const auto stop_token = platform::cancellation::current_stop_token();
+    const auto heads_dir = (*temporary)->workspace.root / "prefetched-heads";
+
+    std::vector<retention::VerifiedHead> verified_heads;
+    std::map<HeadReference, history::LoadedCommit> predecoded_commits;
+
+    auto load_all_heads = [&](const std::filesystem::path& ws_dir,
+                              bool check_cancellation)
+        -> std::expected<std::vector<retention::VerifiedHead>, Error> {
+        if (auto cancel = cancelled(check_cancellation)) {
+            return std::unexpected(*cancel);
+        }
+        if (auto prefetched = prefetch_head_batch(storage,
+                                                  layout,
+                                                  inventory->head_objects,
+                                                  heads_dir,
+                                                  1U,
+                                                  commit_cache);
+            !prefetched) {
+            return std::unexpected(prefetched.error());
+        }
+        if (auto cancel = cancelled(check_cancellation)) {
+            return std::unexpected(*cancel);
+        }
+        std::vector<retention::VerifiedHead> out;
+        out.reserve(inventory->head_objects.size());
+        std::size_t head_sequence = 0;
+        for (const auto& entry : inventory->head_objects) {
             if (auto cancel = cancelled(check_cancellation)) {
                 return std::unexpected(*cancel);
             }
-            std::vector<HeadReference> valid;
-            for (const auto& reference : references) {
-                const auto marker_id = marker_object(layout, reference);
-                const bool trusted_or_cached =
-                    std::ranges::find(trusted_marker_identifiers, marker_id) !=
-                        trusted_marker_identifiers.end() ||
-                    (commit_cache != nullptr &&
-                     has_validated_marker(*commit_cache, marker_id));
-                auto state =
-                    trusted_or_cached
-                        ? std::expected<MarkerState, Error>{MarkerState::Valid}
-                        : inspect_marker(storage,
-                                         layout,
-                                         reference,
-                                         workspace_dir,
-                                         sequence);
-                if (!state) {
-                    return std::unexpected(state.error());
-                }
-                if (*state == MarkerState::Valid) {
-                    if (!trusted_or_cached && commit_cache != nullptr) {
-                        record_validated_marker(*commit_cache, marker_id);
-                    }
-                    valid.push_back(reference);
-                }
+            const auto prefetched_file =
+                heads_dir / (entry.reference.head_id + "-" +
+                             entry.reference.ciphertext_tag);
+            const bool allow_cache =
+                commit_cache != nullptr &&
+                (trusted_head_identifiers.empty() ||
+                 std::ranges::find(trusted_head_identifiers,
+                                   entry.identifier) !=
+                     trusted_head_identifiers.end() ||
+                 has_cached_head(
+                     *commit_cache, layout.heads_prefix, entry.reference));
+            auto loaded_head = try_load_head(storage,
+                                             layout,
+                                             key,
+                                             entry.reference,
+                                             ws_dir,
+                                             head_sequence,
+                                             commit_cache,
+                                             &prefetched_file,
+                                             allow_cache);
+            if (!loaded_head) {
+                return std::unexpected(loaded_head.error());
             }
-            if (valid.empty()) {
-                return std::unexpected(
-                    error(ErrorCode::InvalidMarker,
-                          "all markers for a commit are invalid"));
+            if (loaded_head->state != HeadLoadState::Valid ||
+                !loaded_head->head.has_value()) {
+                return std::unexpected(error(
+                    ErrorCode::InvalidMarker,
+                    "HEAD authentication failed for " + entry.identifier +
+                        (loaded_head->detail.empty()
+                             ? std::string{}
+                             : ": " + loaded_head->detail)));
             }
-            sort_unique(valid);
-            candidates.emplace(commit_id, std::move(valid));
+            out.push_back(std::move(*loaded_head->head));
         }
-        return candidates;
+        return out;
     };
 
-    std::map<HeadReference, history::LoadedCommit> predecoded_commits;
     if (native_complete_batch) {
-        auto marker_temporary = make_workspace(temporary_root);
-        if (!marker_temporary) {
-            return std::unexpected(marker_temporary.error());
-        }
-
-        struct RemoteHistoryReads {
-            std::expected<void, Error> commit_batch_result;
-            std::expected<std::optional<epoch::VerifiedEpoch>, Error>
-                epoch_result;
-            std::expected<std::map<std::string, std::vector<HeadReference>>,
-                          Error>
-                marker_result;
-            std::map<HeadReference, history::LoadedCommit> predecoded_commits;
-        } reads;
-
+        std::expected<void, Error> commit_batch_result;
+        std::expected<std::vector<retention::VerifiedHead>, Error> heads_result;
         auto fetch_commit_batch = [&]() -> std::expected<void, Error> {
             if (auto cancel = cancelled(true)) {
                 return std::unexpected(*cancel);
             }
-            if (auto prefetched =
-                    prefetch_commit_batch(storage,
-                                          layout,
-                                          inventory->commit_variants,
-                                          (*temporary)->workspace.root,
-                                          1,
-                                          commit_cache);
+            if (auto prefetched = prefetch_commit_batch(
+                    storage,
+                    layout,
+                    inventory->commit_variants,
+                    (*temporary)->workspace.root,
+                    1U,
+                    commit_cache);
                 !prefetched) {
                 return prefetched;
             }
             if (auto cancel = cancelled(true)) {
                 return std::unexpected(*cancel);
             }
-
             std::vector<HeadReference> to_decode;
-            to_decode.reserve(inventory->commit_variants.size());
-            for (const auto& [unused, references] :
-                 inventory->commit_variants) {
+            for (const auto& [unused, references] : inventory->commit_variants) {
                 static_cast<void>(unused);
                 for (const auto& reference : references) {
                     if (commit_cache != nullptr) {
-                        if (auto cached =
-                                lookup_cached_commit(*commit_cache,
-                                                     layout.commits_prefix,
-                                                     reference)) {
-                            reads.predecoded_commits.emplace(
+                        if (auto cached = lookup_cached_commit(
+                                *commit_cache, layout.commits_prefix, reference)) {
+                            predecoded_commits.emplace(
                                 reference, std::move(*cached));
                             continue;
                         }
@@ -902,7 +1012,6 @@ LoadResult load_impl(transport::Transport& storage,
                     to_decode.push_back(reference);
                 }
             }
-
             if (to_decode.size() >= 2U) {
                 const auto hardware_threads = static_cast<std::size_t>(
                     std::thread::hardware_concurrency());
@@ -942,7 +1051,7 @@ LoadResult load_impl(transport::Transport& storage,
                 }
                 for (std::size_t idx = 0; idx < to_decode.size(); ++idx) {
                     if (decoded[idx].has_value()) {
-                        reads.predecoded_commits.emplace(
+                        predecoded_commits.emplace(
                             to_decode[idx], std::move(*decoded[idx]));
                     }
                 }
@@ -950,121 +1059,93 @@ LoadResult load_impl(transport::Transport& storage,
             return {};
         };
 
+        auto heads_ws = make_workspace(temporary_root);
+        if (!heads_ws) {
+            return std::unexpected(heads_ws.error());
+        }
         {
             std::jthread batch_thread([&, stop_token] {
                 const platform::cancellation::ScopedStopToken stop_scope{
                     stop_token};
-                reads.commit_batch_result = fetch_commit_batch();
+                commit_batch_result = fetch_commit_batch();
             });
-            std::jthread epoch_thread([&, stop_token] {
+            std::jthread head_thread([&, stop_token] {
                 const platform::cancellation::ScopedStopToken stop_scope{
                     stop_token};
-                reads.epoch_result = load_latest_epoch(std::nullopt, true);
-            });
-            std::jthread marker_thread([&, stop_token] {
-                const platform::cancellation::ScopedStopToken stop_scope{
-                    stop_token};
-                reads.marker_result =
-                    load_markers((*marker_temporary)->workspace.root, true);
+                heads_result = load_all_heads((*heads_ws)->workspace.root, true);
             });
         }
-
-        // Deterministic error reduction precedence: commit batch, then epoch,
-        // then marker.
-        if (!reads.commit_batch_result) {
-            return std::unexpected(reads.commit_batch_result.error());
+        if (!commit_batch_result) {
+            return std::unexpected(commit_batch_result.error());
         }
-        if (!reads.epoch_result) {
-            return std::unexpected(reads.epoch_result.error());
+        if (!heads_result) {
+            return std::unexpected(heads_result.error());
         }
-        if (!reads.marker_result) {
-            return std::unexpected(reads.marker_result.error());
-        }
-        if (auto cancel = cancelled(true)) {
-            return std::unexpected(*cancel);
-        }
-
-        discovered_epoch = std::move(*reads.epoch_result);
-        marker_candidates = std::move(*reads.marker_result);
-        predecoded_commits = std::move(reads.predecoded_commits);
-
-        if (discovered_epoch) {
-            for (const auto& anchor : discovered_epoch->value.anchors) {
-                epoch_anchors.emplace(anchor.commit_id, anchor.height);
-            }
-        }
+        verified_heads = std::move(*heads_result);
     } else {
-        if (frontier && frontier->anchors.size() > 1) {
-            return std::unexpected(error(
-                ErrorCode::InvalidInput,
-                "local history frontier contains unsupported cached anchors"));
+        auto heads_result = load_all_heads((*temporary)->workspace.root, scoped);
+        if (!heads_result) {
+            return std::unexpected(heads_result.error());
         }
-        if (frontier && !frontier->anchors.empty()) {
-            cached_anchor = &frontier->anchors.front();
-        }
-        if (cached_anchor &&
-            (!valid_hex_id(cached_anchor->commit_id) ||
-             !valid_snapshot(cached_anchor->tree, false) ||
-             !history::valid_storage_manifest(cached_anchor->storage,
-                                              cached_anchor->tree))) {
-            return std::unexpected(
-                error(ErrorCode::InvalidInput, "invalid history anchor"));
-        }
-
-        const auto accepted_epoch = frontier
-                                        ? frontier->accepted_epoch
-                                        : std::optional<epoch::Reference>{};
-        auto raw_epoch = scoped_epoch.valid()
-                             ? scoped_epoch.get()
-                             : load_latest_epoch(accepted_epoch, false);
-        if (!raw_epoch) {
-            return std::unexpected(raw_epoch.error());
-        }
-        if (auto cancel = cancelled(scoped)) {
-            return std::unexpected(*cancel);
-        }
-        discovered_epoch = *raw_epoch;
-        const bool unchanged_accepted_epoch =
-            cached_anchor && accepted_epoch && discovered_epoch &&
-            discovered_epoch->reference == *accepted_epoch;
-        if (discovered_epoch && !unchanged_accepted_epoch) {
-            cached_anchor = nullptr;
-            for (const auto& anchor : discovered_epoch->value.anchors) {
-                epoch_anchors.emplace(anchor.commit_id, anchor.height);
-            }
-        }
-
-        auto loaded_markers = load_markers((*temporary)->workspace.root, false);
-        if (!loaded_markers) {
-            return std::unexpected(loaded_markers.error());
-        }
-        marker_candidates = std::move(*loaded_markers);
+        verified_heads = std::move(*heads_result);
     }
 
-    if (marker_candidates.empty()) {
-        if (discovered_epoch) {
-            return std::unexpected(
-                error(ErrorCode::InconsistentInventory,
-                      "Epoch exists without a valid history head"));
+    const std::optional<std::string_view> expected_history_root =
+        (frontier != nullptr && !frontier->history_root.empty())
+            ? std::optional<std::string_view>{frontier->history_root}
+            : std::nullopt;
+    const std::optional<retention::RetentionReference> local_checkpoint =
+        frontier != nullptr ? frontier->accepted_retention : std::nullopt;
+
+    auto consensus = retention::select_retention_consensus(
+        verified_heads, expected_history_root, local_checkpoint);
+    if (!consensus) {
+        return std::unexpected(retention_error(consensus.error()));
+    }
+
+    // Build head commit candidate variant map from verified HEAD certificates.
+    std::map<std::string, std::vector<HeadReference>> head_commit_variants;
+    for (const auto& vh : verified_heads) {
+        head_commit_variants[vh.certificate.commit_id].push_back(HeadReference{
+            .commit_id = vh.certificate.commit_id,
+            .ciphertext_id = vh.certificate.ciphertext_id,
+        });
+    }
+    for (auto& [unused, refs] : head_commit_variants) {
+        static_cast<void>(unused);
+        sort_unique(refs);
+    }
+
+    // Cached local anchor can shorten traversal only when both history_root
+    // and consensus retention match the local checkpoint unchanged.
+    const bool use_cached_anchor =
+        cached_anchor != nullptr && frontier != nullptr &&
+        !frontier->history_root.empty() &&
+        frontier->history_root == consensus->state.history_root &&
+        frontier->accepted_retention.has_value() &&
+        *frontier->accepted_retention == consensus->reference();
+    if (!use_cached_anchor) {
+        cached_anchor = nullptr;
+    }
+
+    std::map<std::string, std::uint64_t> retention_anchors;
+    if (!use_cached_anchor) {
+        for (const auto& anchor : consensus->state.current_frontier) {
+            retention_anchors.emplace(anchor.commit_id, anchor.height);
         }
-        return LoadedHistory{};
     }
 
     std::map<std::string, std::size_t> read_positions;
     std::set<std::string> prefetch_attempted;
-    // Previous addresses shorten discovery, never the authenticated graph.
     if (scoped && frontier &&
-        (discovered_epoch ? std::optional{discovered_epoch->reference}
-                          : std::nullopt) == frontier->observed_epoch) {
-        std::vector<std::string> markers;
-        for (const auto& [id, references] : marker_candidates) {
-            static_cast<void>(id);
-            for (const auto& reference : references) {
-                markers.push_back(marker_object(layout, reference));
-            }
+        frontier->accepted_retention == consensus->reference()) {
+        std::vector<std::string> current_head_ids;
+        current_head_ids.reserve(verified_heads.size());
+        for (const auto& vh : verified_heads) {
+            current_head_ids.push_back(vh.object_identifier);
         }
-        sort_unique(markers);
-        if (markers == frontier->observed_markers) {
+        sort_unique(current_head_ids);
+        if (current_head_ids == frontier->observed_head_identifiers) {
             if (frontier->observed_variants.size() >
                 history::maximum_loaded_commit_count) {
                 return std::unexpected(error(ErrorCode::LimitExceeded,
@@ -1088,8 +1169,8 @@ LoadResult load_impl(transport::Transport& storage,
     std::vector<std::pair<std::string, std::size_t>> pending;
     bool scoped_anchor_referenced =
         scoped && cached_anchor &&
-        marker_candidates.contains(cached_anchor->commit_id);
-    for (const auto& entry : marker_candidates) {
+        head_commit_variants.contains(cached_anchor->commit_id);
+    for (const auto& entry : head_commit_variants) {
         pending.emplace_back(entry.first, 0);
     }
 
@@ -1104,28 +1185,6 @@ LoadResult load_impl(transport::Transport& storage,
         if (loaded.contains(commit_id) ||
             (cached_anchor && commit_id == cached_anchor->commit_id)) {
             continue;
-        }
-        if (cached_anchor != nullptr && discovered_epoch.has_value() &&
-            epoch_anchors.empty() &&
-            std::ranges::any_of(discovered_epoch->value.anchors,
-                                [&](const auto& anchor) {
-                                    return anchor.commit_id == commit_id;
-                                })) {
-            KnownHistoryFrontier fallback;
-            if (frontier != nullptr) {
-                fallback.accepted_epoch = frontier->accepted_epoch;
-                fallback.observed_variants = frontier->observed_variants;
-                fallback.observed_markers = frontier->observed_markers;
-                fallback.observed_epoch = frontier->observed_epoch;
-            }
-            return load_impl(storage,
-                             key,
-                             workspace_root,
-                             scoped ? std::nullopt : identifiers,
-                             &fallback,
-                             scoped,
-                             trusted_marker_identifiers,
-                             commit_cache);
         }
         if (loaded.size() >= history::maximum_loaded_commit_count) {
             return std::unexpected(error(ErrorCode::LimitExceeded,
@@ -1152,10 +1211,9 @@ LoadResult load_impl(transport::Transport& storage,
                 layout,
                 window,
                 (*temporary)->workspace.root,
-                2,
+                2U,
                 inventory->all_commits_listed ? commit_cache : nullptr);
             if (!fetched) {
-                // Classify stale/missing variants through the normal loader.
                 for (const auto& [id, references] : window) {
                     for (const auto& reference : references) {
                         remove_file((*temporary)->workspace.root /
@@ -1168,8 +1226,8 @@ LoadResult load_impl(transport::Transport& storage,
             }
         }
 
-        const auto marker_found = marker_candidates.find(commit_id);
-        if (scoped && marker_found == marker_candidates.end() &&
+        const auto head_found = head_commit_variants.find(commit_id);
+        if (scoped && head_found == head_commit_variants.end() &&
             !inventory->commit_variants.contains(commit_id)) {
             auto discovered = discover_scoped_commit_variants(
                 storage, layout, commit_id, *inventory);
@@ -1186,10 +1244,10 @@ LoadResult load_impl(transport::Transport& storage,
                 found != inventory->commit_variants.end()) {
                 variants = found->second;
             }
-            if (marker_found != marker_candidates.end()) {
+            if (head_found != head_commit_variants.end()) {
                 variants.insert(variants.end(),
-                                marker_found->second.begin(),
-                                marker_found->second.end());
+                                head_found->second.begin(),
+                                head_found->second.end());
             }
             sort_unique(variants);
             if (!predecoded_commits.empty()) {
@@ -1232,18 +1290,23 @@ LoadResult load_impl(transport::Transport& storage,
         if (!commit) {
             return std::unexpected(commit.error());
         }
+        if (commit->commit.history_root != consensus->state.history_root) {
+            return std::unexpected(error(
+                ErrorCode::InvalidCommit,
+                "commit history_root diverges from authenticated vault HEAD"));
+        }
         if (depth == 0 && commit->commit.height ==
                               std::numeric_limits<std::uint64_t>::max()) {
             return std::unexpected(error(ErrorCode::LimitExceeded,
                                          "head height cannot have a child"));
         }
         const auto parents = commit->commit.parents;
-        const bool is_anchor = epoch_anchors.contains(commit_id);
+        const bool is_anchor = retention_anchors.contains(commit_id);
         if (is_anchor) {
-            if (commit->commit.height != epoch_anchors.at(commit_id)) {
+            if (commit->commit.height != retention_anchors.at(commit_id)) {
                 return std::unexpected(
                     error(ErrorCode::InvalidCommit,
-                          "Epoch anchor height does not match its commit"));
+                          "retention anchor height does not match its commit"));
             }
             commit->commit.parents.clear();
         }
@@ -1254,29 +1317,30 @@ LoadResult load_impl(transport::Transport& storage,
             continue;
         }
         for (const auto& parent : parents) {
-            if (scoped && cached_anchor && parent == cached_anchor->commit_id) {
+            if (scoped && cached_anchor &&
+                parent == cached_anchor->commit_id) {
                 scoped_anchor_referenced = true;
             }
             pending.emplace_back(parent, depth + 1);
         }
     }
 
-    if (!epoch_anchors.empty()) {
-        for (const auto& entry : epoch_anchors) {
+    if (!retention_anchors.empty()) {
+        for (const auto& entry : retention_anchors) {
             if (!loaded.contains(entry.first)) {
                 return std::unexpected(
                     error(ErrorCode::InvalidCommit,
-                          "Epoch anchor is not reachable from a history head"));
+                          "retention anchor is not reachable from HEADs"));
             }
         }
     } else if (cached_anchor) {
         bool anchored = scoped_anchor_referenced;
         if (scoped && anchored) {
-            if (const auto anchor_markers =
-                    marker_candidates.find(cached_anchor->commit_id);
-                anchor_markers != marker_candidates.end()) {
+            if (const auto anchor_heads =
+                    head_commit_variants.find(cached_anchor->commit_id);
+                anchor_heads != head_commit_variants.end()) {
                 bool physical_commit_present = false;
-                for (const auto& reference : anchor_markers->second) {
+                for (const auto& reference : anchor_heads->second) {
                     const auto present = transport::presence(
                         storage, commit_object(layout, reference));
                     if (!present) {
@@ -1294,13 +1358,13 @@ LoadResult load_impl(transport::Transport& storage,
         if (!scoped) {
             const auto physical_anchor =
                 inventory->commit_variants.find(cached_anchor->commit_id);
-            const auto anchor_markers =
-                marker_candidates.find(cached_anchor->commit_id);
+            const auto anchor_heads =
+                head_commit_variants.find(cached_anchor->commit_id);
             anchored = physical_anchor != inventory->commit_variants.end() &&
                        !physical_anchor->second.empty();
-            if (anchored && anchor_markers != marker_candidates.end()) {
+            if (anchored && anchor_heads != head_commit_variants.end()) {
                 anchored = std::ranges::any_of(
-                    anchor_markers->second, [&](const auto& reference) {
+                    anchor_heads->second, [&](const auto& reference) {
                         return std::ranges::find(physical_anchor->second,
                                                  reference) !=
                                physical_anchor->second.end();
@@ -1324,54 +1388,55 @@ LoadResult load_impl(transport::Transport& storage,
             }
         }
         if (!anchored || descendants.size() != loaded.size() + 1) {
-            // Without proven linkage, retries loading without trusting the
-            // anchor.
             return load_impl(storage,
                              key,
                              workspace_root,
                              scoped ? std::nullopt : identifiers,
                              nullptr,
                              scoped,
-                             trusted_marker_identifiers,
+                             trusted_head_identifiers,
                              commit_cache);
         }
         loaded.emplace(
             cached_anchor->commit_id,
-            history::LoadedCommit{.id = cached_anchor->commit_id,
-                                  .commit = history::Commit{
-                                      .height = cached_anchor->height,
-                                      .created_at = cached_anchor->created_at,
-                                      .parents = {},
-                                      .tree = cached_anchor->tree,
-                                      .storage = cached_anchor->storage}});
+            history::LoadedCommit{
+                .id = cached_anchor->commit_id,
+                .commit = history::Commit{
+                    .history_root = consensus->state.history_root,
+                    .height = cached_anchor->height,
+                    .created_at = cached_anchor->created_at,
+                    .parents = {},
+                    .tree = cached_anchor->tree,
+                    .storage = cached_anchor->storage}});
     }
 
     LoadedHistory result;
     result.authenticated_commit_variants =
         std::move(authenticated_commit_variants);
-    result.marked_heads.reserve(marker_candidates.size());
-    for (const auto& [commit_id, references] : marker_candidates) {
+    result.marked_heads.reserve(head_commit_variants.size());
+    for (const auto& [commit_id, unused] : head_commit_variants) {
+        static_cast<void>(unused);
         result.marked_heads.push_back(commit_id);
-        for (const auto& reference : references) {
-            result.marked_head_identifiers.push_back(
-                marker_object(layout, reference));
-        }
+    }
+    result.marked_head_identifiers.reserve(verified_heads.size());
+    for (const auto& vh : verified_heads) {
+        result.marked_head_identifiers.push_back(vh.object_identifier);
     }
     sort_unique(result.marked_head_identifiers);
+    result.verified_heads = std::move(verified_heads);
     result.commits.reserve(loaded.size());
     for (auto& entry : loaded) {
         result.commits.push_back(std::move(entry.second));
     }
-    if (!epoch_anchors.empty()) {
-        for (const auto& entry : epoch_anchors) {
+    if (!retention_anchors.empty()) {
+        for (const auto& entry : retention_anchors) {
             result.trusted_anchor_ids.push_back(entry.first);
         }
     } else if (cached_anchor) {
         result.trusted_anchor_ids.push_back(cached_anchor->commit_id);
     }
-    if (discovered_epoch) {
-        result.epoch = *discovered_epoch;
-    }
+    result.retention = *consensus;
+    result.history_root = consensus->state.history_root;
     if (commit_cache != nullptr && inventory->all_commits_listed) {
         prune_unlisted_memory_commits(
             *commit_cache, layout.commits_prefix, inventory->commit_variants);

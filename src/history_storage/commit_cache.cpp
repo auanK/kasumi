@@ -24,14 +24,14 @@ bool valid_cache_component_chars(std::string_view prefix) noexcept {
         return false;
     }
     return std::ranges::all_of(prefix, [](char ch) {
-        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
-               ch == '/';
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+               ch == '/' || ch == '-' || ch == '_';
     });
 }
 
 std::optional<std::string>
-derive_namespace_dir(std::string_view commits_prefix) {
-    auto trimmed = detail::trim_trailing_slash(commits_prefix);
+derive_namespace_dir(std::string_view prefix) {
+    auto trimmed = detail::trim_trailing_slash(prefix);
     if (!valid_cache_component_chars(trimmed)) {
         return std::nullopt;
     }
@@ -53,12 +53,11 @@ derive_namespace_dir(std::string_view commits_prefix) {
 }
 
 std::optional<std::filesystem::path>
-derive_namespace_root(const CommitCache& cache,
-                      std::string_view commits_prefix) {
+derive_namespace_root(const CommitCache& cache, std::string_view prefix) {
     if (cache.disk_cache_root.empty()) {
         return std::nullopt;
     }
-    const auto ns_dir = derive_namespace_dir(commits_prefix);
+    const auto ns_dir = derive_namespace_dir(prefix);
     if (!ns_dir) {
         return std::nullopt;
     }
@@ -79,29 +78,22 @@ derive_disk_cache_path(const CommitCache& cache,
     return *ns_root / (reference.commit_id + "_" + reference.ciphertext_id);
 }
 
-inline constexpr std::size_t maximum_epoch_envelope_bytes =
-    5U + 16U + epoch::maximum_encoded_size;
-
-std::string format_epoch_filename(const epoch::Reference& reference) {
-    std::string seq = std::to_string(reference.sequence);
-    if (seq.size() < 20U) {
-        seq.insert(seq.begin(), 20U - seq.size(), '0');
-    }
-    return seq + "_" + reference.epoch_id;
+std::string format_head_filename(const retention::PhysicalHeadReference& ref) {
+    return ref.head_id + "-" + ref.ciphertext_tag;
 }
 
 std::optional<std::filesystem::path>
-derive_epoch_disk_cache_path(const CommitCache& cache,
-                             std::string_view epochs_prefix,
-                             const epoch::Reference& reference) {
-    if (!detail::valid_hex_id(reference.epoch_id)) {
+derive_head_disk_cache_path(const CommitCache& cache,
+                            std::string_view heads_prefix,
+                            const retention::PhysicalHeadReference& reference) {
+    if (!retention::valid_physical_head_reference(reference)) {
         return std::nullopt;
     }
-    auto ns_root = derive_namespace_root(cache, epochs_prefix);
+    auto ns_root = derive_namespace_root(cache, heads_prefix);
     if (!ns_root) {
         return std::nullopt;
     }
-    return *ns_root / format_epoch_filename(reference);
+    return *ns_root / format_head_filename(reference);
 }
 
 bool is_cached_ciphertext_filename(std::string_view name) noexcept {
@@ -112,17 +104,14 @@ bool is_cached_ciphertext_filename(std::string_view name) noexcept {
            detail::valid_hex_id(name.substr(65));
 }
 
-bool is_cached_epoch_filename(std::string_view name) noexcept {
-    if (name.size() < 85U || name[name.size() - 65U] != '_') {
+bool is_cached_head_filename(std::string_view name) noexcept {
+    constexpr std::size_t expected =
+        64U + 1U + retention::ciphertext_tag_hex_size;
+    if (name.size() != expected || name[64] != '-') {
         return false;
     }
-    const auto seq_part = name.substr(0, name.size() - 65U);
-    if (seq_part.size() < 20U || !std::ranges::all_of(seq_part, [](char ch) {
-            return ch >= '0' && ch <= '9';
-        })) {
-        return false;
-    }
-    return detail::valid_hex_id(name.substr(name.size() - 64U));
+    return detail::valid_hex_id(name.substr(0, 64)) &&
+           detail::valid_hex_tag(name.substr(65));
 }
 
 bool is_valid_existing_directory(const std::filesystem::path& path) noexcept {
@@ -327,11 +316,11 @@ CommitCacheKeyHash::operator()(const CommitCacheKey& key) const noexcept {
 }
 
 std::size_t
-EpochCacheKeyHash::operator()(const EpochCacheKey& key) const noexcept {
-    std::size_t seed = std::hash<std::string>{}(key.epochs_prefix);
-    seed =
-        combine_hash(seed, std::hash<std::uint64_t>{}(key.reference.sequence));
-    seed = combine_hash(seed, std::hash<std::string>{}(key.reference.epoch_id));
+HeadCacheKeyHash::operator()(const HeadCacheKey& key) const noexcept {
+    std::size_t seed = std::hash<std::string>{}(key.heads_prefix);
+    seed = combine_hash(seed, std::hash<std::string>{}(key.reference.head_id));
+    seed = combine_hash(
+        seed, std::hash<std::string>{}(key.reference.ciphertext_tag));
     return seed;
 }
 
@@ -510,46 +499,48 @@ void evict_cached_ciphertext(CommitCache& cache,
     }
 }
 
-std::optional<epoch::VerifiedEpoch>
-lookup_cached_epoch(CommitCache& cache,
-                    std::string_view epochs_prefix,
-                    const epoch::Reference& reference) {
-    if (epochs_prefix.empty() || !detail::valid_hex_id(reference.epoch_id)) {
+std::optional<retention::VerifiedHead>
+lookup_cached_head(CommitCache& cache,
+                   std::string_view heads_prefix,
+                   const retention::PhysicalHeadReference& reference) {
+    if (heads_prefix.empty() ||
+        !retention::valid_physical_head_reference(reference)) {
         return std::nullopt;
     }
     std::lock_guard lock(cache.mutex);
-    const EpochCacheKey key{
-        .epochs_prefix = std::string{epochs_prefix},
+    const HeadCacheKey key{
+        .heads_prefix = std::string{heads_prefix},
         .reference = reference,
     };
-    const auto it = cache.epoch_entries.find(key);
-    if (it == cache.epoch_entries.end()) {
+    const auto it = cache.head_entries.find(key);
+    if (it == cache.head_entries.end()) {
         return std::nullopt;
     }
     return it->second;
 }
 
 std::optional<std::vector<std::uint8_t>>
-read_cached_sealed_epoch(CommitCache& cache,
-                         std::string_view epochs_prefix,
-                         const epoch::Reference& reference) {
-    if (epochs_prefix.empty() || !detail::valid_hex_id(reference.epoch_id)) {
+read_cached_sealed_head(CommitCache& cache,
+                        std::string_view heads_prefix,
+                        const retention::PhysicalHeadReference& reference) {
+    if (heads_prefix.empty() ||
+        !retention::valid_physical_head_reference(reference)) {
         return std::nullopt;
     }
-    const auto ns_root = derive_namespace_root(cache, epochs_prefix);
+    const auto ns_root = derive_namespace_root(cache, heads_prefix);
     const auto target =
-        derive_epoch_disk_cache_path(cache, epochs_prefix, reference);
+        derive_head_disk_cache_path(cache, heads_prefix, reference);
     if (!ns_root || !target) {
         return std::nullopt;
     }
     if (!is_valid_existing_directory(cache.disk_cache_root) ||
         !is_valid_existing_directory(*ns_root) ||
-        !is_valid_cached_file(*target, maximum_epoch_envelope_bytes)) {
+        !is_valid_cached_file(*target, detail::maximum_head_envelope_bytes)) {
         return std::nullopt;
     }
     std::error_code ec;
     const auto size = std::filesystem::file_size(*target, ec);
-    if (ec || size == 0 || size > maximum_epoch_envelope_bytes) {
+    if (ec || size == 0 || size > detail::maximum_head_envelope_bytes) {
         return std::nullopt;
     }
     std::ifstream input(*target, std::ios::binary);
@@ -565,95 +556,87 @@ read_cached_sealed_epoch(CommitCache& cache,
     return bytes;
 }
 
-void store_cached_epoch(CommitCache& cache,
-                        std::string_view epochs_prefix,
-                        const epoch::VerifiedEpoch& verified,
-                        const std::filesystem::path* sealed_epoch_path) {
-    if (epochs_prefix.empty() ||
-        !detail::valid_hex_id(verified.reference.epoch_id)) {
+bool has_cached_head(CommitCache& cache,
+                     std::string_view heads_prefix,
+                     const retention::PhysicalHeadReference& reference) {
+    if (heads_prefix.empty() ||
+        !retention::valid_physical_head_reference(reference)) {
+        return false;
+    }
+    if (lookup_cached_head(cache, heads_prefix, reference).has_value()) {
+        return true;
+    }
+    const auto ns_root = derive_namespace_root(cache, heads_prefix);
+    const auto target =
+        derive_head_disk_cache_path(cache, heads_prefix, reference);
+    return ns_root && target && is_valid_existing_directory(cache.disk_cache_root) &&
+           is_valid_existing_directory(*ns_root) &&
+           is_valid_cached_file(*target, detail::maximum_head_envelope_bytes);
+}
+
+void store_cached_head(CommitCache& cache,
+                       std::string_view heads_prefix,
+                       const retention::VerifiedHead& verified,
+                       const std::filesystem::path* sealed_head_path) {
+    if (heads_prefix.empty() ||
+        !retention::valid_physical_head_reference(verified.physical)) {
         return;
     }
     try {
-        if (cache.max_epoch_entries > 0) {
+        if (cache.max_head_entries > 0) {
             std::lock_guard lock(cache.mutex);
-            const EpochCacheKey key{
-                .epochs_prefix = std::string{epochs_prefix},
-                .reference = verified.reference,
+            const HeadCacheKey key{
+                .heads_prefix = std::string{heads_prefix},
+                .reference = verified.physical,
             };
-            if (!cache.epoch_entries.contains(key)) {
-                while (cache.epoch_entries.size() >= cache.max_epoch_entries &&
-                       !cache.epoch_entries.empty()) {
-                    cache.epoch_entries.erase(cache.epoch_entries.begin());
+            if (!cache.head_entries.contains(key)) {
+                while (cache.head_entries.size() >= cache.max_head_entries &&
+                       !cache.head_entries.empty()) {
+                    cache.head_entries.erase(cache.head_entries.begin());
                 }
             }
-            cache.epoch_entries.insert_or_assign(key, verified);
+            cache.head_entries.insert_or_assign(key, verified);
         }
     } catch (const std::exception&) {
     }
 
-    if (sealed_epoch_path != nullptr && cache.max_disk_files > 0 &&
-        cache.max_disk_bytes > 0 && cache.max_epoch_entries > 0) {
-        const auto ns_root = derive_namespace_root(cache, epochs_prefix);
-        const auto target = derive_epoch_disk_cache_path(
-            cache, epochs_prefix, verified.reference);
+    if (sealed_head_path != nullptr && cache.max_disk_files > 0 &&
+        cache.max_disk_bytes > 0 && cache.max_head_entries > 0) {
+        const auto ns_root = derive_namespace_root(cache, heads_prefix);
+        const auto target =
+            derive_head_disk_cache_path(cache, heads_prefix, verified.physical);
         if (ns_root && target) {
             write_protected_file_to_disk(
                 cache,
                 *ns_root,
                 *target,
-                *sealed_epoch_path,
-                is_cached_epoch_filename,
-                maximum_epoch_envelope_bytes,
-                std::min(cache.max_disk_files, cache.max_epoch_entries),
+                *sealed_head_path,
+                is_cached_head_filename,
+                detail::maximum_head_envelope_bytes,
+                std::min(cache.max_disk_files, cache.max_head_entries),
                 cache.max_disk_bytes);
         }
     }
 }
 
-void evict_cached_epoch(CommitCache& cache,
-                        std::string_view epochs_prefix,
-                        const epoch::Reference& reference) noexcept {
+void evict_cached_head(
+    CommitCache& cache,
+    std::string_view heads_prefix,
+    const retention::PhysicalHeadReference& reference) noexcept {
     try {
         {
             std::lock_guard lock(cache.mutex);
-            const EpochCacheKey key{
-                .epochs_prefix = std::string{epochs_prefix},
+            const HeadCacheKey key{
+                .heads_prefix = std::string{heads_prefix},
                 .reference = reference,
             };
-            cache.epoch_entries.erase(key);
+            cache.head_entries.erase(key);
         }
         if (const auto target =
-                derive_epoch_disk_cache_path(cache, epochs_prefix, reference)) {
+                derive_head_disk_cache_path(cache, heads_prefix, reference)) {
             detail::remove_file(*target);
         }
     } catch (...) {
-    }
-}
-
-bool has_validated_marker(CommitCache& cache, std::string_view marker_id) {
-    if (marker_id.empty()) {
-        return false;
-    }
-    std::lock_guard lock(cache.mutex);
-    return cache.validated_markers.contains(std::string{marker_id});
-}
-
-void record_validated_marker(CommitCache& cache, std::string_view marker_id) {
-    if (marker_id.empty() || cache.max_validated_markers == 0) {
-        return;
-    }
-    try {
-        std::lock_guard lock(cache.mutex);
-        std::string key{marker_id};
-        if (cache.validated_markers.contains(key)) {
-            return;
-        }
-        while (cache.validated_markers.size() >= cache.max_validated_markers &&
-               !cache.validated_markers.empty()) {
-            cache.validated_markers.erase(cache.validated_markers.begin());
-        }
-        cache.validated_markers.emplace(std::move(key));
-    } catch (const std::exception&) {
     }
 }
 
@@ -696,8 +679,7 @@ void clear_memory_cache(CommitCache& cache) noexcept {
     cache.memory_entries.clear();
     cache.lru_order.clear();
     cache.current_memory_bytes = 0;
-    cache.epoch_entries.clear();
-    cache.validated_markers.clear();
+    cache.head_entries.clear();
 }
 
 } // namespace kasumi::application::history_storage
