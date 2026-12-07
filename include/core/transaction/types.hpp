@@ -34,20 +34,14 @@ enum class Phase : std::uint8_t {
     CommitUploaded = 4,
     // Remote commit object verified.
     CommitVerified = 5,
-    // New head marker published.
+    // Authenticated self-sufficient HEAD object published.
     HeadPublished = 6,
-    // Remote head marker verified.
+    // Remote HEAD object verified.
     HeadVerified = 7,
-    // Canonical genesis Epoch created locally.
-    EpochPrepared = 8,
-    // Remote genesis Epoch object uploaded.
-    EpochUploaded = 9,
-    // Remote genesis Epoch object verified.
-    EpochVerified = 10,
     // New base persisted in local database.
-    DatabaseCommitted = 11,
-    // Markers processed; local artifacts pending cleanup.
-    CleanupCompleted = 12
+    DatabaseCommitted = 8,
+    // Redundant HEADs processed; local artifacts pending cleanup.
+    CleanupCompleted = 9
 };
 
 // Persisted stages of operation progress.
@@ -102,17 +96,17 @@ struct Record {
     std::string ciphertext_id;
     // Canonical parent IDs of prepared commit.
     std::vector<std::string> parent_ids;
-    // Physical identifier of marker associated with commit.
-    std::string marker_id;
-    // Stable vault identity created with genesis Epoch.
-    std::string epoch_vault_id;
-    // Authenticated ID of genesis Epoch.
-    std::string epoch_id;
-    // Canonical timestamp of genesis Epoch.
-    std::int64_t epoch_issued_at = 0;
-    // Authenticated policy used to seal prepared Epoch.
-    std::uint32_t epoch_min_history_depth = 0;
-    std::uint32_t epoch_min_history_age_hours = 0;
+    // Physical identifier of authenticated HEAD object associated with commit.
+    std::string head_object_id;
+    // Permanent vault history identity bound into Commit and HEAD.
+    std::string history_root;
+    // Authenticated retention state ID carried by HEAD.
+    std::string retention_id;
+    // Sequence number of the retention state carried by HEAD.
+    std::uint64_t retention_sequence = 0;
+    // Authenticated retention policy carried by HEAD.
+    std::uint32_t retention_min_history_depth = 0;
+    std::uint32_t retention_min_history_age_hours = 0;
     // Immutable plan executed by transaction.
     SyncPlan plan;
     // Mapped 1:1 with plan.operations.

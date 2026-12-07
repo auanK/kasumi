@@ -21,9 +21,15 @@ namespace kasumi::crypto::pack {
 namespace {
 
 inline constexpr std::array<std::uint8_t, 4> kpak_magic{'K', 'P', 'A', 'K'};
-inline constexpr std::uint8_t kpak_version = 1;
+inline constexpr std::uint8_t kpak_version = 2;
 inline constexpr std::size_t kpak_header_size = 9;
-inline constexpr std::size_t kpak_entry_size = HASH_SIZE + 8;
+inline constexpr std::size_t kpak_fixed_entry_size = HASH_SIZE + 9;
+
+inline constexpr std::array<std::uint8_t, 4> kanc_magic{'K', 'A', 'N', 'C'};
+inline constexpr std::uint8_t kanc_version = 2;
+inline constexpr std::size_t kanc_fixed_header_size =
+    6 + HASH_SIZE + sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t);
+inline constexpr std::size_t kanc_chunk_entry_size = HASH_SIZE + sizeof(std::uint32_t);
 
 const std::array<std::uint64_t, 256>& fastcdc_gear_table() noexcept {
     static const auto table = []() {
@@ -225,7 +231,7 @@ std::optional<Hash> compute_pack_hash(
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);
     secure_memory::WipeGuard guard{hasher};
-    static constexpr char domain[] = "KASUMI_PACK_V1";
+    static constexpr char domain[] = "KASUMI_K2_PACK_V2";
     blake3_hasher_update(&hasher, domain, sizeof(domain));
 
     std::array<std::uint8_t, 4> count_le{};
@@ -271,6 +277,7 @@ write_encrypted_pack(std::span<const PackMemberSource> members,
     std::vector<PackMemberDescriptor> descriptors;
     descriptors.reserve(sorted.size());
     std::uint64_t total_payload = 0;
+    std::uint64_t directory_bytes = kpak_header_size;
     for (std::size_t i = 0; i < sorted.size(); ++i) {
         if (i > 0 && sorted[i - 1].hash == sorted[i].hash) {
             return std::unexpected("duplicate member hash in Micro-Pack");
@@ -278,10 +285,22 @@ write_encrypted_pack(std::span<const PackMemberSource> members,
         if (sorted[i].size > MAXIMUM_PACK_PLAINTEXT_SIZE - total_payload) {
             return std::unexpected("Micro-Pack payload exceeds size budget");
         }
+        auto safe_name = sanitize_aux_filename(sorted[i].aux_filename);
+        const auto entry_bytes = pack_member_entry_size(safe_name.size());
+        if (directory_bytes > MAXIMUM_PACK_SERIALIZED_SIZE - entry_bytes) {
+            return std::unexpected(
+                "Micro-Pack serialized directory exceeds size budget");
+        }
+        directory_bytes += entry_bytes;
         total_payload += sorted[i].size;
+        if (total_payload > MAXIMUM_PACK_SERIALIZED_SIZE - directory_bytes) {
+            return std::unexpected(
+                "Micro-Pack serialized object exceeds 24 MiB budget");
+        }
         descriptors.push_back(PackMemberDescriptor{
             .hash = sorted[i].hash,
             .size = sorted[i].size,
+            .aux_filename = std::move(safe_name),
         });
     }
 
@@ -290,9 +309,7 @@ write_encrypted_pack(std::span<const PackMemberSource> members,
         return std::unexpected("failed to compute canonical pack hash");
     }
 
-    const std::size_t table_offset = kpak_header_size;
-    const std::size_t data_offset =
-        kpak_header_size + sorted.size() * kpak_entry_size;
+    const std::size_t data_offset = static_cast<std::size_t>(directory_bytes);
     const std::size_t total_size =
         data_offset + static_cast<std::size_t>(total_payload);
 
@@ -304,11 +321,13 @@ write_encrypted_pack(std::span<const PackMemberSource> members,
     wire::encode_le<std::uint32_t>(static_cast<std::uint32_t>(sorted.size()),
                                    plain.data() + 5);
 
+    std::size_t dir_cursor = kpak_header_size;
     std::uint32_t payload_cursor = 0;
     std::vector<std::uint8_t> member_bytes;
     secure_memory::WipeGuard member_guard{member_bytes};
     for (std::size_t i = 0; i < sorted.size(); ++i) {
         const auto& member = sorted[i];
+        const auto& aux_name = descriptors[i].aux_filename;
         auto read = read_regular_file_checked(
             member.source_path, member.size, member_bytes, member.size);
         if (!read) {
@@ -321,10 +340,16 @@ write_encrypted_pack(std::span<const PackMemberSource> members,
                                    platform::path::to_utf8(member.source_path));
         }
 
-        std::uint8_t* entry = plain.data() + table_offset + i * kpak_entry_size;
+        std::uint8_t* entry = plain.data() + dir_cursor;
         std::memcpy(entry, member.hash.data(), HASH_SIZE);
         wire::encode_le<std::uint32_t>(payload_cursor, entry + HASH_SIZE);
         wire::encode_le<std::uint32_t>(member.size, entry + HASH_SIZE + 4);
+        entry[HASH_SIZE + 8] = static_cast<std::uint8_t>(aux_name.size());
+        if (!aux_name.empty()) {
+            std::memcpy(
+                entry + kpak_fixed_entry_size, aux_name.data(), aux_name.size());
+        }
+        dir_cursor += kpak_fixed_entry_size + aux_name.size();
         if (!member_bytes.empty()) {
             std::memcpy(plain.data() + data_offset + payload_cursor,
                         member_bytes.data(),
@@ -356,6 +381,7 @@ decode_verified_pack_plaintext(std::vector<std::uint8_t> plaintext,
     secure_memory::WipeGuard plain_guard{plaintext, &transferred};
 
     if (plaintext.size() < kpak_header_size ||
+        plaintext.size() > MAXIMUM_PACK_SERIALIZED_SIZE ||
         !std::equal(kpak_magic.begin(), kpak_magic.end(), plaintext.begin()) ||
         plaintext[4] != kpak_version) {
         return std::unexpected("invalid KPAK header");
@@ -363,31 +389,47 @@ decode_verified_pack_plaintext(std::vector<std::uint8_t> plaintext,
 
     const std::uint32_t count =
         wire::decode_le<std::uint32_t>(plaintext.data() + 5);
-    if (count == 0 || count > MAXIMUM_PACK_MEMBERS) {
+    if (count == 0 || count > MAXIMUM_PACK_MEMBERS ||
+        static_cast<std::uint64_t>(count) * kpak_fixed_entry_size >
+            plaintext.size() - kpak_header_size) {
         return std::unexpected("invalid KPAK member count");
     }
 
-    const std::size_t data_offset =
-        kpak_header_size + static_cast<std::size_t>(count) * kpak_entry_size;
-    if (plaintext.size() < data_offset) {
-        return std::unexpected("truncated KPAK member table");
-    }
+    struct RawPackEntry {
+        Hash hash{};
+        std::uint32_t offset = 0;
+        std::uint32_t size = 0;
+        std::string aux_filename;
+    };
+    std::vector<RawPackEntry> parsed;
+    parsed.reserve(count);
 
-    VerifiedPack pack;
-    pack.members.reserve(count);
-    pack.slices.reserve(count);
-
+    std::size_t cursor = kpak_header_size;
     std::uint64_t expected_cursor = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
-        const std::uint8_t* entry =
-            plaintext.data() + kpak_header_size + i * kpak_entry_size;
+        if (plaintext.size() - cursor < kpak_fixed_entry_size) {
+            return std::unexpected("truncated KPAK member table");
+        }
+        const std::uint8_t* entry = plaintext.data() + cursor;
         Hash hash{};
         std::memcpy(hash.data(), entry, HASH_SIZE);
         const std::uint32_t offset =
             wire::decode_le<std::uint32_t>(entry + HASH_SIZE);
         const std::uint32_t size =
             wire::decode_le<std::uint32_t>(entry + HASH_SIZE + 4);
-        if (i > 0 && !(pack.members.back().hash < hash)) {
+        const std::size_t name_len = entry[HASH_SIZE + 8];
+        cursor += kpak_fixed_entry_size;
+        if (plaintext.size() - cursor < name_len) {
+            return std::unexpected("truncated KPAK member aux filename");
+        }
+        const std::string_view name{
+            reinterpret_cast<const char*>(plaintext.data() + cursor), name_len};
+        if (!is_valid_aux_filename(name)) {
+            return std::unexpected("invalid KPAK member aux filename");
+        }
+        cursor += name_len;
+
+        if (i > 0 && !(parsed.back().hash < hash)) {
             return std::unexpected(
                 "KPAK member hashes are not strictly sorted");
         }
@@ -396,14 +438,32 @@ decode_verified_pack_plaintext(std::vector<std::uint8_t> plaintext,
             return std::unexpected("KPAK member offsets or sizes are invalid");
         }
         expected_cursor += size;
-        pack.members.push_back(
-            PackMemberDescriptor{.hash = hash, .size = size});
-        pack.slices.push_back(
-            VerifiedPackSlice{.offset = data_offset + offset, .size = size});
+        parsed.push_back(RawPackEntry{
+            .hash = hash,
+            .offset = offset,
+            .size = size,
+            .aux_filename = std::string{name},
+        });
     }
 
+    const std::size_t data_offset = cursor;
     if (data_offset + expected_cursor != plaintext.size()) {
         return std::unexpected("KPAK payload size mismatch");
+    }
+
+    VerifiedPack pack;
+    pack.members.reserve(count);
+    pack.slices.reserve(count);
+    for (auto& item : parsed) {
+        pack.members.push_back(PackMemberDescriptor{
+            .hash = item.hash,
+            .size = item.size,
+            .aux_filename = std::move(item.aux_filename),
+        });
+        pack.slices.push_back(VerifiedPackSlice{
+            .offset = data_offset + item.offset,
+            .size = item.size,
+        });
     }
 
     const auto pack_hash = compute_pack_hash(pack.members);
@@ -430,10 +490,7 @@ std::expected<VerifiedPack, std::string>
 load_verified_pack(const std::filesystem::path& encrypted_path,
                    std::span<const std::uint8_t, KEY_SIZE> master_key,
                    std::optional<Hash> expected_pack_hash) {
-    const auto max_plain_wire = kpak_header_size +
-                                MAXIMUM_PACK_MEMBERS * kpak_entry_size +
-                                MAXIMUM_PACK_PLAINTEXT_SIZE;
-    const auto max_cipher_wire = encoded_file_size(max_plain_wire);
+    const auto max_cipher_wire = encoded_file_size(MAXIMUM_PACK_SERIALIZED_SIZE);
     if (!max_cipher_wire) {
         return std::unexpected("invalid Micro-Pack size ceiling");
     }
@@ -503,6 +560,293 @@ decrypt_and_verify_pack(const std::filesystem::path& encrypted_path,
         *out_pack_hash = loaded->pack_hash;
     }
     return std::move(loaded->members);
+}
+
+namespace {
+
+template <typename ChunkRange>
+std::optional<std::uint32_t>
+select_anchor_chunk_index_impl(const ChunkRange& chunks) noexcept {
+    if (chunks.empty() || chunks.size() > MAXIMUM_ANCHOR_CHUNKS) {
+        return std::nullopt;
+    }
+    std::uint32_t best = 0;
+    for (std::size_t i = 1; i < chunks.size(); ++i) {
+        if (chunks[i].size < chunks[best].size) {
+            best = static_cast<std::uint32_t>(i);
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+std::optional<std::uint32_t>
+select_anchor_chunk_index(std::span<const FastCdcChunk> chunks) noexcept {
+    return select_anchor_chunk_index_impl(chunks);
+}
+
+std::optional<std::uint32_t> select_anchor_chunk_index(
+    std::span<const AnchorChunkDescriptor> chunks) noexcept {
+    return select_anchor_chunk_index_impl(chunks);
+}
+
+std::expected<AnchorEncryptionResult, std::string> write_encrypted_anchor(
+    const std::filesystem::path& input_path,
+    const FastCdcResult& chunked,
+    std::string_view aux_filename,
+    const std::filesystem::path& output_path,
+    std::span<const std::uint8_t, KEY_SIZE> master_key) {
+    if (input_path.empty() || output_path.empty() || chunked.chunks.empty() ||
+        chunked.chunks.size() > MAXIMUM_ANCHOR_CHUNKS) {
+        return std::unexpected("invalid FastCDC Anchor inputs");
+    }
+
+    const auto anchor_index = select_anchor_chunk_index(chunked.chunks);
+    if (!anchor_index) {
+        return std::unexpected("failed to select FastCDC Anchor chunk");
+    }
+    const auto& anchor = chunked.chunks[*anchor_index];
+    if (anchor.size == 0 || anchor.size > FASTCDC_MAX_CHUNK) {
+        return std::unexpected("invalid FastCDC Anchor chunk size");
+    }
+
+    std::uint64_t expected_offset = 0;
+    for (const auto& chunk : chunked.chunks) {
+        if (chunk.size == 0 || chunk.size > FASTCDC_MAX_CHUNK ||
+            chunk.offset != expected_offset ||
+            chunk.size > chunked.file_size - expected_offset) {
+            return std::unexpected("inconsistent FastCDC chunk layout");
+        }
+        expected_offset += chunk.size;
+    }
+    if (expected_offset != chunked.file_size) {
+        return std::unexpected("FastCDC chunk sizes do not match file size");
+    }
+
+    const auto safe_name = sanitize_aux_filename(aux_filename);
+    const std::uint64_t header_and_table =
+        kanc_fixed_header_size + safe_name.size() +
+        static_cast<std::uint64_t>(chunked.chunks.size()) *
+            kanc_chunk_entry_size;
+    if (header_and_table > MAXIMUM_ANCHOR_PLAINTEXT_SIZE ||
+        anchor.size > MAXIMUM_ANCHOR_PLAINTEXT_SIZE - header_and_table) {
+        return std::unexpected("FastCDC Anchor exceeds plaintext size budget");
+    }
+
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(input_path, ec);
+    if (ec || std::filesystem::is_symlink(status) ||
+        platform::private_storage::is_reparse_or_symlink(input_path) ||
+        !std::filesystem::is_regular_file(status)) {
+        return std::unexpected(
+            "anchor input path is missing, redirected, or not a regular file");
+    }
+
+    const auto pre_identity =
+        platform::private_storage::query_file_identity(input_path);
+    if (!pre_identity.valid) {
+        return std::unexpected("failed to query anchor input file identity");
+    }
+
+    auto opened = platform::private_storage::open_regular_file(input_path);
+    if (!opened) {
+        return std::unexpected(opened.error().detail);
+    }
+    auto& input = *opened;
+    if (anchor.offset > input.size ||
+        anchor.size > input.size - anchor.offset) {
+        return std::unexpected("anchor slice is outside file bounds");
+    }
+    if (!platform::private_storage::seek_regular_file(input, anchor.offset)) {
+        return std::unexpected("failed to seek to FastCDC Anchor slice");
+    }
+
+    const std::size_t payload_offset = static_cast<std::size_t>(header_and_table);
+    const std::size_t total_size = payload_offset + anchor.size;
+    std::vector<std::uint8_t> plain(total_size, 0);
+    secure_memory::WipeGuard plain_guard{plain};
+
+    if (!platform::private_storage::read_regular_file_exact(
+            input,
+            std::span<std::uint8_t>{plain.data() + payload_offset,
+                                    anchor.size})) {
+        return std::unexpected("failed to read FastCDC Anchor chunk bytes");
+    }
+    platform::private_storage::close_private_handle(input.handle);
+
+    const auto post_identity =
+        platform::private_storage::query_file_identity(input_path);
+    if (!post_identity.valid || !(post_identity == pre_identity) ||
+        platform::private_storage::is_reparse_or_symlink(input_path)) {
+        return std::unexpected("anchor input file identity changed during read");
+    }
+
+    const auto payload_span =
+        std::span<const std::uint8_t>{plain.data() + payload_offset, anchor.size};
+    if (hash_span(payload_span) != anchor.hash) {
+        return std::unexpected("anchor chunk content changed before encryption");
+    }
+
+    std::size_t cursor = 0;
+    std::memcpy(plain.data() + cursor, kanc_magic.data(), kanc_magic.size());
+    cursor += kanc_magic.size();
+    plain[cursor++] = kanc_version;
+    plain[cursor++] = static_cast<std::uint8_t>(safe_name.size());
+    if (!safe_name.empty()) {
+        std::memcpy(plain.data() + cursor, safe_name.data(), safe_name.size());
+        cursor += safe_name.size();
+    }
+    std::memcpy(plain.data() + cursor, chunked.file_hash.data(), HASH_SIZE);
+    cursor += HASH_SIZE;
+    wire::encode_le<std::uint64_t>(chunked.file_size, plain.data() + cursor);
+    cursor += sizeof(std::uint64_t);
+    wire::encode_le<std::uint32_t>(
+        static_cast<std::uint32_t>(chunked.chunks.size()), plain.data() + cursor);
+    cursor += sizeof(std::uint32_t);
+    wire::encode_le<std::uint32_t>(*anchor_index, plain.data() + cursor);
+    cursor += sizeof(std::uint32_t);
+    for (const auto& chunk : chunked.chunks) {
+        std::memcpy(plain.data() + cursor, chunk.hash.data(), HASH_SIZE);
+        cursor += HASH_SIZE;
+        wire::encode_le<std::uint32_t>(chunk.size, plain.data() + cursor);
+        cursor += sizeof(std::uint32_t);
+    }
+
+    auto cipher = encrypt_bytes(plain, master_key, FilePurpose::Anchor);
+    if (!cipher) {
+        return std::unexpected("failed to encrypt FastCDC Anchor");
+    }
+    auto digest = write_ciphertext_atomically(output_path, *cipher);
+    if (!digest) {
+        return std::unexpected(digest.error());
+    }
+
+    return AnchorEncryptionResult{
+        .file_hash = chunked.file_hash,
+        .anchor_chunk_hash = anchor.hash,
+        .anchor_index = *anchor_index,
+        .anchor_plaintext_size = total_size,
+        .ciphertext_digest = std::move(*digest),
+    };
+}
+
+std::expected<VerifiedAnchor, std::string> decode_verified_anchor_plaintext(
+    std::vector<std::uint8_t> plaintext,
+    std::optional<Hash> expected_file_hash) {
+    bool transferred = false;
+    secure_memory::WipeGuard plain_guard{plaintext, &transferred};
+
+    if (plaintext.size() < kanc_fixed_header_size ||
+        plaintext.size() > MAXIMUM_ANCHOR_PLAINTEXT_SIZE ||
+        !std::equal(kanc_magic.begin(), kanc_magic.end(), plaintext.begin()) ||
+        plaintext[4] != kanc_version) {
+        return std::unexpected("invalid KANC header");
+    }
+
+    const std::size_t aux_len = plaintext[5];
+    if (plaintext.size() - kanc_fixed_header_size < aux_len) {
+        return std::unexpected("truncated KANC auxiliary filename");
+    }
+    std::size_t cursor = 6;
+    const std::string_view aux_name{
+        reinterpret_cast<const char*>(plaintext.data() + cursor), aux_len};
+    if (!is_valid_aux_filename(aux_name)) {
+        return std::unexpected("invalid KANC auxiliary filename");
+    }
+    cursor += aux_len;
+
+    AnchorMetadata meta;
+    meta.aux_filename.assign(aux_name);
+    std::memcpy(meta.file_hash.data(), plaintext.data() + cursor, HASH_SIZE);
+    cursor += HASH_SIZE;
+    meta.file_size = wire::decode_le<std::uint64_t>(plaintext.data() + cursor);
+    cursor += sizeof(std::uint64_t);
+    const std::uint32_t chunk_count =
+        wire::decode_le<std::uint32_t>(plaintext.data() + cursor);
+    cursor += sizeof(std::uint32_t);
+    meta.anchor_index =
+        wire::decode_le<std::uint32_t>(plaintext.data() + cursor);
+    cursor += sizeof(std::uint32_t);
+
+    if (chunk_count == 0 || chunk_count > MAXIMUM_ANCHOR_CHUNKS ||
+        meta.anchor_index >= chunk_count ||
+        static_cast<std::uint64_t>(chunk_count) * kanc_chunk_entry_size >
+            plaintext.size() - cursor) {
+        return std::unexpected("invalid KANC chunk table bounds");
+    }
+
+    meta.chunks.reserve(chunk_count);
+    std::uint64_t total_file_bytes = 0;
+    for (std::uint32_t i = 0; i < chunk_count; ++i) {
+        AnchorChunkDescriptor desc;
+        std::memcpy(desc.hash.data(), plaintext.data() + cursor, HASH_SIZE);
+        cursor += HASH_SIZE;
+        desc.size = wire::decode_le<std::uint32_t>(plaintext.data() + cursor);
+        cursor += sizeof(std::uint32_t);
+        if (desc.size == 0 || desc.size > FASTCDC_MAX_CHUNK ||
+            desc.size > meta.file_size - total_file_bytes) {
+            return std::unexpected("invalid KANC chunk entry size");
+        }
+        total_file_bytes += desc.size;
+        meta.chunks.push_back(desc);
+    }
+    if (total_file_bytes != meta.file_size) {
+        return std::unexpected("KANC file size mismatch against chunk list");
+    }
+
+    const auto expected_anchor = select_anchor_chunk_index(meta.chunks);
+    if (!expected_anchor || *expected_anchor != meta.anchor_index) {
+        return std::unexpected("KANC anchor_index does not match policy");
+    }
+    if (expected_file_hash && meta.file_hash != *expected_file_hash) {
+        return std::unexpected("KANC file_hash mismatch");
+    }
+
+    const std::size_t payload_offset = cursor;
+    const auto& anchor_desc = meta.chunks[meta.anchor_index];
+    if (plaintext.size() - payload_offset != anchor_desc.size) {
+        return std::unexpected("KANC anchor payload size mismatch");
+    }
+    const auto payload = std::span<const std::uint8_t>{
+        plaintext.data() + payload_offset, anchor_desc.size};
+    if (hash_span(payload) != anchor_desc.hash) {
+        return std::unexpected("KANC anchor chunk BLAKE3 digest mismatch");
+    }
+
+    VerifiedAnchor verified;
+    verified.metadata = std::move(meta);
+    verified.payload_offset = payload_offset;
+    verified.plaintext = std::move(plaintext);
+    transferred = true;
+    return verified;
+}
+
+std::expected<VerifiedAnchor, std::string>
+load_verified_anchor(const std::filesystem::path& encrypted_path,
+                     std::span<const std::uint8_t, KEY_SIZE> master_key,
+                     std::optional<Hash> expected_file_hash) {
+    const auto max_cipher_wire =
+        encoded_file_size(MAXIMUM_ANCHOR_PLAINTEXT_SIZE);
+    if (!max_cipher_wire) {
+        return std::unexpected("invalid FastCDC Anchor size ceiling");
+    }
+
+    std::vector<std::uint8_t> cipher;
+    if (auto read =
+            read_regular_file_checked(encrypted_path, *max_cipher_wire, cipher);
+        !read) {
+        return std::unexpected("could not read encrypted anchor: " +
+                               read.error());
+    }
+
+    auto plain = decrypt_bytes(cipher, master_key, FilePurpose::Anchor);
+    if (!plain) {
+        return std::unexpected(
+            "failed to authenticate and decrypt FastCDC Anchor");
+    }
+    return decode_verified_anchor_plaintext(std::move(*plain),
+                                            expected_file_hash);
 }
 
 std::expected<FastCdcResult, std::string>
@@ -688,7 +1032,7 @@ std::optional<EncryptionResult> encrypt_file_slice_with_hashes(
                                      expected_slice_hash,
                                      output_path,
                                      master_key,
-                                     FilePurpose::Content,
+                                     FilePurpose::Chunk,
                                      error_detail);
     if (!result) {
         return std::nullopt;

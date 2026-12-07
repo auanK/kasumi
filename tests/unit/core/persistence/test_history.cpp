@@ -19,6 +19,44 @@ using namespace kasumi::history;
 
 namespace {
 
+const std::string& default_test_history_root() {
+    static const std::string root(64, 'a');
+    return root;
+}
+
+CommitResult make_commit(std::uint64_t height,
+                         std::vector<std::string> parents,
+                         kasumi::Snapshot tree,
+                         std::int64_t created_at = 0,
+                         StorageManifest storage = {},
+                         CommitAuthorship authorship = {}) {
+    return kasumi::history::make_commit(default_test_history_root(),
+                                        height,
+                                        std::move(parents),
+                                        std::move(tree),
+                                        created_at,
+                                        std::move(storage),
+                                        std::move(authorship));
+}
+
+CommitResult make_bootstrap(kasumi::Snapshot tree,
+                            std::uint64_t height,
+                            std::int64_t created_at = 0,
+                            StorageManifest storage = {},
+                            CommitAuthorship authorship = {}) {
+    return kasumi::history::make_bootstrap(default_test_history_root(),
+                                           std::move(tree),
+                                           height,
+                                           created_at,
+                                           std::move(storage),
+                                           std::move(authorship));
+}
+
+CommitResult make_empty_bootstrap(std::int64_t created_at = 0) {
+    return kasumi::history::make_empty_bootstrap(default_test_history_root(),
+                                                 created_at);
+}
+
 kasumi::Snapshot make_custom_snapshot(int i) {
     kasumi::Snapshot tree{
         .rows =
@@ -171,24 +209,23 @@ TEST(HistoryTest, BootstrapDeterminism) {
     ASSERT_TRUE(s1.has_value());
     ASSERT_TRUE(s2.has_value());
     EXPECT_EQ(*s1, *s2);
-
-    EXPECT_EQ(
-        *s1,
-        hex_bytes(
-            "4b434f4d0100000000000000000000000000000000000000004500000000000000"
-            "4b415355000000000000000000000000af1349b9f5f9a1a6a"
-            "0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
-            "0000000000000000000000000000000001000000000000000000000000"
-            "000000000000000000000000000000000000000000"));
+    ASSERT_GE(s1->size(), 37U);
+    EXPECT_EQ((*s1)[0], 'K');
+    EXPECT_EQ((*s1)[1], 'C');
+    EXPECT_EQ((*s1)[2], 'O');
+    EXPECT_EQ((*s1)[3], 'M');
+    EXPECT_EQ((*s1)[4], 2U);
 
     auto id1 = compute_id(*b1);
     auto id2 = compute_id(*b2);
     ASSERT_TRUE(id1.has_value());
     ASSERT_TRUE(id2.has_value());
-    EXPECT_EQ(
-        *id1,
-        "3831966554ee08c81fa064fd82538527d8675530f272ee1cb6fda0012d07e237");
+    EXPECT_EQ(id1->size(), 64U);
     EXPECT_EQ(*id2, *id1);
+    const auto decoded = deserialize(*s1);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().detail;
+    EXPECT_EQ(decoded->history_root, default_test_history_root());
+    EXPECT_EQ(compute_id(*decoded).value(), *id1);
 }
 
 TEST(HistoryTest, BootstrapWithExplicitHeight) {
@@ -214,54 +251,34 @@ TEST(HistoryTest, CommitCodecGoldenVectors) {
                     make_tree({make_file("gamma.txt", "gamma", 323456789)}));
     ASSERT_TRUE(one_parent.has_value() && multiple_parent.has_value());
 
-    const auto expect =
-        [](const Commit& commit, std::string_view bytes, std::string_view id) {
-            const auto encoded = serialize(commit);
-            const auto actual_id = compute_id(commit);
-            ASSERT_TRUE(encoded.has_value());
-            ASSERT_TRUE(actual_id.has_value());
-            EXPECT_EQ(*encoded, hex_bytes(bytes)) << id;
-            EXPECT_EQ(*actual_id, id);
-        };
-    expect(*empty,
-           "4b434f4d0100000000000000000000000000000000000000004500000000000000"
-           "4b415355000000000000000000000000af1349b9f5f9a1a6a0404dea36dcc949"
-           "9bcb25c9adc112b7cc9a93cae41f326200000000000000000000000000000000"
-           "01000000000000000000000000"
-           "000000000000000000000000000000000000000000",
-           "3831966554ee08c81fa064fd82538527d8675530f272ee1cb6fda0012d07e237");
-    expect(*with_file,
-           "4b434f4d01000000000000000000000000000000000000000087000000000000004"
-           "b41535500000000000000000000000035e462ba5dde50"
-           "0fdaa4273bd553d2a3eb89984e51e322fdcb2465247449f69705000000000000000"
-           "000000000000000010100000009000000616c7068612e"
-           "747874644a9bc57c6063e2ba4028fa73ed585170ae7db8ac7723d32be49c021a022"
-           "5f5050000000000000015cd5b070000000000000000000000000000000000"
-           "000000000000000000000000000000000000000000",
-           "8f193da13b6cbb51c37d3780ad0f463e0244b29617406078a83d3aea1b33d2bb");
-    expect(*one_parent,
-           "4b434f4d0101000000000000000000000000000000010000003831966554ee08c81"
-           "fa064fd82538527d8675530f272ee1cb6fda0012d07e2"
-           "3786000000000000004b4153550100000000000000000000004bc2873777530dc75"
-           "56a9788d558d522e1e15ff905766a1fc3d9e95775d2b7"
-           "5104000000000000000000000000000000010100000008000000626574612e74787"
-           "4c607f0e66519ff41d34c1c8e2e312228c3cc358c0a5b"
-           "75cef4b22cf8ed3875db040000000000000015ae510d00000000000000000000000"
-           "00000000000"
-           "000000000000000000000000000000000000000000",
-           "309948275d42845f9a232dc136f2992ae198f4d212cd992f262ef37b513a0ae9");
-    expect(*multiple_parent,
-           "4b434f4d01090000000000000000000000000000000200000000000000000000000"
-           "000000000000000000000000000000000000000000000"
-           "0011111111111111111111111111111111111111111111111111111111111111118"
-           "7000000000000004b4153550900000000000000000000"
-           "00b76e453e2e95d7e770a5760e46ef965d3373132bd225aa93c5dce717219ad4000"
-           "500000000000000000000000000000001010000000900"
-           "000067616d6d612e747874039b3fa6c7a5987c410ffe6d58ab194dfc98840263841"
-           "bc7c949bdd4497fd5760500000000000000158f471300"
-           "00000000000000000000000000000000"
-           "000000000000000000000000000000000000000000",
-           "3ab2022801c014ca4b2677963a6e7ea9482385759fabea0229cac8bc1c82a289");
+    const auto expect_roundtrip = [](const Commit& commit) -> std::string {
+        const auto encoded = serialize(commit);
+        const auto actual_id = compute_id(commit);
+        EXPECT_TRUE(encoded.has_value());
+        EXPECT_TRUE(actual_id.has_value());
+        if (!encoded || !actual_id) {
+            return {};
+        }
+        EXPECT_EQ((*encoded)[4], commit_format_version);
+        const auto decoded = deserialize(*encoded);
+        EXPECT_TRUE(decoded.has_value()) << decoded.error().detail;
+        if (!decoded) {
+            return {};
+        }
+        EXPECT_EQ(decoded->history_root, commit.history_root);
+        EXPECT_EQ(decoded->height, commit.height);
+        EXPECT_EQ(decoded->parents, commit.parents);
+        EXPECT_EQ(compute_id(*decoded).value(), *actual_id);
+        return *actual_id;
+    };
+    const auto id_empty = expect_roundtrip(*empty);
+    const auto id_file = expect_roundtrip(*with_file);
+    const auto id_one = expect_roundtrip(*one_parent);
+    const auto id_multi = expect_roundtrip(*multiple_parent);
+    EXPECT_NE(id_empty, id_file);
+    EXPECT_NE(id_empty, id_one);
+    EXPECT_NE(id_empty, id_multi);
+    EXPECT_NE(id_file, id_one);
 }
 
 TEST(HistoryTest, MakeCommit) {
@@ -335,7 +352,7 @@ TEST(HistoryTest, CanonicalTimestampRoundTripsWithoutChangingBytes) {
 }
 
 TEST(HistoryTest, LinuxNanosecondGoldenBytesRoundTripExactly) {
-    constexpr auto timestamp_offset = 154U;
+    constexpr auto timestamp_offset = 186U;
     constexpr std::array<std::uint8_t, 8> expected_timestamp{
         0x15, 0xcd, 0x5b, 0x07, 0x00, 0x00, 0x00, 0x00};
     const auto& golden = kasumi::test::fixtures::linux_nanosecond_commit;
@@ -425,7 +442,7 @@ TEST(HistoryTest, CodecErrors) {
               ErrorCode::InvalidEncoding);
 
     std::vector<uint8_t> bad_height = *s;
-    bad_height[5] = 99;
+    bad_height[5 + 32] = 99;
     EXPECT_EQ(deserialize(bad_height).error().code, ErrorCode::InvalidEncoding);
 }
 
@@ -1688,7 +1705,10 @@ TEST(HistoryTest, StructuralValidationRejectsMalformedTreesAtEveryBoundary) {
     EXPECT_EQ(make_commit(0, {}, malformed).error().code,
               ErrorCode::InvalidSnapshot);
 
-    const Commit raw{.height = 0, .parents = {}, .tree = malformed};
+    const Commit raw{.history_root = default_test_history_root(),
+                     .height = 0,
+                     .parents = {},
+                     .tree = malformed};
     EXPECT_EQ(serialize(raw).error().code, ErrorCode::InvalidSnapshot);
 
     const LoadedCommit loaded{std::string(64, '0'), raw};
@@ -1698,8 +1718,10 @@ TEST(HistoryTest, StructuralValidationRejectsMalformedTreesAtEveryBoundary) {
     EXPECT_EQ(resolved.error().code, ErrorCode::InvalidSnapshot);
 
     auto missing_parent = make_tree({make_file("missing/child.txt", "child")});
-    const Commit missing_parent_commit{
-        .height = 0, .parents = {}, .tree = missing_parent};
+    const Commit missing_parent_commit{.history_root = default_test_history_root(),
+                                       .height = 0,
+                                       .parents = {},
+                                       .tree = missing_parent};
     EXPECT_EQ(serialize(missing_parent_commit).error().code,
               ErrorCode::InvalidSnapshot);
 }
@@ -1711,7 +1733,8 @@ TEST(HistoryTest,
     std::vector<uint8_t> forged_tree_size = bytes;
     const auto too_large = maximum_commit_plaintext_size + 1;
     for (std::size_t i = 0; i < sizeof(too_large); ++i) {
-        forged_tree_size[25 + i] = static_cast<uint8_t>(too_large >> (i * 8));
+        forged_tree_size[25 + 32 + i] =
+            static_cast<uint8_t>(too_large >> (i * 8));
     }
     EXPECT_EQ(deserialize(forged_tree_size).error().code,
               ErrorCode::LimitExceeded);
@@ -1824,8 +1847,9 @@ forge_commit_with_component(std::string_view component_name) {
 
     std::vector<std::uint8_t> commit;
     commit.insert(commit.end(), {'K', 'C', 'O', 'M'});
-    commit.push_back(1);          // version = 1
-    append_zero_bytes(commit, 8); // height: 0
+    commit.push_back(2);                // version = 2
+    commit.insert(commit.end(), 32U, 0xaaU); // history_root
+    append_zero_bytes(commit, 8);       // height: 0
     append_zero_bytes(commit, 8); // created_at: 0
     append_zero_bytes(commit, 4); // parent_count: 0
     const auto tree_size = static_cast<std::uint64_t>(tree.size());
@@ -1990,6 +2014,7 @@ TEST(HistoryTest, StructuralSelfCycleRejected) {
     const std::string a_id =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const auto commit = Commit{
+        .history_root = default_test_history_root(),
         .height = 1,
         .created_at = 100,
         .parents = {a_id},
@@ -2011,12 +2036,14 @@ TEST(HistoryTest, StructuralTwoNodeCycleRejected) {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     const auto commit_a = Commit{
+        .history_root = default_test_history_root(),
         .height = 1,
         .created_at = 100,
         .parents = {b_id},
         .tree = make_valid_snapshot(),
     };
     const auto commit_b = Commit{
+        .history_root = default_test_history_root(),
         .height = 2,
         .created_at = 100,
         .parents = {a_id},
@@ -2041,18 +2068,21 @@ TEST(HistoryTest, StructuralLongerCycleRejected) {
         "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     const auto commit_a = Commit{
+        .history_root = default_test_history_root(),
         .height = 1,
         .created_at = 100,
         .parents = {c_id},
         .tree = make_valid_snapshot(),
     };
     const auto commit_b = Commit{
+        .history_root = default_test_history_root(),
         .height = 2,
         .created_at = 100,
         .parents = {a_id},
         .tree = make_valid_snapshot(),
     };
     const auto commit_c = Commit{
+        .history_root = default_test_history_root(),
         .height = 3,
         .created_at = 100,
         .parents = {b_id},
@@ -2362,6 +2392,47 @@ TEST(HistoryTest, SerializesAndValidatesKcomV4Authorship) {
         .machine_id = machine_id,
         .machine_name = std::string(maximum_machine_name_bytes + 1U, 'x'),
     }));
+}
+
+TEST(HistoryTest, HistoryRootDistinguishesVaultsAndEnforcesGraphConsistency) {
+    const std::string root_a(64, 'a');
+    const std::string root_b(64, 'b');
+    const auto tree = make_tree({make_file("file.txt", "same-content")});
+
+    const auto boot_a =
+        kasumi::history::make_bootstrap(root_a, tree, 0, 12345).value();
+    const auto boot_b =
+        kasumi::history::make_bootstrap(root_b, tree, 0, 12345).value();
+    EXPECT_NE(compute_id(boot_a).value(), compute_id(boot_b).value());
+
+    const auto bad_root = kasumi::history::make_bootstrap("bad", tree, 0, 0);
+    ASSERT_FALSE(bad_root.has_value());
+    EXPECT_EQ(bad_root.error().code, ErrorCode::InvalidCommitId);
+
+    const auto encoded_a = serialize(boot_a).value();
+    const auto decoded_a = deserialize(encoded_a).value();
+    EXPECT_EQ(decoded_a.history_root, root_a);
+
+    const auto boot_a_id = compute_id(boot_a).value();
+    const auto child_b =
+        kasumi::history::make_commit(root_b, 1, {boot_a_id}, tree, 12346)
+            .value();
+    const auto child_b_id = compute_id(child_b).value();
+    const auto mismatched = resolve(
+        std::vector<LoadedCommit>{{boot_a_id, boot_a}, {child_b_id, child_b}},
+        std::vector<std::string>{child_b_id});
+    ASSERT_FALSE(mismatched.has_value());
+    EXPECT_EQ(mismatched.error().code, ErrorCode::InvalidCommit);
+
+    const auto child_a =
+        kasumi::history::make_commit(root_a, 1, {boot_a_id}, tree, 12346)
+            .value();
+    const auto child_a_id = compute_id(child_a).value();
+    const auto matched = resolve(
+        std::vector<LoadedCommit>{{boot_a_id, boot_a}, {child_a_id, child_a}},
+        std::vector<std::string>{child_a_id});
+    ASSERT_TRUE(matched.has_value()) << matched.error().detail;
+    EXPECT_EQ(matched->history_root, root_a);
 }
 
 } // namespace

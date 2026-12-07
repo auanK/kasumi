@@ -101,7 +101,7 @@ inline constexpr std::uint64_t maximum_packed_blob_size =
     16ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t maximum_chunk_slice_size = 32U * 1024U * 1024U;
 
-inline constexpr std::uint8_t commit_format_version = 1;
+inline constexpr std::uint8_t commit_format_version = 2;
 inline constexpr std::size_t machine_id_byte_count = 16;
 inline constexpr std::size_t machine_id_hex_size = 32;
 inline constexpr std::size_t maximum_machine_name_bytes = 128;
@@ -125,6 +125,8 @@ struct CommitAuthorship {
 
 // Versioned state with its position in the history DAG.
 struct Commit {
+    // Permanent vault history identity bound at Genesis and inherited by all descendants.
+    std::string history_root;
     // Height in the DAG; ordinary commits use max parent height plus one.
     std::uint64_t height = 0;
     // Creation timestamp in Unix seconds.
@@ -149,6 +151,8 @@ struct LoadedCommit {
 
 // Resulting state from validating and merging logical heads.
 struct Resolution {
+    // Permanent vault history identity shared by the resolved DAG.
+    std::string history_root;
     // Resolved or merged snapshot.
     Snapshot tree;
     // Maximum height among resolved heads.
@@ -184,7 +188,8 @@ bool valid_commit_authorship(const CommitAuthorship& authorship) noexcept;
 bool has_commit_authorship(const CommitAuthorship& authorship) noexcept;
 
 // Validates and constructs a commit, ordering its parents.
-CommitResult make_commit(std::uint64_t height,
+CommitResult make_commit(std::string history_root,
+                         std::uint64_t height,
                          std::vector<std::string> parents,
                          Snapshot tree,
                          std::int64_t created_at = 0,
@@ -192,7 +197,8 @@ CommitResult make_commit(std::uint64_t height,
                          CommitAuthorship authorship = {});
 
 // Creates a parentless bootstrap commit to start history with tree.
-CommitResult make_bootstrap(Snapshot tree,
+CommitResult make_bootstrap(std::string history_root,
+                            Snapshot tree,
                             std::uint64_t height,
                             std::int64_t created_at = 0,
                             StorageManifest storage = {},
@@ -224,7 +230,8 @@ filter_and_merge_storage_manifests(const Snapshot& tree,
                                    std::span<const StorageManifest> manifests);
 
 // Creates an initial empty bootstrap commit at height zero.
-CommitResult make_empty_bootstrap(std::int64_t created_at = 0);
+CommitResult make_empty_bootstrap(std::string history_root,
+                                  std::int64_t created_at = 0);
 
 // Serializes in canonical wire format.
 BytesResult serialize(const Commit& commit);

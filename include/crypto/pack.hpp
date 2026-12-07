@@ -34,6 +34,13 @@ inline constexpr std::uint64_t FASTCDC_TIER3_THRESHOLD =
 inline constexpr std::size_t MAXIMUM_PACK_MEMBERS = 65536U;
 inline constexpr std::uint64_t MAXIMUM_PACK_PLAINTEXT_SIZE =
     16ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t MAXIMUM_PACK_SERIALIZED_SIZE =
+    24ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t MAXIMUM_AUX_NAME_BYTES =
+    MAXIMUM_AUX_FILENAME_BYTES;
+inline constexpr std::size_t MAXIMUM_ANCHOR_CHUNKS = 65536U;
+inline constexpr std::uint64_t MAXIMUM_ANCHOR_PLAINTEXT_SIZE =
+    36ULL * 1024ULL * 1024ULL;
 
 struct FastCdcProfile {
     std::uint32_t min_chunk = FASTCDC_MIN_CHUNK;
@@ -75,19 +82,55 @@ fastcdc_profile_for_size(std::uint64_t file_size) noexcept {
     return FastCdcProfile{};
 }
 
-// Metadata for a single blob stored inside a KPAK v1 Micro-Pack.
+// Metadata for a single blob stored inside a KPAK v2 Micro-Pack.
 struct PackMemberDescriptor {
     Hash hash{};
     std::uint32_t size = 0;
+    std::string aux_filename;
 
     bool operator==(const PackMemberDescriptor&) const noexcept = default;
 };
 
-// Local source file bound to an expected member hash and byte count.
+// Local source file bound to an expected member hash, byte count, and name.
 struct PackMemberSource {
     Hash hash{};
     std::uint32_t size = 0;
     std::filesystem::path source_path;
+    std::string aux_filename;
+};
+
+[[nodiscard]] constexpr std::uint64_t
+pack_member_entry_size(std::size_t aux_name_len) noexcept {
+    return static_cast<std::uint64_t>(HASH_SIZE) + 4ULL + 4ULL + 1ULL +
+           static_cast<std::uint64_t>(aux_name_len);
+}
+
+// Descriptor for one chunk recorded in a KANC v2 FastCDC Anchor object.
+struct AnchorChunkDescriptor {
+    Hash hash{};
+    std::uint32_t size = 0;
+
+    bool operator==(const AnchorChunkDescriptor&) const noexcept = default;
+};
+
+// Authenticated reconstruction recipe carried inside a KANC v2 Anchor.
+struct AnchorMetadata {
+    std::string aux_filename;
+    Hash file_hash{};
+    std::uint64_t file_size = 0;
+    std::uint32_t anchor_index = 0;
+    std::vector<AnchorChunkDescriptor> chunks;
+
+    bool operator==(const AnchorMetadata&) const noexcept = default;
+};
+
+// Result of building and encrypting a KANC v2 FastCDC Anchor object.
+struct AnchorEncryptionResult {
+    Hash file_hash{};
+    Hash anchor_chunk_hash{};
+    std::uint32_t anchor_index = 0;
+    std::uint64_t anchor_plaintext_size = 0;
+    physical::Digest ciphertext_digest;
 };
 
 // Result of packing and encrypting a Micro-Pack object.
@@ -183,21 +226,21 @@ find_verified_pack_member(const VerifiedPack& pack,
                                          pack.slices[index].size};
 }
 
-// Parses, validates, and verifies an authenticated KPAK v1 plaintext buffer
-// (magic, version, strict member hash ordering, bounds, pack_hash, and member
-// BLAKE3 digests), wiping the buffer on failure.
+// Parses, validates, and verifies an authenticated KPAK v2 plaintext buffer
+// (magic, version, strict member hash ordering, bounds, pack_hash, aux names,
+// and member BLAKE3 digests), wiping the buffer on failure.
 std::expected<VerifiedPack, std::string> decode_verified_pack_plaintext(
     std::vector<std::uint8_t> plaintext,
     std::optional<Hash> expected_pack_hash = std::nullopt);
 
-// Decrypts and authenticates a KPAK v1 object in memory, verifying pack_hash
+// Decrypts and authenticates a KPAK v2 object in memory, verifying pack_hash
 // and every member's BLAKE3 digest.
 std::expected<VerifiedPack, std::string>
 load_verified_pack(const std::filesystem::path& encrypted_path,
                    std::span<const std::uint8_t, KEY_SIZE> master_key,
                    std::optional<Hash> expected_pack_hash);
 
-// Decrypts and authenticates a KPAK v1 object, verifying pack_hash and every
+// Decrypts and authenticates a KPAK v2 object, verifying pack_hash and every
 // member's BLAKE3 digest; optionally writes <hash_hex>.plain to extract_dir.
 std::expected<std::vector<PackMemberDescriptor>, std::string>
 decrypt_and_verify_pack(const std::filesystem::path& encrypted_path,
@@ -205,6 +248,80 @@ decrypt_and_verify_pack(const std::filesystem::path& encrypted_path,
                         std::optional<Hash> expected_pack_hash,
                         const std::filesystem::path* extract_dir = nullptr,
                         Hash* out_pack_hash = nullptr);
+
+// Authenticated KANC v2 FastCDC Anchor payload held in memory.
+struct VerifiedAnchor;
+inline void wipe_verified_anchor(VerifiedAnchor& anchor) noexcept;
+
+struct VerifiedAnchor {
+    AnchorMetadata metadata;
+    std::size_t payload_offset = 0;
+    std::vector<std::uint8_t> plaintext;
+
+    VerifiedAnchor() = default;
+    VerifiedAnchor(const VerifiedAnchor&) = delete;
+    VerifiedAnchor& operator=(const VerifiedAnchor&) = delete;
+    VerifiedAnchor(VerifiedAnchor&&) noexcept = default;
+    VerifiedAnchor& operator=(VerifiedAnchor&& other) noexcept {
+        if (this != &other) {
+            wipe_verified_anchor(*this);
+            metadata = std::move(other.metadata);
+            payload_offset = other.payload_offset;
+            plaintext = std::move(other.plaintext);
+        }
+        return *this;
+    }
+    ~VerifiedAnchor() noexcept {
+        wipe_verified_anchor(*this);
+    }
+};
+
+inline void wipe_verified_anchor(VerifiedAnchor& anchor) noexcept {
+    if (!anchor.plaintext.empty()) {
+        secure_memory::wipe(anchor.plaintext.data(), anchor.plaintext.size());
+    }
+}
+
+[[nodiscard]] inline std::optional<std::span<const std::uint8_t>>
+anchor_payload(const VerifiedAnchor& anchor) noexcept {
+    if (anchor.metadata.anchor_index >= anchor.metadata.chunks.size()) {
+        return std::nullopt;
+    }
+    const auto size = anchor.metadata.chunks[anchor.metadata.anchor_index].size;
+    if (anchor.payload_offset > anchor.plaintext.size() ||
+        size > anchor.plaintext.size() - anchor.payload_offset) {
+        return std::nullopt;
+    }
+    return std::span<const std::uint8_t>{
+        anchor.plaintext.data() + anchor.payload_offset, size};
+}
+
+// Deterministically selects the smallest chunk index (first occurrence on tie).
+std::optional<std::uint32_t>
+select_anchor_chunk_index(std::span<const FastCdcChunk> chunks) noexcept;
+std::optional<std::uint32_t> select_anchor_chunk_index(
+    std::span<const AnchorChunkDescriptor> chunks) noexcept;
+
+// Builds, verifies, encrypts (KANC v2 + FilePurpose::Anchor), and hashes a
+// FastCDC Anchor object containing the anchor chunk bytes + ordered recipe.
+std::expected<AnchorEncryptionResult, std::string> write_encrypted_anchor(
+    const std::filesystem::path& input_path,
+    const FastCdcResult& chunked,
+    std::string_view aux_filename,
+    const std::filesystem::path& output_path,
+    std::span<const std::uint8_t, KEY_SIZE> master_key);
+
+// Parses and verifies an authenticated KANC v2 plaintext buffer.
+std::expected<VerifiedAnchor, std::string> decode_verified_anchor_plaintext(
+    std::vector<std::uint8_t> plaintext,
+    std::optional<Hash> expected_file_hash = std::nullopt);
+
+// Decrypts and authenticates a KANC v2 object in memory, verifying recipe and
+// anchor chunk digest.
+std::expected<VerifiedAnchor, std::string>
+load_verified_anchor(const std::filesystem::path& encrypted_path,
+                     std::span<const std::uint8_t, KEY_SIZE> master_key,
+                     std::optional<Hash> expected_file_hash = std::nullopt);
 
 // Splits a regular non-symlink file into deterministic FastCDC chunks in one
 // pass.
@@ -215,7 +332,7 @@ std::expected<FastCdcResult, std::string>
 chunk_file_fastcdc(const std::filesystem::path& path, FastCdcProfile profile);
 
 // Encrypts a verified file slice [offset, offset + length) using
-// FilePurpose::Content.
+// FilePurpose::Chunk.
 std::optional<EncryptionResult> encrypt_file_slice_with_hashes(
     const std::filesystem::path& input_path,
     std::uint64_t offset,

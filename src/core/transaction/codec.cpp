@@ -14,7 +14,7 @@ namespace kasumi::transaction::codec {
 
 namespace {
 
-inline constexpr std::uint8_t format_version = 1;
+inline constexpr std::uint8_t format_version = 2;
 inline constexpr std::size_t maximum_string_size = 4096;
 inline constexpr std::uint32_t maximum_operation_count = 1'000'000;
 inline constexpr std::uint32_t maximum_pending_path_count = 1'000'000;
@@ -69,7 +69,7 @@ std::expected<void, std::string> validate(const Record& record) {
     }
     try {
         if (sync_plan_size(record.plan) > maximum_operation_count ||
-            !valid_string(record.marker_id) ||
+            !valid_string(record.head_object_id) ||
             record.parent_ids.size() > history::maximum_parent_count ||
             record.observed_pending_paths.size() > maximum_pending_path_count ||
             record.pending_paths.size() > maximum_pending_path_count) {
@@ -117,12 +117,13 @@ EncodeResult encode(const Record& record) {
         wire::write<std::uint64_t>(writer, record.plan.target_generation);
         wire::write_string(writer, record.commit_id);
         wire::write_string(writer, record.ciphertext_id);
-        wire::write_string(writer, record.marker_id);
-        wire::write_string(writer, record.epoch_vault_id);
-        wire::write_string(writer, record.epoch_id);
-        wire::write<std::int64_t>(writer, record.epoch_issued_at);
-        wire::write<std::uint32_t>(writer, record.epoch_min_history_depth);
-        wire::write<std::uint32_t>(writer, record.epoch_min_history_age_hours);
+        wire::write_string(writer, record.head_object_id);
+        wire::write_string(writer, record.history_root);
+        wire::write_string(writer, record.retention_id);
+        wire::write<std::uint64_t>(writer, record.retention_sequence);
+        wire::write<std::uint32_t>(writer, record.retention_min_history_depth);
+        wire::write<std::uint32_t>(writer,
+                                   record.retention_min_history_age_hours);
         wire::write_strings(writer, record.parent_ids);
 
         wire::write<std::uint32_t>(
@@ -196,18 +197,20 @@ std::expected<Record, std::string> decode(std::span<const std::byte> data) {
         auto target = wire::read<std::uint64_t>(reader);
         auto commit_id = wire::read_string(reader, maximum_string_size);
         auto ciphertext_id = wire::read_string(reader, maximum_string_size);
-        auto marker_id = wire::read_string(reader, maximum_string_size);
-        auto epoch_vault_id = wire::read_string(reader, maximum_string_size);
-        auto epoch_id = wire::read_string(reader, maximum_string_size);
-        auto epoch_issued_at = wire::read<std::int64_t>(reader);
-        auto epoch_min_history_depth = wire::read<std::uint32_t>(reader);
-        auto epoch_min_history_age_hours = wire::read<std::uint32_t>(reader);
+        auto head_object_id = wire::read_string(reader, maximum_string_size);
+        auto history_root = wire::read_string(reader, maximum_string_size);
+        auto retention_id = wire::read_string(reader, maximum_string_size);
+        auto retention_sequence = wire::read<std::uint64_t>(reader);
+        auto retention_min_history_depth = wire::read<std::uint32_t>(reader);
+        auto retention_min_history_age_hours =
+            wire::read<std::uint32_t>(reader);
         if (!id || !phase_raw || !publication_required || !observed_head_id ||
             !observed_base_id || !local || !storage ||
             !pending_fields_present || !target || !commit_id ||
-            !ciphertext_id || !marker_id || !epoch_vault_id || !epoch_id ||
-            !epoch_issued_at || !epoch_min_history_depth ||
-            !epoch_min_history_age_hours) {
+            !ciphertext_id || !head_object_id || !history_root ||
+            !retention_id || !retention_sequence ||
+            !retention_min_history_depth ||
+            !retention_min_history_age_hours) {
             return std::unexpected("missing fields");
         }
         bool parents_overflow = false;
@@ -242,12 +245,12 @@ std::expected<Record, std::string> decode(std::span<const std::byte> data) {
             .commit_id = std::move(*commit_id),
             .ciphertext_id = std::move(*ciphertext_id),
             .parent_ids = std::move(parent_ids),
-            .marker_id = std::move(*marker_id),
-            .epoch_vault_id = std::move(*epoch_vault_id),
-            .epoch_id = std::move(*epoch_id),
-            .epoch_issued_at = *epoch_issued_at,
-            .epoch_min_history_depth = *epoch_min_history_depth,
-            .epoch_min_history_age_hours = *epoch_min_history_age_hours,
+            .head_object_id = std::move(*head_object_id),
+            .history_root = std::move(*history_root),
+            .retention_id = std::move(*retention_id),
+            .retention_sequence = *retention_sequence,
+            .retention_min_history_depth = *retention_min_history_depth,
+            .retention_min_history_age_hours = *retention_min_history_age_hours,
         };
         record.plan.target_generation = *target;
 

@@ -62,14 +62,8 @@ bool valid(const Record& record) noexcept {
         record.publication_required && record.phase >= Phase::CommitPrepared;
     const bool object_required =
         record.publication_required && record.phase >= Phase::CommitUploaded;
-    const bool genesis = commit_required &&
-                         record.plan.target_generation == 0 &&
-                         record.parent_ids.empty();
-    const bool pruning_epoch = !genesis && !record.epoch_vault_id.empty();
-    const bool epoch_phase = record.phase >= Phase::EpochPrepared &&
-                             record.phase <= Phase::EpochVerified;
-    const bool epoch_required =
-        (genesis || pruning_epoch) && record.phase >= Phase::EpochPrepared;
+    const bool head_required =
+        record.publication_required && record.phase >= Phase::HeadPublished;
     if (!valid_transaction_id(record.operation_id) || !valid(record.phase) ||
         !valid_sync_plan(record.plan) ||
         record.local_generation > record.storage_generation ||
@@ -86,25 +80,23 @@ bool valid(const Record& record) noexcept {
           !valid_local_only_phase(record.phase))) ||
         (!commit_required &&
          (!record.commit_id.empty() || !record.ciphertext_id.empty() ||
-          !record.marker_id.empty() || !record.parent_ids.empty())) ||
+          !record.head_object_id.empty() || !record.parent_ids.empty() ||
+          !record.history_root.empty() || !record.retention_id.empty() ||
+          record.retention_sequence != 0 ||
+          record.retention_min_history_depth != 0 ||
+          record.retention_min_history_age_hours != 0)) ||
         (commit_required &&
-         !kasumi::history::valid_commit_id(record.commit_id)) ||
+         (!kasumi::history::valid_commit_id(record.commit_id) ||
+          !kasumi::history::valid_commit_id(record.history_root) ||
+          !kasumi::history::valid_commit_id(record.retention_id) ||
+          record.retention_min_history_depth == 0 ||
+          record.retention_min_history_depth > history::maximum_graph_depth ||
+          record.retention_min_history_age_hours == 0)) ||
         (object_required &&
-         (!kasumi::history::valid_commit_id(record.ciphertext_id) ||
-          record.marker_id.empty())) ||
-        (!object_required &&
-         (!record.ciphertext_id.empty() || !record.marker_id.empty())) ||
-        (epoch_phase && !genesis && !pruning_epoch) ||
-        (epoch_required &&
-         (!kasumi::history::valid_commit_id(record.epoch_vault_id) ||
-          !kasumi::history::valid_commit_id(record.epoch_id) ||
-          record.epoch_issued_at < 0 || record.epoch_min_history_depth == 0 ||
-          record.epoch_min_history_depth > history::maximum_graph_depth ||
-          record.epoch_min_history_age_hours == 0)) ||
-        (!epoch_required &&
-         (!record.epoch_vault_id.empty() || !record.epoch_id.empty() ||
-          record.epoch_issued_at != 0 || record.epoch_min_history_depth != 0 ||
-          record.epoch_min_history_age_hours != 0)) ||
+         !kasumi::history::valid_commit_id(record.ciphertext_id)) ||
+        (!object_required && !record.ciphertext_id.empty()) ||
+        (head_required && record.head_object_id.empty()) ||
+        (!head_required && !record.head_object_id.empty()) ||
         (record.publication_required &&
          ((record.storage_generation != 0 ||
            record.plan.target_generation != 0) &&

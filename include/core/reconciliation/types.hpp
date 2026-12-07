@@ -47,20 +47,20 @@ struct Error {
     std::vector<std::filesystem::path> paths;
 };
 
-// Authenticated policy snapshot observed in the remote Epoch.
-struct EpochRetentionPolicy {
+// Authenticated retention policy snapshot carried by remote HEADs.
+struct RetentionPolicy {
     std::uint32_t min_history_depth = 0;
     std::uint32_t min_history_age_hours = 0;
 
-    bool operator==(const EpochRetentionPolicy&) const = default;
+    bool operator==(const RetentionPolicy&) const = default;
 };
 
-// Authenticated frontier anchor observed in the remote Epoch.
-struct EpochAnchor {
+// Authenticated retention frontier anchor carried by remote HEADs.
+struct RetentionAnchor {
     std::string commit_id;
     std::uint64_t height = 0;
 
-    bool operator==(const EpochAnchor&) const = default;
+    bool operator==(const RetentionAnchor&) const = default;
 };
 
 // Remote state observed and validated prior to reconciliation.
@@ -86,12 +86,12 @@ struct StorageState {
     // Physical packing/chunking layout aligned with tree.
     history::StorageManifest storage_manifest;
 
-    // Authenticated remote Epoch accepted during observation.
-    std::string epoch_vault_id;
-    std::string epoch_id;
-    std::uint64_t epoch_sequence = 0;
-    std::optional<EpochRetentionPolicy> epoch_policy;
-    std::vector<EpochAnchor> epoch_anchors;
+    // Authenticated history identity and retention state observed on remote HEADs.
+    std::string history_root;
+    std::string retention_id;
+    std::uint64_t retention_sequence = 0;
+    std::optional<RetentionPolicy> retention_policy;
+    std::vector<RetentionAnchor> retention_anchors;
 
     // Maximum height among resolved logical heads.
     std::uint64_t generation = 0;
@@ -195,7 +195,7 @@ struct Input {
     Snapshot base_tree;
 
     // Local base snapshot retained for conflict disambiguation when the
-    // accepted base commit has aged past the confirmed remote Epoch horizon.
+    // accepted base commit has aged past the confirmed remote retention horizon.
     // Never authorizes remote or local deletions on its own.
     std::optional<Snapshot> expired_base_tree;
 

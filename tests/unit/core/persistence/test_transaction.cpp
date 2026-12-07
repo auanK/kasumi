@@ -67,7 +67,12 @@ Record representative_record() {
     record.commit_id = std::string(64, 'a');
     record.ciphertext_id = std::string(64, 'b');
     record.parent_ids = {std::string(64, 'c')};
-    record.marker_id = std::string(64, 'e');
+    record.head_object_id = std::string(64, 'e');
+    record.history_root = std::string(64, '1');
+    record.retention_id = std::string(64, '2');
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 5;
+    record.retention_min_history_age_hours = 6;
     for (std::size_t index = 0; index < record.progress.size(); ++index) {
         record.progress[index].previous_hash =
             "previous-" + std::to_string(index);
@@ -106,7 +111,7 @@ std::vector<std::byte> minimal_record(std::uint8_t phase,
     wire::write_string(writer, std::string{});
     wire::write_string(writer, std::string{});
     wire::write_string(writer, std::string{});
-    wire::write<std::int64_t>(writer, 0);
+    wire::write<std::uint64_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
@@ -139,7 +144,7 @@ struct WireOperationSpec {
 
 std::vector<std::byte>
 build_wire_record_with_operations(std::span<const WireOperationSpec> ops,
-                                  std::uint8_t version = 1) {
+                                  std::uint8_t version = 2) {
     wire::Writer writer;
     wire::write<std::uint8_t>(writer, version);
     wire::write_string(writer, std::string(32, '0'));
@@ -158,7 +163,7 @@ build_wire_record_with_operations(std::span<const WireOperationSpec> ops,
     wire::write_string(writer, "");
     wire::write_string(writer, "");
     wire::write_string(writer, "");
-    wire::write<std::int64_t>(writer, 0);
+    wire::write<std::uint64_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
     wire::write<std::uint32_t>(writer, 0);
@@ -202,7 +207,7 @@ extract_persisted_action_bytes(std::span<const std::byte> data) {
     for (int str_idx = 0; str_idx < 5; ++str_idx) {
         (void)wire::read_string(reader, 4096);
     }
-    (void)wire::read<std::int64_t>(reader);
+    (void)wire::read<std::uint64_t>(reader);
     (void)wire::read<std::uint32_t>(reader);
     (void)wire::read<std::uint32_t>(reader);
     const auto parents = wire::read<std::uint32_t>(reader);
@@ -372,14 +377,11 @@ TEST(TransactionTypesTest, ValidatesEnumBoundariesAndOutOfRangeValues) {
                              Phase::CommitVerified,
                              Phase::HeadPublished,
                              Phase::HeadVerified,
-                             Phase::EpochPrepared,
-                             Phase::EpochUploaded,
-                             Phase::EpochVerified,
                              Phase::DatabaseCommitted,
                              Phase::CleanupCompleted}) {
         EXPECT_TRUE(kasumi::transaction::valid(phase));
     }
-    EXPECT_FALSE(kasumi::transaction::valid(static_cast<Phase>(13)));
+    EXPECT_FALSE(kasumi::transaction::valid(static_cast<Phase>(10)));
     EXPECT_FALSE(kasumi::transaction::valid(static_cast<Phase>(255)));
 
     EXPECT_TRUE(kasumi::transaction::valid(OperationState::Pending));
@@ -412,10 +414,7 @@ TEST(TransactionTypesTest, LocalOnlyRecordsHaveNoPublicationPhases) {
                              Phase::CommitUploaded,
                              Phase::CommitVerified,
                              Phase::HeadPublished,
-                             Phase::HeadVerified,
-                             Phase::EpochPrepared,
-                             Phase::EpochUploaded,
-                             Phase::EpochVerified}) {
+                             Phase::HeadVerified}) {
         auto record = *created;
         record.phase = phase;
         EXPECT_FALSE(kasumi::transaction::valid(record));
@@ -520,7 +519,14 @@ TEST(TransactionCodecTest, RoundTripsAllActionsAndProgressFields) {
     EXPECT_EQ(decoded->commit_id, original.commit_id);
     EXPECT_EQ(decoded->ciphertext_id, original.ciphertext_id);
     EXPECT_EQ(decoded->parent_ids, original.parent_ids);
-    EXPECT_EQ(decoded->marker_id, original.marker_id);
+    EXPECT_EQ(decoded->head_object_id, original.head_object_id);
+    EXPECT_EQ(decoded->history_root, original.history_root);
+    EXPECT_EQ(decoded->retention_id, original.retention_id);
+    EXPECT_EQ(decoded->retention_sequence, original.retention_sequence);
+    EXPECT_EQ(decoded->retention_min_history_depth,
+              original.retention_min_history_depth);
+    EXPECT_EQ(decoded->retention_min_history_age_hours,
+              original.retention_min_history_age_hours);
     EXPECT_EQ(decoded->plan.target_generation, original.plan.target_generation);
     ASSERT_EQ(decoded->plan.operations.size(), original.plan.operations.size());
     ASSERT_EQ(decoded->progress.size(), original.progress.size());
@@ -641,30 +647,31 @@ TEST(TransactionCodecTest, RoundTripsLocalOnlyMaterializationRecord) {
     EXPECT_EQ(decoded->phase, Phase::LocalChangesApplied);
 }
 
-TEST(TransactionCodecTest, RoundTripsGenesisEpochCheckpoint) {
+TEST(TransactionCodecTest, RoundTripsGenesisRetentionCheckpoint) {
     auto record = kasumi::transaction::make_record(
         std::string(32, '3'), 0, 0, kasumi::make_sync_plan({}, 0));
     ASSERT_TRUE(record.has_value());
-    record->phase = Phase::EpochVerified;
+    record->phase = Phase::HeadVerified;
     record->commit_id = std::string(64, 'a');
     record->ciphertext_id = std::string(64, 'b');
-    record->marker_id = std::string(64, 'e');
-    record->epoch_vault_id = std::string(64, 'c');
-    record->epoch_id = std::string(64, 'd');
-    record->epoch_issued_at = 123;
-    record->epoch_min_history_depth = 2;
-    record->epoch_min_history_age_hours = 6;
+    record->head_object_id = std::string(64, 'e');
+    record->history_root = std::string(64, 'c');
+    record->retention_id = std::string(64, 'd');
+    record->retention_sequence = 0;
+    record->retention_min_history_depth = 2;
+    record->retention_min_history_age_hours = 6;
 
     const auto encoded = kasumi::transaction::codec::encode(*record);
     ASSERT_TRUE(encoded.has_value());
     const auto decoded = kasumi::transaction::codec::decode(*encoded);
     ASSERT_TRUE(decoded.has_value());
-    EXPECT_EQ(decoded->phase, Phase::EpochVerified);
-    EXPECT_EQ(decoded->epoch_vault_id, record->epoch_vault_id);
-    EXPECT_EQ(decoded->epoch_id, record->epoch_id);
-    EXPECT_EQ(decoded->epoch_issued_at, 123);
-    EXPECT_EQ(decoded->epoch_min_history_depth, 2U);
-    EXPECT_EQ(decoded->epoch_min_history_age_hours, 6U);
+    EXPECT_EQ(decoded->phase, Phase::HeadVerified);
+    EXPECT_EQ(decoded->head_object_id, record->head_object_id);
+    EXPECT_EQ(decoded->history_root, record->history_root);
+    EXPECT_EQ(decoded->retention_id, record->retention_id);
+    EXPECT_EQ(decoded->retention_sequence, 0U);
+    EXPECT_EQ(decoded->retention_min_history_depth, 2U);
+    EXPECT_EQ(decoded->retention_min_history_age_hours, 6U);
 }
 
 TEST(TransactionCodecTest, RejectsPublicationPhasesInLocalOnlyRecords) {
@@ -680,10 +687,7 @@ TEST(TransactionCodecTest, RejectsPublicationPhasesInLocalOnlyRecords) {
                              Phase::CommitUploaded,
                              Phase::CommitVerified,
                              Phase::HeadPublished,
-                             Phase::HeadVerified,
-                             Phase::EpochPrepared,
-                             Phase::EpochUploaded,
-                             Phase::EpochVerified}) {
+                             Phase::HeadVerified}) {
         record->phase = phase;
         EXPECT_FALSE(kasumi::transaction::codec::encode(*record).has_value());
     }
@@ -707,10 +711,7 @@ TEST(TransactionCodecTest, DecoderRejectsPersistedPublicationPhaseInLocalOnly) {
                              Phase::CommitUploaded,
                              Phase::CommitVerified,
                              Phase::HeadPublished,
-                             Phase::HeadVerified,
-                             Phase::EpochPrepared,
-                             Phase::EpochUploaded,
-                             Phase::EpochVerified}) {
+                             Phase::HeadVerified}) {
         auto corrupted = *encoded;
         corrupted[phase_offset] =
             static_cast<std::byte>(static_cast<std::uint8_t>(phase));
@@ -1005,19 +1006,24 @@ TEST(TransactionCodecTest,
                      .has_value());
 }
 
-TEST(TransactionCodecTest, RejectsUnsupportedVersionAndDecodesV1Format) {
-    const auto v1_bytes = make_v091_all_legacy_actions_fixture();
-    ASSERT_FALSE(v1_bytes.empty());
-    EXPECT_EQ(std::to_integer<std::uint8_t>(v1_bytes.front()), 1U);
-    const auto decoded = kasumi::transaction::codec::decode(v1_bytes);
+TEST(TransactionCodecTest, RejectsUnsupportedVersionAndDecodesV2Format) {
+    const auto v2_bytes = make_v091_all_legacy_actions_fixture();
+    ASSERT_FALSE(v2_bytes.empty());
+    EXPECT_EQ(std::to_integer<std::uint8_t>(v2_bytes.front()), 2U);
+    const auto decoded = kasumi::transaction::codec::decode(v2_bytes);
     ASSERT_TRUE(decoded.has_value()) << decoded.error();
 
-    auto invalid_v2_bytes = v1_bytes;
-    invalid_v2_bytes.front() = std::byte{2};
+    auto invalid_v1_bytes = v2_bytes;
+    invalid_v1_bytes.front() = std::byte{1};
     EXPECT_FALSE(
-        kasumi::transaction::codec::decode(invalid_v2_bytes).has_value());
+        kasumi::transaction::codec::decode(invalid_v1_bytes).has_value());
 
-    auto invalid_v0_bytes = v1_bytes;
+    auto invalid_v3_bytes = v2_bytes;
+    invalid_v3_bytes.front() = std::byte{3};
+    EXPECT_FALSE(
+        kasumi::transaction::codec::decode(invalid_v3_bytes).has_value());
+
+    auto invalid_v0_bytes = v2_bytes;
     invalid_v0_bytes.front() = std::byte{0};
     EXPECT_FALSE(
         kasumi::transaction::codec::decode(invalid_v0_bytes).has_value());
@@ -1113,7 +1119,7 @@ TEST(TransactionCodecTest, DisposableFileUsesWireId11AndPersistsIdentity) {
     ASSERT_TRUE(record.has_value());
     const auto encoded = kasumi::transaction::codec::encode(*record);
     ASSERT_TRUE(encoded.has_value()) << encoded.error();
-    EXPECT_EQ(std::to_integer<std::uint8_t>(encoded->front()), 1U);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(encoded->front()), 2U);
     EXPECT_EQ(extract_persisted_action_bytes(*encoded),
               (std::vector<std::uint8_t>{11}));
 

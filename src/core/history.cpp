@@ -1175,13 +1175,18 @@ bool valid_commit_authorship(const CommitAuthorship& authorship) noexcept {
     return true;
 }
 
-CommitResult make_commit(std::uint64_t height,
+CommitResult make_commit(std::string history_root,
+                         std::uint64_t height,
                          std::vector<std::string> parents,
                          Snapshot tree,
                          std::int64_t created_at,
                          StorageManifest storage,
                          CommitAuthorship authorship) {
     try {
+        if (!valid_commit_id(history_root)) {
+            return std::unexpected(Error{ErrorCode::InvalidCommitId,
+                                         "invalid commit history_root"});
+        }
         if (auto valid = validate_parent_ids(parents, false); !valid) {
             return std::unexpected(valid.error());
         }
@@ -1202,7 +1207,8 @@ CommitResult make_commit(std::uint64_t height,
             return std::unexpected(
                 Error{ErrorCode::InvalidCommit, "invalid commit authorship"});
         }
-        return Commit{.height = height,
+        return Commit{.history_root = std::move(history_root),
+                      .height = height,
                       .created_at = created_at,
                       .parents = std::move(parents),
                       .tree = std::move(tree),
@@ -1217,12 +1223,14 @@ CommitResult make_commit(std::uint64_t height,
     }
 }
 
-CommitResult make_bootstrap(Snapshot tree,
+CommitResult make_bootstrap(std::string history_root,
+                            Snapshot tree,
                             std::uint64_t height,
                             std::int64_t created_at,
                             StorageManifest storage,
                             CommitAuthorship authorship) {
-    return make_commit(height,
+    return make_commit(std::move(history_root),
+                       height,
                        {},
                        std::move(tree),
                        created_at,
@@ -1230,11 +1238,13 @@ CommitResult make_bootstrap(Snapshot tree,
                        std::move(authorship));
 }
 
-CommitResult make_empty_bootstrap(std::int64_t created_at) {
+CommitResult make_empty_bootstrap(std::string history_root,
+                                  std::int64_t created_at) {
     try {
         Snapshot tree{.rows = {NodeRow{.path = "", .is_directory = true}}};
         finalize_snapshot(tree);
-        return make_bootstrap(std::move(tree), 0, created_at);
+        return make_bootstrap(
+            std::move(history_root), std::move(tree), 0, created_at);
     } catch (const std::bad_alloc&) {
         return std::unexpected(
             Error{ErrorCode::LimitExceeded, "allocation failed"});
@@ -1246,6 +1256,11 @@ CommitResult make_empty_bootstrap(std::int64_t created_at) {
 
 BytesResult serialize(const Commit& commit) {
     try {
+        auto root_hash = hash_from_hex(commit.history_root);
+        if (!root_hash) {
+            return std::unexpected(Error{ErrorCode::InvalidCommitId,
+                                         "invalid commit history_root"});
+        }
         auto valid = validate_snapshot_structure(commit.tree);
         if (!valid) {
             return std::unexpected(valid.error());
@@ -1279,6 +1294,7 @@ BytesResult serialize(const Commit& commit) {
                                                    std::byte{'O'},
                                                    std::byte{'M'}});
         wire::write(writer, commit_format_version);
+        wire::write_array(writer, *root_hash);
         wire::write(writer, static_cast<uint64_t>(commit.height));
         wire::write<int64_t>(writer, commit.created_at);
         wire::write(writer, static_cast<uint32_t>(commit.parents.size()));
@@ -1339,12 +1355,14 @@ CommitResult deserialize(std::span<const std::uint8_t> bytes) {
                                 : ErrorCode::InvalidEncoding,
                         version ? "unsupported version" : "truncated version");
         }
+        auto root_bytes = wire::read_array<32>(reader);
         auto height = wire::read<uint64_t>(reader);
         auto created_at = wire::read<int64_t>(reader);
         auto parent_count = wire::read<uint32_t>(reader);
-        if (!height || !created_at || !parent_count) {
+        if (!root_bytes || !height || !created_at || !parent_count) {
             return fail(ErrorCode::InvalidEncoding, "truncated header");
         }
+        auto history_root = hash_hex(*root_bytes);
         if (*parent_count > maximum_parent_count) {
             return fail(ErrorCode::LimitExceeded, "too many parents");
         }
@@ -1422,7 +1440,8 @@ CommitResult deserialize(std::span<const std::uint8_t> bytes) {
             return fail(ErrorCode::InvalidCommit,
                         "commit storage manifest does not match tree");
         }
-        return Commit{.height = *height,
+        return Commit{.history_root = std::move(history_root),
+                      .height = *height,
                       .created_at = *created_at,
                       .parents = std::move(parents),
                       .tree = std::move(*tree),
@@ -1500,10 +1519,22 @@ resolve_impl(std::span<const LoadedCommit> commits,
 
         Index index;
         std::size_t found_trusted_anchors = 0;
+        std::string consensus_history_root;
         for (const auto& loaded : commits) {
             if (!index.emplace(loaded.id, &loaded).second) {
                 return std::unexpected(Error{ErrorCode::DuplicateCommit,
                                              "duplicate commit in input"});
+            }
+            if (!valid_commit_id(loaded.commit.history_root)) {
+                return std::unexpected(Error{ErrorCode::InvalidCommit,
+                                             "commit history_root is invalid"});
+            }
+            if (consensus_history_root.empty()) {
+                consensus_history_root = loaded.commit.history_root;
+            } else if (loaded.commit.history_root != consensus_history_root) {
+                return std::unexpected(
+                    Error{ErrorCode::InvalidCommit,
+                          "commit history_root mismatch within graph"});
             }
             auto valid = validate_snapshot_structure(loaded.commit.tree);
             if (!valid)
@@ -1613,7 +1644,8 @@ resolve_impl(std::span<const LoadedCommit> commits,
 
         if (logical_heads.size() == 1) {
             const auto& head = logical_heads.front();
-            return Resolution{.tree = index.at(head)->commit.tree,
+            return Resolution{.history_root = consensus_history_root,
+                              .tree = index.at(head)->commit.tree,
                               .height = index.at(head)->commit.height,
                               .heads = {head},
                               .has_conflicts = false,
@@ -1683,7 +1715,8 @@ resolve_impl(std::span<const LoadedCommit> commits,
         }
         auto resolved_storage =
             filter_and_merge_storage_manifests(*merged, candidate_manifests);
-        return Resolution{.tree = std::move(*merged),
+        return Resolution{.history_root = std::move(consensus_history_root),
+                          .tree = std::move(*merged),
                           .height = height,
                           .heads = std::move(logical_heads),
                           .has_conflicts = has_conflicts,

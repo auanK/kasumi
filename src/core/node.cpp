@@ -1,6 +1,8 @@
 #include "core/node.hpp"
+#include "core/wire.hpp"
 
 #include <algorithm>
+#include <array>
 #include <blake3.h>
 #include <cstdlib>
 #include <memory>
@@ -323,12 +325,21 @@ void finalize_snapshot(Snapshot& snapshot) {
     std::ranges::sort(snapshot.rows, path_less, &NodeRow::path);
     std::vector<std::size_t> directories;
     std::vector<blake3_hasher> states;
+    const auto init_dir_hasher = [](blake3_hasher& state) {
+        blake3_hasher_init(&state);
+        static constexpr char domain[] = "KASUMI_K2_DIR_V2";
+        blake3_hasher_update(&state, domain, sizeof(domain));
+    };
     const auto append = [&](blake3_hasher& state, const NodeRow& row) {
         const auto name = row_name(row.path);
+        std::array<std::byte, sizeof(std::uint32_t)> len_le{};
+        wire::encode_le<std::uint32_t>(
+            static_cast<std::uint32_t>(name.size()), len_le.data());
+        blake3_hasher_update(&state, len_le.data(), len_le.size());
         blake3_hasher_update(&state, name.data(), name.size());
-        char text[HASH_HEX_SIZE];
-        hash_hex(row.hash, text);
-        blake3_hasher_update(&state, text, sizeof(text));
+        const std::uint8_t is_dir = row.is_directory ? 1U : 0U;
+        blake3_hasher_update(&state, &is_dir, sizeof(is_dir));
+        blake3_hasher_update(&state, row.hash.data(), row.hash.size());
     };
     const auto close = [&] {
         auto& row = snapshot.rows[directories.back()];
@@ -352,7 +363,7 @@ void finalize_snapshot(Snapshot& snapshot) {
             row.size = 0;
             directories.push_back(i);
             states.emplace_back();
-            blake3_hasher_init(&states.back());
+            init_dir_hasher(states.back());
         } else if (!states.empty()) {
             append(states.back(), row);
             snapshot.rows[directories.back()].size += row.size;

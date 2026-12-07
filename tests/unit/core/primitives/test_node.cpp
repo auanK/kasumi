@@ -246,11 +246,16 @@ TEST(SnapshotTest, EquivalentInsertionOrdersProduceTheSameCanonicalSnapshot) {
 }
 
 TEST(SnapshotTest, FinalizesRootOnlyAndEmptyDirectoriesDeterministically) {
+    static constexpr char k2_dir_domain[] = "KASUMI_K2_DIR_V2";
+    const Hash expected_empty_dir = kasumi::hasher::hash_bytes(
+        k2_dir_domain, sizeof(k2_dir_domain));
+
     Snapshot root_only{{make_directory("")}};
     kasumi::finalize_snapshot(root_only);
 
     ASSERT_EQ(root_only.rows.size(), 1U);
-    EXPECT_EQ(root_only.rows.front().hash, kasumi::hasher::hash_string(""));
+    EXPECT_EQ(root_only.rows.front().hash, expected_empty_dir);
+    EXPECT_NE(root_only.rows.front().hash, kasumi::hasher::hash_string(""));
     EXPECT_EQ(root_only.rows.front().size, std::uint64_t{0});
 
     Snapshot with_empty_directory{{
@@ -263,7 +268,7 @@ TEST(SnapshotTest, FinalizesRootOnlyAndEmptyDirectoriesDeterministically) {
         kasumi::find_row(with_empty_directory, "cache");
     ASSERT_NE(empty_directory, nullptr);
     EXPECT_TRUE(empty_directory->is_directory);
-    EXPECT_EQ(empty_directory->hash, kasumi::hasher::hash_string(""));
+    EXPECT_EQ(empty_directory->hash, expected_empty_dir);
     EXPECT_EQ(empty_directory->size, std::uint64_t{0});
 
     const NodeRow* root = kasumi::find_row(with_empty_directory, "");

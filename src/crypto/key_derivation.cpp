@@ -1,27 +1,37 @@
 #include "crypto/key_derivation.hpp"
 
-#include <monocypher.h>
+#include "crypto/secure_memory.hpp"
+
+#include <blake3.h>
 #include <string_view>
 
 namespace kasumi::crypto {
+
+static_assert(KEY_SIZE == BLAKE3_KEY_LEN);
+static_assert(HASH_SIZE == BLAKE3_OUT_LEN);
+
 namespace {
 
 constexpr std::string_view domain(KeyPurpose purpose) noexcept {
     switch (purpose) {
-        case KeyPurpose::Content:
-            return "kasumi/v1/key/content";
+        case KeyPurpose::LooseFile:
+            return "kasumi/k2/key/loose";
+        case KeyPurpose::Chunk:
+            return "kasumi/k2/key/chunk";
+        case KeyPurpose::Anchor:
+            return "kasumi/k2/key/anchor";
         case KeyPurpose::History:
-            return "kasumi/v1/key/history";
-        case KeyPurpose::Epoch:
-            return "kasumi/v1/key/epoch";
+            return "kasumi/k2/key/history";
+        case KeyPurpose::Head:
+            return "kasumi/k2/key/head";
         case KeyPurpose::Journal:
-            return "kasumi/v1/key/journal";
+            return "kasumi/k2/key/journal";
         case KeyPurpose::RemoteIdentifier:
-            return "kasumi/v1/key/remote-id";
+            return "kasumi/k2/key/remote-id";
         case KeyPurpose::Pack:
-            return "kasumi/v1/key/pack";
+            return "kasumi/k2/key/pack";
         case KeyPurpose::Activity:
-            return "kasumi/v1/key/activity";
+            return "kasumi/k2/key/activity";
     }
     return {};
 }
@@ -29,15 +39,21 @@ constexpr std::string_view domain(KeyPurpose purpose) noexcept {
 constexpr std::string_view domain(IdentifierPurpose purpose) noexcept {
     switch (purpose) {
         case IdentifierPurpose::Content:
-            return "kasumi/v1/id/content";
+            return "kasumi/k2/id/content";
+        case IdentifierPurpose::Anchor:
+            return "kasumi/k2/id/anchor";
         case IdentifierPurpose::Commit:
-            return "kasumi/v1/id/commit";
-        case IdentifierPurpose::Epoch:
-            return "kasumi/v1/id/epoch";
+            return "kasumi/k2/id/commit";
+        case IdentifierPurpose::Head:
+            return "kasumi/k2/id/head";
+        case IdentifierPurpose::RetentionAnchor:
+            return "kasumi/k2/id/retention-anchor";
+        case IdentifierPurpose::RetentionState:
+            return "kasumi/k2/id/retention-state";
         case IdentifierPurpose::Namespace:
-            return "kasumi/v1/id/namespace";
+            return "kasumi/k2/id/namespace";
         case IdentifierPurpose::Pack:
-            return "kasumi/v1/id/pack";
+            return "kasumi/k2/id/pack";
     }
     return {};
 }
@@ -48,12 +64,11 @@ Key derive_key(std::span<const std::uint8_t, KEY_SIZE> master_key,
                KeyPurpose purpose) noexcept {
     const auto context = domain(purpose);
     Key result{};
-    crypto_blake2b_keyed(result.data(),
-                         result.size(),
-                         master_key.data(),
-                         master_key.size(),
-                         reinterpret_cast<const std::uint8_t*>(context.data()),
-                         context.size());
+    blake3_hasher state;
+    blake3_hasher_init_keyed(&state, master_key.data());
+    secure_memory::WipeGuard state_guard{state};
+    blake3_hasher_update(&state, context.data(), context.size());
+    blake3_hasher_finalize(&state, result.data(), result.size());
     return result;
 }
 
@@ -61,18 +76,20 @@ Hash derive_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
                        IdentifierPurpose purpose,
                        std::span<const std::uint8_t> value) noexcept {
     auto identifier_key = derive_key(master_key, KeyPurpose::RemoteIdentifier);
+    secure_memory::WipeGuard key_guard{identifier_key};
     const auto context = domain(purpose);
-    crypto_blake2b_ctx state;
-    crypto_blake2b_keyed_init(
-        &state, HASH_SIZE, identifier_key.data(), identifier_key.size());
-    crypto_blake2b_update(&state,
-                          reinterpret_cast<const std::uint8_t*>(context.data()),
-                          context.size());
-    crypto_blake2b_update(&state, value.data(), value.size());
+    blake3_hasher state;
+    blake3_hasher_init_keyed(&state, identifier_key.data());
+    secure_memory::WipeGuard state_guard{state};
+    blake3_hasher_update(&state, context.data(), context.size());
+    constexpr std::uint8_t separator = 0;
+    blake3_hasher_update(&state, &separator, sizeof(separator));
+    if (!value.empty()) {
+        blake3_hasher_update(&state, value.data(), value.size());
+    }
     Hash result{};
-    crypto_blake2b_final(&state,
-                         reinterpret_cast<std::uint8_t*>(result.data()));
-    crypto_wipe(identifier_key.data(), identifier_key.size());
+    blake3_hasher_finalize(
+        &state, reinterpret_cast<std::uint8_t*>(result.data()), result.size());
     return result;
 }
 
@@ -84,6 +101,16 @@ content_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
         plaintext_hash.size()};
     return hash_hex(
         derive_identifier(master_key, IdentifierPurpose::Content, bytes));
+}
+
+std::string
+anchor_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
+                  const Hash& file_hash) {
+    const std::span<const std::uint8_t> bytes{
+        reinterpret_cast<const std::uint8_t*>(file_hash.data()),
+        file_hash.size()};
+    return hash_hex(
+        derive_identifier(master_key, IdentifierPurpose::Anchor, bytes));
 }
 
 std::string pack_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
@@ -102,10 +129,24 @@ commit_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
         master_key, IdentifierPurpose::Commit, canonical_commit));
 }
 
-std::string epoch_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
-                             std::span<const std::uint8_t> canonical_epoch) {
-    return hash_hex(derive_identifier(
-        master_key, IdentifierPurpose::Epoch, canonical_epoch));
+std::string head_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
+                            std::span<const std::uint8_t> canonical_head) {
+    return hash_hex(
+        derive_identifier(master_key, IdentifierPurpose::Head, canonical_head));
+}
+
+Hash retention_anchor_commitment(
+    std::span<const std::uint8_t, KEY_SIZE> master_key,
+    std::span<const std::uint8_t> canonical_anchors) noexcept {
+    return derive_identifier(
+        master_key, IdentifierPurpose::RetentionAnchor, canonical_anchors);
+}
+
+Hash retention_state_identifier(
+    std::span<const std::uint8_t, KEY_SIZE> master_key,
+    std::span<const std::uint8_t> canonical_step) noexcept {
+    return derive_identifier(
+        master_key, IdentifierPurpose::RetentionState, canonical_step);
 }
 
 std::string

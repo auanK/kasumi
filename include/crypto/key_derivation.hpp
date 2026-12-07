@@ -13,9 +13,11 @@ namespace kasumi::crypto {
 inline constexpr std::size_t KEY_SIZE = 32;
 
 enum class KeyPurpose {
-    Content,
+    LooseFile,
+    Chunk,
+    Anchor,
     History,
-    Epoch,
+    Head,
     Journal,
     RemoteIdentifier,
     Pack,
@@ -24,8 +26,11 @@ enum class KeyPurpose {
 
 enum class IdentifierPurpose {
     Content,
+    Anchor,
     Commit,
-    Epoch,
+    Head,
+    RetentionAnchor,
+    RetentionState,
     Namespace,
     Pack,
 };
@@ -43,6 +48,10 @@ std::string
 content_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
                    const Hash& plaintext_hash);
 
+std::string
+anchor_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
+                  const Hash& file_hash);
+
 std::string pack_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
                             const Hash& pack_hash);
 
@@ -50,8 +59,16 @@ std::string
 commit_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
                   std::span<const std::uint8_t> canonical_commit);
 
-std::string epoch_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
-                             std::span<const std::uint8_t> canonical_epoch);
+std::string head_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,
+                            std::span<const std::uint8_t> canonical_head);
+
+Hash retention_anchor_commitment(
+    std::span<const std::uint8_t, KEY_SIZE> master_key,
+    std::span<const std::uint8_t> canonical_anchors) noexcept;
+
+Hash retention_state_identifier(
+    std::span<const std::uint8_t, KEY_SIZE> master_key,
+    std::span<const std::uint8_t> canonical_step) noexcept;
 
 std::string
 namespace_identifier(std::span<const std::uint8_t, KEY_SIZE> master_key,

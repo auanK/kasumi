@@ -238,8 +238,11 @@ TEST(CryptoContentTest, EncryptionReportsHashesOfTheBytesItProcessed) {
         EXPECT_EQ(encrypted->ciphertext_digest.size,
                   std::filesystem::file_size(ciphertext));
         if (contents.empty()) {
+            const auto expected_empty_loose = kasumi::crypto::encoded_file_size(
+                kasumi::crypto::LOOSE_HEADER_PREFIX_SIZE);
+            ASSERT_TRUE(expected_empty_loose.has_value());
             EXPECT_EQ(encrypted->ciphertext_digest.size,
-                      kasumi::crypto::FILE_HEADER_SIZE);
+                      *expected_empty_loose);
         }
     }
 }
@@ -313,7 +316,8 @@ TEST(CryptoFileTest, RejectsTamperingTruncationAppendingAndChunkReordering) {
     const auto plain = kasumi::test::workspace_path(workspace, "plain");
     const auto cipher = kasumi::test::workspace_path(workspace, "cipher");
     kasumi::test::write_binary(plain, payload);
-    ASSERT_TRUE(kasumi::crypto::encrypt_file(plain, cipher, key));
+    ASSERT_TRUE(kasumi::crypto::encrypt_file(
+        plain, cipher, key, kasumi::crypto::FilePurpose::Chunk));
     const auto original = kasumi::test::read_binary(cipher);
     const auto record_size = kasumi::crypto::CHUNK_PREFIX_SIZE +
                              kasumi::crypto::MAC_SIZE +
@@ -358,7 +362,8 @@ TEST(CryptoFileTest, RejectsTamperingTruncationAppendingAndChunkReordering) {
         const auto output =
             kasumi::test::workspace_path(workspace, name + ".out");
         kasumi::test::write_binary(damaged, bytes);
-        EXPECT_FALSE(kasumi::crypto::decrypt_file(damaged, output, key))
+        EXPECT_FALSE(kasumi::crypto::decrypt_file(
+            damaged, output, key, kasumi::crypto::FilePurpose::Chunk))
             << name;
         EXPECT_FALSE(std::filesystem::exists(output)) << name;
     }
@@ -408,7 +413,8 @@ TEST(CryptoFileTest, CoversEveryChunkBoundaryWithPayloadSizedScratch) {
         EXPECT_EQ(encrypted->plaintext_size, size);
 
         const auto expected_ciphertext_size =
-            kasumi::crypto::encoded_file_size(size);
+            kasumi::crypto::encoded_file_size(
+                size + kasumi::crypto::LOOSE_HEADER_PREFIX_SIZE);
         ASSERT_TRUE(expected_ciphertext_size.has_value());
         const auto ciphertext_bytes = kasumi::test::read_binary(ciphertext);
         ASSERT_EQ(ciphertext_bytes.size(), *expected_ciphertext_size);
@@ -419,7 +425,7 @@ TEST(CryptoFileTest, CoversEveryChunkBoundaryWithPayloadSizedScratch) {
             std::byte{'U'},
             std::byte{'M'},
             std::byte{'I'},
-            std::byte{1},
+            std::byte{2},
             std::byte{0}};
         EXPECT_TRUE(std::ranges::equal(
             std::span{ciphertext_bytes}.first(magic.size()), magic));
@@ -479,7 +485,7 @@ TEST(CryptoFileTest, OpenFailuresLeaveNoPartialOutputOrModifiedInput) {
         missing,
         missing_output,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &detail);
     EXPECT_FALSE(encrypted.has_value());
     EXPECT_NE(detail.find("opening plaintext input failed"), std::string::npos);
@@ -498,7 +504,7 @@ TEST(CryptoFileTest, OpenFailuresLeaveNoPartialOutputOrModifiedInput) {
         plaintext,
         invalid_output,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &detail);
     EXPECT_FALSE(encrypted.has_value());
     EXPECT_NE(detail.find("creating ciphertext output failed"),
@@ -932,7 +938,7 @@ TEST(CryptoFileTest, EncryptionPreservesExistingCiphertextWhenInputIsMissing) {
         missing_plain,
         existing_cipher,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &error_detail);
 
     EXPECT_FALSE(res.has_value());
@@ -964,7 +970,7 @@ TEST(CryptoFileTest, EncryptionRejectsSameInputAndOutputWithoutMutation) {
         file_path,
         file_path,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &error_detail);
 
     EXPECT_FALSE(res.has_value());
@@ -999,7 +1005,7 @@ TEST(CryptoFileTest, EncryptionRejectsHardlinkAliasWithoutModifyingPlaintext) {
 
     std::string error_detail;
     auto res = kasumi::crypto::encrypt_file_with_hashes(
-        plain, alias, key, kasumi::crypto::FilePurpose::Content, &error_detail);
+        plain, alias, key, kasumi::crypto::FilePurpose::LooseFile, &error_detail);
 
     EXPECT_FALSE(res.has_value());
     EXPECT_TRUE(std::filesystem::exists(plain));
@@ -1027,7 +1033,7 @@ TEST(CryptoFileTest,
         plain,
         dest_dir,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &error_detail);
 
     EXPECT_FALSE(res.has_value());
@@ -1064,7 +1070,7 @@ TEST(CryptoFileTest, EncryptionRejectsSymlinkDestinationWithoutChangingTarget) {
         plain,
         symlink_dest,
         key,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         &error_detail);
 
     EXPECT_FALSE(res.has_value());
@@ -1163,25 +1169,25 @@ TEST(CryptoKeyDerivationTest, SeparatesEveryDomainAndKeysRemoteIdentifiers) {
     std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
     std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> other_key{};
     other_key[0] = 1;
-    const auto content =
-        kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Content);
+    const auto content = kasumi::crypto::derive_key(
+        key, kasumi::crypto::KeyPurpose::LooseFile);
     const auto history =
         kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::History);
-    const auto epoch =
-        kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Epoch);
+    const auto head =
+        kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Head);
     const auto journal =
         kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Journal);
     const auto identifiers = kasumi::crypto::derive_key(
         key, kasumi::crypto::KeyPurpose::RemoteIdentifier);
     EXPECT_NE(content, history);
-    EXPECT_NE(content, epoch);
+    EXPECT_NE(content, head);
     EXPECT_NE(content, journal);
     EXPECT_NE(content, identifiers);
-    EXPECT_NE(history, epoch);
+    EXPECT_NE(history, head);
     EXPECT_NE(history, journal);
     EXPECT_NE(history, identifiers);
-    EXPECT_NE(epoch, journal);
-    EXPECT_NE(epoch, identifiers);
+    EXPECT_NE(head, journal);
+    EXPECT_NE(head, identifiers);
     EXPECT_NE(journal, identifiers);
 
     const auto plaintext_hash = kasumi::hasher::hash_string("known file");
@@ -1192,9 +1198,9 @@ TEST(CryptoKeyDerivationTest, SeparatesEveryDomainAndKeysRemoteIdentifiers) {
               kasumi::crypto::content_identifier(other_key, plaintext_hash));
     const std::array<std::uint8_t, 32> bytes{};
     EXPECT_NE(first, kasumi::crypto::commit_identifier(key, bytes));
-    EXPECT_NE(first, kasumi::crypto::epoch_identifier(key, bytes));
+    EXPECT_NE(first, kasumi::crypto::head_identifier(key, bytes));
     EXPECT_NE(kasumi::crypto::commit_identifier(key, bytes),
-              kasumi::crypto::epoch_identifier(key, bytes));
+              kasumi::crypto::head_identifier(key, bytes));
     const auto pack_key =
         kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Pack);
     EXPECT_NE(pack_key, content);
@@ -1224,7 +1230,7 @@ TEST(CryptoFileTest, V3CompressesRepetitivePayloadsAndSeparatesPurposes) {
     EXPECT_EQ(*decrypted, payload);
 
     EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
-                     *cipher, key, kasumi::crypto::FilePurpose::Content)
+                     *cipher, key, kasumi::crypto::FilePurpose::LooseFile)
                      .has_value());
     EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
                      *cipher, key, kasumi::crypto::FilePurpose::History)
@@ -1245,7 +1251,7 @@ TEST(CryptoFileTest, DecryptFileToSinkStreamsAndVerifiesHashAndSize) {
     const auto cipher_path = kasumi::test::workspace_path(workspace, "cipher");
     kasumi::test::write_text(plain_path, payload);
     ASSERT_TRUE(kasumi::crypto::encrypt_file(
-        plain_path, cipher_path, key, kasumi::crypto::FilePurpose::Content));
+        plain_path, cipher_path, key, kasumi::crypto::FilePurpose::LooseFile));
 
     const auto expected_hash = kasumi::hasher::hash_string(payload);
     std::string streamed;
@@ -1259,7 +1265,7 @@ TEST(CryptoFileTest, DecryptFileToSinkStreamsAndVerifiesHashAndSize) {
         cipher_path,
         key,
         sink,
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         payload_size,
         &expected_hash));
     EXPECT_EQ(streamed, payload);
@@ -1270,7 +1276,7 @@ TEST(CryptoFileTest, DecryptFileToSinkStreamsAndVerifiesHashAndSize) {
         [](std::span<const std::uint8_t>) {
             return true;
         },
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         payload_size - 1U,
         &expected_hash));
 
@@ -1282,7 +1288,7 @@ TEST(CryptoFileTest, DecryptFileToSinkStreamsAndVerifiesHashAndSize) {
         [](std::span<const std::uint8_t>) {
             return true;
         },
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         payload_size,
         &wrong_hash));
 
@@ -1306,7 +1312,7 @@ TEST(CryptoFileTest, DecryptFileToSinkStreamsAndVerifiesHashAndSize) {
         [](std::span<const std::uint8_t>) {
             return true;
         },
-        kasumi::crypto::FilePurpose::Content,
+        kasumi::crypto::FilePurpose::LooseFile,
         payload_size,
         &expected_hash));
 }
@@ -1511,7 +1517,8 @@ TEST(CryptoPackTest, FastCdcReusesMajorityOfChunksAfterSmallMidFileEdit) {
                                                              slice_enc,
                                                              key);
     ASSERT_TRUE(slice_res.has_value());
-    ASSERT_TRUE(kasumi::crypto::decrypt_file(slice_enc, slice_dec, key));
+    ASSERT_TRUE(kasumi::crypto::decrypt_file(
+        slice_enc, slice_dec, key, kasumi::crypto::FilePurpose::Chunk));
     const auto plain_slice_hash = kasumi::crypto::content::hash_file(slice_dec);
     ASSERT_TRUE(plain_slice_hash.has_value());
     EXPECT_EQ(*plain_slice_hash, first_chunk.hash);
@@ -1610,7 +1617,8 @@ TEST(CryptoPackTest, AdaptiveFastCdcSelectsTiersAndStreamsLargeSlices) {
                                                           slice_enc,
                                                           key);
     ASSERT_TRUE(encrypted.has_value());
-    ASSERT_TRUE(kasumi::crypto::decrypt_file(slice_enc, slice_dec, key));
+    ASSERT_TRUE(kasumi::crypto::decrypt_file(
+        slice_enc, slice_dec, key, kasumi::crypto::FilePurpose::Chunk));
     EXPECT_EQ(kasumi::crypto::content::hash_file(slice_dec), first_chunk.hash);
 }
 
@@ -1627,13 +1635,319 @@ TEST(CryptoContentTest, ActivityPurposeIsCryptographicallyIsolated) {
     EXPECT_EQ(*back, payload);
 
     EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
-                     *cipher, key, kasumi::crypto::FilePurpose::Content)
+                     *cipher, key, kasumi::crypto::FilePurpose::LooseFile)
                      .has_value());
     EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
                      *cipher, key, kasumi::crypto::FilePurpose::History)
                      .has_value());
     EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
                      *cipher, key, kasumi::crypto::FilePurpose::Pack)
+                     .has_value());
+}
+
+TEST(CryptoK2Test, SeparatesAllBlake3DomainsAndPurposes) {
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{
+        1, 2, 3, 4, 5, 6, 7};
+    const std::array purposes{
+        kasumi::crypto::KeyPurpose::LooseFile,
+        kasumi::crypto::KeyPurpose::Chunk,
+        kasumi::crypto::KeyPurpose::Anchor,
+        kasumi::crypto::KeyPurpose::History,
+        kasumi::crypto::KeyPurpose::Head,
+        kasumi::crypto::KeyPurpose::Journal,
+        kasumi::crypto::KeyPurpose::RemoteIdentifier,
+        kasumi::crypto::KeyPurpose::Pack,
+        kasumi::crypto::KeyPurpose::Activity,
+    };
+    std::vector<kasumi::crypto::Key> derived;
+    for (const auto p : purposes) {
+        derived.push_back(kasumi::crypto::derive_key(key, p));
+    }
+    for (std::size_t i = 0; i < derived.size(); ++i) {
+        for (std::size_t j = i + 1; j < derived.size(); ++j) {
+            EXPECT_NE(derived[i], derived[j]);
+        }
+    }
+
+    const auto digest = kasumi::hasher::hash_string("k2-domain-input");
+    const auto id_content = kasumi::crypto::content_identifier(key, digest);
+    const auto id_anchor = kasumi::crypto::anchor_identifier(key, digest);
+    const auto id_pack = kasumi::crypto::pack_identifier(key, digest);
+    const std::span<const std::uint8_t> digest_bytes{
+        reinterpret_cast<const std::uint8_t*>(digest.data()), digest.size()};
+    const auto id_commit = kasumi::crypto::commit_identifier(key, digest_bytes);
+    const auto id_head = kasumi::crypto::head_identifier(key, digest_bytes);
+    const auto ret_anchor =
+        kasumi::crypto::retention_anchor_commitment(key, digest_bytes);
+    const auto ret_state =
+        kasumi::crypto::retention_state_identifier(key, digest_bytes);
+    EXPECT_NE(id_content, id_anchor);
+    EXPECT_NE(id_content, id_pack);
+    EXPECT_NE(id_anchor, id_pack);
+    EXPECT_NE(id_anchor, id_commit);
+    EXPECT_NE(id_anchor, id_head);
+    EXPECT_NE(id_commit, id_head);
+    EXPECT_NE(ret_anchor, ret_state);
+    EXPECT_NE(ret_anchor, digest);
+    EXPECT_NE(ret_state, digest);
+}
+
+TEST(CryptoK2Test, InspectFileHeaderAndDeterministicNonceWork) {
+    auto workspace = kasumi::test::make_temp_workspace("crypto-k2-header");
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{8, 9, 10};
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> wrong_key{99, 1};
+
+    const auto plain = kasumi::test::workspace_path(workspace, "plain.bin");
+    const auto loose_enc =
+        kasumi::test::workspace_path(workspace, "loose.enc");
+    kasumi::test::write_text(plain, "payload bytes");
+    ASSERT_TRUE(kasumi::crypto::encrypt_file(
+        plain, loose_enc, key, kasumi::crypto::FilePurpose::LooseFile,
+        "docs/report.txt"));
+
+    const auto info_no_key = kasumi::crypto::inspect_file_header(loose_enc);
+    ASSERT_TRUE(info_no_key.has_value());
+    EXPECT_EQ(info_no_key->purpose, kasumi::crypto::FilePurpose::LooseFile);
+    EXPECT_FALSE(info_no_key->authenticated);
+    EXPECT_GT(info_no_key->envelope_plaintext_size, 13U);
+
+    const auto info_good_key =
+        kasumi::crypto::inspect_file_header(loose_enc, key);
+    ASSERT_TRUE(info_good_key.has_value());
+    EXPECT_TRUE(info_good_key->authenticated);
+
+    const auto info_wrong_key =
+        kasumi::crypto::inspect_file_header(loose_enc, wrong_key);
+    ASSERT_TRUE(info_wrong_key.has_value());
+    EXPECT_FALSE(info_wrong_key->authenticated);
+
+    auto bad_magic = kasumi::test::workspace_path(workspace, "bad.enc");
+    kasumi::test::write_text(bad_magic, "not-a-kasumi-object");
+    EXPECT_FALSE(kasumi::crypto::inspect_file_header(bad_magic, key).has_value());
+
+    const std::array<std::uint8_t, kasumi::crypto::NONCE_SIZE> nonce{1, 2, 3};
+    const std::vector<std::uint8_t> head_plain{'K', 'H', 'E', 'D', 2, 99};
+    const auto det_a = kasumi::crypto::encrypt_bytes_deterministic(
+        head_plain, key, kasumi::crypto::FilePurpose::Head, nonce);
+    const auto det_b = kasumi::crypto::encrypt_bytes_deterministic(
+        head_plain, key, kasumi::crypto::FilePurpose::Head, nonce);
+    ASSERT_TRUE(det_a.has_value());
+    ASSERT_TRUE(det_b.has_value());
+    EXPECT_EQ(*det_a, *det_b);
+    const auto back = kasumi::crypto::decrypt_bytes(
+        *det_a, key, kasumi::crypto::FilePurpose::Head);
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(*back, head_plain);
+    EXPECT_FALSE(kasumi::crypto::decrypt_bytes(
+                     *det_a, key, kasumi::crypto::FilePurpose::History)
+                     .has_value());
+}
+
+TEST(CryptoK2Test, LooseAuxFilenameIsAuthenticatedSanitizedAndHashIndependent) {
+    auto workspace = kasumi::test::make_temp_workspace("crypto-k2-klos");
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{4, 5, 6};
+
+    const auto plain = kasumi::test::workspace_path(workspace, "data.bin");
+    std::string payload(kasumi::crypto::CHUNK_SIZE + 512U, 'x');
+    kasumi::test::write_text(plain, payload);
+
+    const auto enc_a = kasumi::test::workspace_path(workspace, "a.enc");
+    const auto enc_b = kasumi::test::workspace_path(workspace, "b.enc");
+    const auto res_a = kasumi::crypto::encrypt_file_with_hashes(
+        plain, enc_a, key, kasumi::crypto::FilePurpose::LooseFile, nullptr,
+        "folder/relatorio-\xC3\xA7\n\x01.txt");
+    const std::string long_name(320U, 'a');
+    const auto res_b = kasumi::crypto::encrypt_file_with_hashes(
+        plain, enc_b, key, kasumi::crypto::FilePurpose::LooseFile, nullptr,
+        long_name);
+    ASSERT_TRUE(res_a.has_value());
+    ASSERT_TRUE(res_b.has_value());
+    EXPECT_EQ(res_a->plaintext_hash, res_b->plaintext_hash);
+    EXPECT_EQ(res_a->plaintext_size, payload.size());
+    EXPECT_EQ(res_b->plaintext_size, payload.size());
+
+    const auto dec_a = kasumi::test::workspace_path(workspace, "dec_a.bin");
+    std::string aux_a;
+    ASSERT_TRUE(kasumi::crypto::decrypt_file(
+        enc_a, dec_a, key, kasumi::crypto::FilePurpose::LooseFile, &aux_a));
+    EXPECT_EQ(aux_a, "relatorio-\xC3\xA7.txt");
+    EXPECT_EQ(kasumi::test::read_text(dec_a), payload);
+
+    std::string streamed;
+    std::string aux_b;
+    ASSERT_TRUE(kasumi::crypto::decrypt_file_to_sink(
+        enc_b,
+        key,
+        [&](std::span<const std::uint8_t> bytes) {
+            streamed.append(reinterpret_cast<const char*>(bytes.data()),
+                            bytes.size());
+            return true;
+        },
+        kasumi::crypto::FilePurpose::LooseFile,
+        payload.size(),
+        &res_b->plaintext_hash,
+        &aux_b));
+    EXPECT_EQ(aux_b.size(), kasumi::crypto::MAXIMUM_AUX_FILENAME_BYTES);
+    EXPECT_EQ(streamed, payload);
+}
+
+TEST(CryptoK2Test, MicroPackV2PreservesAuxNamesAndKeepsPackHashIndependent) {
+    auto workspace = kasumi::test::make_temp_workspace("crypto-k2-kpak");
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{11, 12, 13};
+    const auto path_a = kasumi::test::workspace_path(workspace, "a.bin");
+    const auto path_b = kasumi::test::workspace_path(workspace, "b.bin");
+    kasumi::test::write_text(path_a, "alpha-pack");
+    kasumi::test::write_text(path_b, "beta-pack");
+    const auto hash_a = kasumi::hasher::hash_string("alpha-pack");
+    const auto hash_b = kasumi::hasher::hash_string("beta-pack");
+
+    const std::array src_named{
+        kasumi::crypto::pack::PackMemberSource{
+            .hash = hash_a,
+            .size = 10,
+            .source_path = path_a,
+            .aux_filename = "docs/alpha.txt"},
+        kasumi::crypto::pack::PackMemberSource{
+            .hash = hash_b,
+            .size = 9,
+            .source_path = path_b,
+            .aux_filename = "img/beta.png"},
+    };
+    const std::array src_renamed{
+        kasumi::crypto::pack::PackMemberSource{
+            .hash = hash_a,
+            .size = 10,
+            .source_path = path_a,
+            .aux_filename = "other_a.md"},
+        kasumi::crypto::pack::PackMemberSource{
+            .hash = hash_b,
+            .size = 9,
+            .source_path = path_b,
+            .aux_filename = "other_b.dat"},
+    };
+    const auto p1 = kasumi::test::workspace_path(workspace, "p1.enc");
+    const auto p2 = kasumi::test::workspace_path(workspace, "p2.enc");
+    const auto r1 = kasumi::crypto::pack::write_encrypted_pack(src_named, p1, key);
+    const auto r2 =
+        kasumi::crypto::pack::write_encrypted_pack(src_renamed, p2, key);
+    ASSERT_TRUE(r1.has_value()) << r1.error();
+    ASSERT_TRUE(r2.has_value()) << r2.error();
+    EXPECT_EQ(r1->pack_hash, r2->pack_hash);
+
+    const auto loaded =
+        kasumi::crypto::pack::load_verified_pack(p1, key, r1->pack_hash);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    bool saw_alpha = false;
+    bool saw_beta = false;
+    for (const auto& m : loaded->members) {
+        if (m.hash == hash_a) {
+            EXPECT_EQ(m.aux_filename, "alpha.txt");
+            saw_alpha = true;
+        }
+        if (m.hash == hash_b) {
+            EXPECT_EQ(m.aux_filename, "beta.png");
+            saw_beta = true;
+        }
+    }
+    EXPECT_TRUE(saw_alpha && saw_beta);
+
+    // Build an oversized pack plaintext (> 24 MiB serialized limit) using 65k
+    // tiny entries with max 255B aux names -> must be rejected cleanly.
+    std::vector<kasumi::crypto::pack::PackMemberSource> huge_sources;
+    huge_sources.reserve(kasumi::crypto::pack::MAXIMUM_PACK_MEMBERS);
+    const std::string max_name(kasumi::crypto::pack::MAXIMUM_AUX_NAME_BYTES, 'z');
+    for (std::uint32_t i = 0; i < kasumi::crypto::pack::MAXIMUM_PACK_MEMBERS;
+         ++i) {
+        kasumi::Hash h{};
+        h[0] = static_cast<std::byte>(i & 0xFFU);
+        h[1] = static_cast<std::byte>((i >> 8U) & 0xFFU);
+        huge_sources.push_back(kasumi::crypto::pack::PackMemberSource{
+            .hash = h,
+            .size = 160,
+            .source_path = path_a,
+            .aux_filename = max_name,
+        });
+    }
+    const auto p_huge = kasumi::test::workspace_path(workspace, "huge.enc");
+    EXPECT_FALSE(
+        kasumi::crypto::pack::write_encrypted_pack(huge_sources, p_huge, key)
+            .has_value());
+}
+
+TEST(CryptoK2Test, FastCdcAnchorSelectionRoundTripAndTamperRejection) {
+    using namespace kasumi::crypto::pack;
+    auto workspace = kasumi::test::make_temp_workspace("crypto-k2-anchor");
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{21, 22, 23};
+
+    // Tie-breaking check: first occurrence of smallest chunk size wins.
+    const std::array tie_chunks{
+        AnchorChunkDescriptor{.size = 300},
+        AnchorChunkDescriptor{.size = 100},
+        AnchorChunkDescriptor{.size = 200},
+        AnchorChunkDescriptor{.size = 100},
+    };
+    EXPECT_EQ(select_anchor_chunk_index(tie_chunks), 1U);
+
+    // Multi-chunk 12 MiB file -> FastCDC + Anchor generation + verification.
+    constexpr std::size_t file_bytes = 12U * 1024U * 1024U;
+    std::vector<std::byte> data(file_bytes);
+    std::uint32_t rng = 0x517cc1b7U;
+    for (std::size_t i = 0; i < file_bytes; i += 4U) {
+        rng = rng * 1664525U + 1013904223U;
+        data[i + 0] = static_cast<std::byte>(rng & 0xffU);
+        data[i + 1] = static_cast<std::byte>((rng >> 8U) & 0xffU);
+        data[i + 2] = static_cast<std::byte>((rng >> 16U) & 0xffU);
+        data[i + 3] = static_cast<std::byte>((rng >> 24U) & 0xffU);
+    }
+    const auto large_path = kasumi::test::workspace_path(workspace, "video.mkv");
+    kasumi::test::write_binary(large_path, data);
+
+    const auto cdc = chunk_file_fastcdc(large_path);
+    ASSERT_TRUE(cdc.has_value()) << cdc.error();
+    const auto expected_idx = select_anchor_chunk_index(cdc->chunks);
+    ASSERT_TRUE(expected_idx.has_value());
+
+    const auto anchor_path =
+        kasumi::test::workspace_path(workspace, "anchor.enc");
+    const auto enc_anchor = write_encrypted_anchor(
+        large_path, *cdc, "movies/holiday/video.mkv", anchor_path, key);
+    ASSERT_TRUE(enc_anchor.has_value()) << enc_anchor.error();
+    EXPECT_EQ(enc_anchor->file_hash, cdc->file_hash);
+    EXPECT_EQ(enc_anchor->anchor_index, *expected_idx);
+    EXPECT_EQ(enc_anchor->anchor_chunk_hash, cdc->chunks[*expected_idx].hash);
+
+    const auto hdr = kasumi::crypto::inspect_file_header(anchor_path, key);
+    ASSERT_TRUE(hdr.has_value());
+    EXPECT_EQ(hdr->purpose, kasumi::crypto::FilePurpose::Anchor);
+    EXPECT_TRUE(hdr->authenticated);
+
+    const auto loaded = load_verified_anchor(anchor_path, key, cdc->file_hash);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    EXPECT_EQ(loaded->metadata.aux_filename, "video.mkv");
+    EXPECT_EQ(loaded->metadata.file_hash, cdc->file_hash);
+    EXPECT_EQ(loaded->metadata.file_size, cdc->file_size);
+    EXPECT_EQ(loaded->metadata.anchor_index, *expected_idx);
+    ASSERT_EQ(loaded->metadata.chunks.size(), cdc->chunks.size());
+
+    const auto span = anchor_payload(*loaded);
+    ASSERT_TRUE(span.has_value());
+    EXPECT_EQ(span->size(), cdc->chunks[*expected_idx].size);
+    const auto& offset = cdc->chunks[*expected_idx].offset;
+    for (std::size_t i = 0; i < span->size(); ++i) {
+        ASSERT_EQ((*span)[i], static_cast<std::uint8_t>(data[offset + i]));
+    }
+
+    // Wrong expected file_hash fails.
+    auto bad_file_hash = cdc->file_hash;
+    bad_file_hash[0] ^= std::byte{1};
+    EXPECT_FALSE(load_verified_anchor(anchor_path, key, bad_file_hash)
+                     .has_value());
+
+    // Tampered plaintext payload inside KANC is rejected even if validly
+    // re-encrypted under the wrong digest or wrong anchor_index.
+    std::vector<std::uint8_t> tampered_plain = loaded->plaintext;
+    tampered_plain.back() ^= 0xffU;
+    EXPECT_FALSE(decode_verified_anchor_plaintext(std::move(tampered_plain))
                      .has_value());
 }
 
