@@ -74,12 +74,6 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
      {ProfileExecutionStatus::Uncertain, "uncertain"},
      {ProfileExecutionStatus::Interrupted, "interrupted"}})
 
-NLOHMANN_JSON_SERIALIZE_ENUM(
-    ProfileRemotePublishState,
-    {{ProfileRemotePublishState::NotApplicable, "not_applicable"},
-     {ProfileRemotePublishState::Published, "published"},
-     {ProfileRemotePublishState::Pending, "pending"}})
-
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileExecutionSummary,
                                                   execution_id,
                                                   operation,
@@ -97,8 +91,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileExecutionSummary,
                                                   summary_b,
                                                   summary_c,
                                                   summary_bytes,
-                                                  flags,
-                                                  remote_publish_state)
+                                                  flags)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileCommitAuthorship,
                                                   commit_id,
@@ -109,30 +102,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileCommitAuthorship,
                                                   machine_name,
                                                   accepted_at)
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileCachedRemoteActivity,
-                                                  event_id,
-                                                  operation,
-                                                  outcome,
-                                                  machine_id_hex,
-                                                  machine_name,
-                                                  started_at,
-                                                  finished_at,
-                                                  duration_ms,
-                                                  metric_primary,
-                                                  metric_secondary,
-                                                  metric_bytes,
-                                                  flags,
-                                                  stage,
-                                                  detail,
-                                                  cached_at)
-
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileActivityReport,
                                                   database_present,
                                                   accepted_commit,
                                                   last_attempt,
                                                   last_complete_sync,
-                                                  recent_executions,
-                                                  cached_remote_activities)
+                                                  recent_executions)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(DiagnosticsRcloneInfo,
                                                   found,

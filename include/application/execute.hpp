@@ -38,7 +38,6 @@ enum class Activity {
     EstablishingBarrier,
     ProbingConsistency,
     AnalyzingReachability,
-    LoadingActivities,
     ReleasingBarrier,
 };
 
@@ -81,7 +80,6 @@ enum class GarbageCollectSubStage {
     ListingRemote,
     AuthenticatingHistory,
     AnalyzingReachability,
-    LoadingActivities,
     RemovingObjects,
     ReleasingBarrier,
 };
@@ -99,7 +97,6 @@ struct GarbageCollectProgress {
     std::optional<std::size_t> candidate_content_objects = std::nullopt;
     std::optional<std::size_t> candidate_commit_variants = std::nullopt;
     std::optional<std::size_t> candidate_expired_commits = std::nullopt;
-    std::optional<std::size_t> candidate_activities = std::nullopt;
     std::optional<std::size_t> deferred_recent_objects = std::nullopt;
     std::optional<std::uint64_t> candidate_bytes = std::nullopt;
     std::uint64_t removed_bytes = 0;

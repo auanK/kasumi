@@ -1,8 +1,6 @@
 #include "application/execute.hpp"
 
 #include "application/concurrency.hpp"
-#include "history_storage/activity.hpp"
-#include "history_storage/remote_layout.hpp"
 #include "application/profile.hpp"
 #include "application/use_cases/context.hpp"
 #include "application/use_cases/execution_result.hpp"
@@ -12,7 +10,6 @@
 #include "platform/clock.hpp"
 #include "platform/perf_trace.hpp"
 #include "platform/random.hpp"
-#include "platform/workspace.hpp"
 #include "state_storage/database.hpp"
 
 #include <algorithm>
@@ -48,25 +45,19 @@ dispatch(OperationContext& context,
         case Operation::Status:
             return track_execution(run_plan(context));
         case Operation::Fsck:
-            return track_maintenance(context.operation, run_fsck(context));
+            return track_maintenance(run_fsck(context));
         case Operation::GarbageCollect:
-            return track_maintenance(
-                context.operation,
-                run_garbage_collect(
-                    context,
-                    {.dry_run = request.dry_run,
-                     .min_age_hours = request.gc_min_age_hours}));
+            return track_maintenance(run_garbage_collect(
+                context,
+                {.dry_run = request.dry_run,
+                 .min_age_hours = request.gc_min_age_hours}));
         case Operation::ResolveMissing:
             return run_resolve_missing(context, request.dry_run);
         case Operation::RemoveWriter:
-            return track_maintenance(
-                context.operation,
-                run_remove_writer(context,
-                                  request.writer_identifier,
-                                  request.writer_identifiers));
+            return track_maintenance(run_remove_writer(
+                context, request.writer_identifier, request.writer_identifiers));
         case Operation::RemoveBarrier:
             return track_maintenance(
-                context.operation,
                 run_remove_barrier(context, request.barrier_identifier));
         case Operation::Repack:
             return run_repack(context,
@@ -80,21 +71,51 @@ dispatch(OperationContext& context,
 
 namespace {
 
-bool is_remote_activity_operation(Operation operation) noexcept {
-    switch (operation) {
-        case Operation::Fsck:
-        case Operation::GarbageCollect:
-        case Operation::RemoveWriter:
-        case Operation::RemoveBarrier:
-            return true;
-        case Operation::Sync:
-        case Operation::Preview:
-        case Operation::Status:
-        case Operation::ResolveMissing:
-        case Operation::Repack:
-            return false;
+constexpr std::size_t maximum_local_stage_bytes = 64U;
+constexpr std::size_t maximum_local_detail_bytes = 256U;
+
+std::string sanitize_local_text(std::string_view input,
+                                std::size_t max_bytes) {
+    std::string out;
+    out.reserve(std::min(input.size(), max_bytes));
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const auto lead = static_cast<unsigned char>(input[i]);
+        std::size_t seq_len = 1;
+        if (lead < 0x80U) {
+            if (lead < 0x20U || lead == 0x7FU) {
+                ++i;
+                continue;
+            }
+        } else if ((lead & 0xE0U) == 0xC0U && i + 1 < input.size() &&
+                   (static_cast<unsigned char>(input[i + 1]) & 0xC0U) ==
+                       0x80U) {
+            seq_len = 2;
+        } else if ((lead & 0xF0U) == 0xE0U && i + 2 < input.size() &&
+                   (static_cast<unsigned char>(input[i + 1]) & 0xC0U) ==
+                       0x80U &&
+                   (static_cast<unsigned char>(input[i + 2]) & 0xC0U) ==
+                       0x80U) {
+            seq_len = 3;
+        } else if ((lead & 0xF8U) == 0xF0U && i + 3 < input.size() &&
+                   (static_cast<unsigned char>(input[i + 1]) & 0xC0U) ==
+                       0x80U &&
+                   (static_cast<unsigned char>(input[i + 2]) & 0xC0U) ==
+                       0x80U &&
+                   (static_cast<unsigned char>(input[i + 3]) & 0xC0U) ==
+                       0x80U) {
+            seq_len = 4;
+        } else {
+            ++i;
+            continue;
+        }
+        if (out.size() + seq_len > max_bytes) {
+            break;
+        }
+        out.append(input.substr(i, seq_len));
+        i += seq_len;
     }
-    return false;
+    return out;
 }
 
 state_storage::LocalOperationKind to_local_op(Operation operation) noexcept {
@@ -129,35 +150,6 @@ bool db_ready_for_tracking(
     const auto status = std::filesystem::symlink_status(database_path, ec);
     return !ec && std::filesystem::is_regular_file(status) &&
            state_storage::validate(database_path);
-}
-
-state_storage::CachedRemoteActivity
-to_cached_activity(const history_storage::activity::ActivityRecord& record,
-                   std::int64_t cached_at) {
-    std::string machine_hex;
-    static constexpr char kHex[] = "0123456789abcdef";
-    machine_hex.reserve(record.machine_id.size() * 2U);
-    for (const auto byte : record.machine_id) {
-        machine_hex.push_back(kHex[(byte >> 4U) & 0x0FU]);
-        machine_hex.push_back(kHex[byte & 0x0FU]);
-    }
-    return state_storage::CachedRemoteActivity{
-        .event_id = record.event_id,
-        .operation = static_cast<std::uint8_t>(record.operation),
-        .outcome = static_cast<std::uint8_t>(record.outcome),
-        .machine_id_hex = std::move(machine_hex),
-        .machine_name = record.machine_name,
-        .started_at = record.started_at,
-        .finished_at = record.finished_at,
-        .duration_ms = record.duration_ms,
-        .metric_primary = record.metric_primary,
-        .metric_secondary = record.metric_secondary,
-        .metric_bytes = record.metric_bytes,
-        .flags = record.flags,
-        .stage = record.stage,
-        .detail = record.detail,
-        .cached_at = cached_at,
-    };
 }
 
 } // namespace
@@ -229,10 +221,6 @@ std::expected<Response, Error> execute_warm(ExecutionInput input,
                     .started_at = started_at,
                     .status = state_storage::LocalExecutionStatus::InProgress,
                     .flags = origin_flags,
-                    .remote_publish_state =
-                        is_remote_activity_operation(context.operation)
-                            ? state_storage::RemotePublishState::Pending
-                            : state_storage::RemotePublishState::NotApplicable,
                 };
 
                 bool start_recorded = false;
@@ -269,109 +257,16 @@ std::expected<Response, Error> execute_warm(ExecutionInput input,
                 const auto& tracking = execution.tracking;
                 record.recovered = tracking.recovered;
                 record.status = tracking.status;
-                record.stage = history_storage::activity::sanitize_text(
-                    tracking.stage,
-                    history_storage::activity::maximum_stage_bytes);
-                record.detail = history_storage::activity::sanitize_text(
-                    tracking.detail,
-                    history_storage::activity::maximum_detail_bytes);
+                record.stage = sanitize_local_text(tracking.stage,
+                                                   maximum_local_stage_bytes);
+                record.detail = sanitize_local_text(tracking.detail,
+                                                    maximum_local_detail_bytes);
                 record.commit_id = tracking.commit_id;
                 record.summary_a = tracking.summary_a;
                 record.summary_b = tracking.summary_b;
                 record.summary_c = tracking.summary_c;
                 record.summary_bytes = tracking.summary_bytes;
                 record.flags |= tracking.flags;
-
-                if (execution.remote_activity) {
-                    const auto& remote_activity = *execution.remote_activity;
-                    history_storage::activity::ActivityRecord act{
-                        .event_id = execution_id,
-                        .operation = remote_activity.operation,
-                        .machine_id = context.machine_identity
-                                          ? context.machine_identity->id
-                                          : std::array<std::uint8_t, 16>{},
-                        .machine_name = record.machine_name,
-                        .started_at = started_at,
-                        .finished_at = finished_at,
-                        .duration_ms = elapsed_ms,
-                    };
-                    act.outcome = remote_activity.outcome;
-                    act.metric_primary = record.summary_a;
-                    act.metric_secondary = record.summary_b;
-                    act.metric_bytes = record.summary_bytes;
-                    act.flags = tracking.flags;
-                    act.stage = record.stage;
-                    act.detail = record.detail;
-
-                    if (remote_activity.publish) {
-                        const platform::cancellation::ScopedIgnoreCancellation
-                            ignore_cancel;
-                        const auto layout =
-                            history_storage::derive_remote_layout(context.key);
-                        bool published = false;
-                        std::string pub_error;
-                        if (auto ws =
-                                platform::create_workspace("kasumi-activity");
-                            ws) {
-                            auto pub = history_storage::activity::publish(
-                                context.storage,
-                                layout,
-                                context.key,
-                                act,
-                                ws->root);
-                            platform::cleanup_workspace(*ws);
-                            if (pub) {
-                                published = true;
-                            } else {
-                                pub_error = pub.error().detail;
-                            }
-                        } else {
-                            pub_error = ws.error();
-                        }
-                        if (published) {
-                            record.remote_publish_state =
-                                state_storage::RemotePublishState::Published;
-                            if (db_ready_for_tracking(
-                                    context.runtime.database_path)) {
-                                std::vector<state_storage::CachedRemoteActivity>
-                                    updated_cache;
-                                if (remote_activity.retained_cache) {
-                                    const auto& retained =
-                                        *remote_activity.retained_cache;
-                                    updated_cache.reserve(retained.size() + 1U);
-                                    for (const auto& kept : retained) {
-                                        updated_cache.push_back(
-                                            to_cached_activity(kept.record,
-                                                               finished_at));
-                                    }
-                                } else if (auto existing = state_storage::
-                                               load_local_activity(
-                                                   context.runtime
-                                                       .database_path);
-                                           existing) {
-                                    updated_cache = std::move(
-                                        existing->cached_remote_activities);
-                                }
-                                updated_cache.push_back(
-                                    to_cached_activity(act, finished_at));
-                                static_cast<void>(
-                                    state_storage::save_remote_activity_cache(
-                                        context.runtime.database_path,
-                                        updated_cache));
-                            }
-                        } else {
-                            record.remote_publish_state =
-                                state_storage::RemotePublishState::Pending;
-                            if (result.has_value()) {
-                                result->activity_publish_warning =
-                                    std::move(pub_error);
-                            }
-                        }
-                    } else {
-                        record.remote_publish_state =
-                            state_storage::RemotePublishState::NotApplicable;
-                    }
-                }
 
                 if (db_ready_for_tracking(context.runtime.database_path)) {
                     if (start_recorded) {

@@ -31,7 +31,7 @@ inline constexpr std::size_t chunk_ad_size_k2 =
     header_ad_size_k2 + 2 * sizeof(std::uint64_t) + CHUNK_PREFIX_SIZE;
 
 constexpr bool is_known_purpose(std::uint8_t raw) noexcept {
-    return raw <= static_cast<std::uint8_t>(FilePurpose::Activity);
+    return raw <= static_cast<std::uint8_t>(FilePurpose::Head);
 }
 
 KeyPurpose key_purpose_for(FilePurpose purpose) noexcept {
@@ -48,8 +48,6 @@ KeyPurpose key_purpose_for(FilePurpose purpose) noexcept {
             return KeyPurpose::History;
         case FilePurpose::Head:
             return KeyPurpose::Head;
-        case FilePurpose::Activity:
-            return KeyPurpose::Activity;
     }
     return KeyPurpose::LooseFile;
 }

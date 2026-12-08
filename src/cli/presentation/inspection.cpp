@@ -76,79 +76,6 @@ void present_commit_authorship(
                                        false));
 }
 
-template <typename Item>
-void present_activity_item(const Item& item,
-                           const std::set<std::string>& colliding_names,
-                           bool full) {
-    const auto op_raw = static_cast<std::uint8_t>(item.operation);
-    const auto out_raw = static_cast<std::uint8_t>(item.outcome);
-    const auto ts = platform::clock::format_local_timestamp(item.finished_at);
-    const auto op = activity_operation_label(op_raw);
-    const auto outcome = activity_outcome_label(out_raw);
-    const bool show_id = full || colliding_names.contains(item.machine_name);
-    const auto machine = format_machine_label(
-        item.machine_name, item.machine_id_hex, show_id, full);
-    const auto metrics = format_activity_metrics(op_raw,
-                                                 item.metric_primary,
-                                                 item.metric_secondary,
-                                                 item.metric_bytes,
-                                                 item.flags);
-    const auto flags = format_activity_flags(item.flags);
-    std::string extra;
-    if (!metrics.empty()) {
-        extra += metrics;
-    }
-    if (!flags.empty()) {
-        if (!extra.empty()) {
-            extra += ", ";
-        }
-        extra += flags;
-    }
-    if (full) {
-        const auto dur =
-            format_duration(std::chrono::milliseconds(item.duration_ms));
-        if (extra.empty()) {
-            std::println(
-                "  {} | {:<17} | {} | {} | {}", ts, op, outcome, dur, machine);
-        } else {
-            std::println("  {} | {:<17} | {} | {} | {} ({})",
-                         ts,
-                         op,
-                         outcome,
-                         dur,
-                         machine,
-                         extra);
-        }
-        if (!item.stage.empty() || !item.detail.empty()) {
-            std::string note;
-            if (!item.stage.empty()) {
-                note = sanitize_terminal_text(item.stage);
-            }
-            if (!item.detail.empty()) {
-                if (!note.empty()) {
-                    note += ": ";
-                }
-                note += sanitize_terminal_text(item.detail);
-            }
-            std::println("    {}", note);
-        }
-    } else {
-        if (item.outcome != application::RemoteActivityOutcome::Succeeded &&
-            !item.stage.empty()) {
-            if (!extra.empty()) {
-                extra += ", ";
-            }
-            extra += sanitize_terminal_text(item.stage);
-        }
-        if (extra.empty()) {
-            std::println("  {:<17} {} | {} | {}", op, ts, outcome, machine);
-        } else {
-            std::println(
-                "  {:<17} {} | {} | {} ({})", op, ts, outcome, machine, extra);
-        }
-    }
-}
-
 template <typename Report>
 int present_remote_report(const Report& report) = delete;
 
@@ -256,7 +183,7 @@ std::string_view dash_or(std::string_view value) {
 }
 
 int present_remote_report(const application::RemoteSummaryReport& report,
-                          bool full = false) {
+                          bool /*full*/ = false) {
     i18n::println(i18n::Key::RemoteSummaryHeader);
     i18n::println(i18n::Key::FieldHistory,
                   report.history_present
@@ -271,52 +198,6 @@ int present_remote_report(const application::RemoteSummaryReport& report,
                   report.missing_content_count);
     i18n::println(i18n::Key::FieldOrphanContents, report.orphan_content_count);
     i18n::println(i18n::Key::FieldActiveWriters, report.active_writer_count);
-    if (report.invalid_activity_count > 0) {
-        i18n::println(i18n::Key::FieldInvalidActivities,
-                      report.invalid_activity_count);
-    }
-    if (report.recent_activities.empty()) {
-        i18n::println(i18n::Key::RemoteSummaryNoActivity);
-        return 0;
-    }
-
-    std::vector<const application::RemoteActivityInfo*> sorted;
-    sorted.reserve(report.recent_activities.size());
-    for (const auto& item : report.recent_activities) {
-        sorted.push_back(&item);
-    }
-    std::ranges::sort(sorted, [](const auto* a, const auto* b) {
-        if (a->finished_at != b->finished_at) {
-            return a->finished_at > b->finished_at;
-        }
-        return a->started_at > b->started_at;
-    });
-    const auto colliding = colliding_machine_names(
-        report.recent_activities,
-        [](const application::RemoteActivityInfo& item)
-            -> std::pair<std::string_view, std::string_view> {
-            return {item.machine_name, item.machine_id_hex};
-        });
-
-    std::vector<const application::RemoteActivityInfo*> selected;
-    if (full) {
-        selected = sorted;
-    } else {
-        std::set<std::uint8_t> seen_ops;
-        for (const auto* item : sorted) {
-            const auto op = static_cast<std::uint8_t>(item->operation);
-            if (seen_ops.insert(op).second) {
-                selected.push_back(item);
-            }
-        }
-    }
-    i18n::println(i18n::Key::RemoteSummaryActivityHeader, selected.size());
-    for (const auto* item : selected) {
-        present_activity_item(*item, colliding, full);
-    }
-    if (!full && sorted.size() > selected.size()) {
-        i18n::println(i18n::Key::RemoteSummaryActivityMoreHint, sorted.size());
-    }
     return 0;
 }
 
@@ -600,14 +481,13 @@ int present_remote_report(const application::RemoteMarkersReport& report) {
 
 std::string_view object_category(application::RemoteObjectCategory category) {
     using C = application::RemoteObjectCategory;
-    static constexpr std::array<std::pair<C, i18n::Key>, 7> kTable{{
+    static constexpr std::array<std::pair<C, i18n::Key>, 6> kTable{{
         {C::Content, i18n::Key::ObjectCategoryContent},
         {C::CommitVariant, i18n::Key::ObjectCategoryCommitVariant},
         {C::HeadMarker, i18n::Key::ObjectCategoryHeadMarker},
         {C::Writer, i18n::Key::ObjectCategoryWriter},
         {C::Barrier, i18n::Key::ObjectCategoryBarrier},
         {C::Protocol, i18n::Key::ObjectCategoryProtocol},
-        {C::Activity, i18n::Key::ObjectCategoryActivity},
     }};
     return enum_tr(category, kTable, i18n::Key::ObjectCategoryUnknown);
 }

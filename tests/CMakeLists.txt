@@ -292,7 +292,6 @@ kasumi_add_test_suite(
     kasumi_test_unit_history_storage
     "unit.history_storage"
     SOURCES
-        unit/history_storage/test_activity.cpp
         unit/history_storage/test_retention.cpp
         unit/history_storage/test_epoch_planner.cpp
         unit/history_storage/test_history_storage.cpp
@@ -498,7 +497,6 @@ if(KASUMI_BUILD_FUZZERS)
 
     kasumi_add_fuzzer_target(kasumi_fuzz_kcom fuzz/fuzz_kcom.cpp)
     kasumi_add_fuzzer_target(kasumi_fuzz_kpak fuzz/fuzz_kpak.cpp)
-    kasumi_add_fuzzer_target(kasumi_fuzz_kact fuzz/fuzz_kact.cpp)
     kasumi_add_fuzzer_target(kasumi_fuzz_epoch fuzz/fuzz_epoch.cpp)
     kasumi_add_fuzzer_target(kasumi_fuzz_transaction fuzz/fuzz_transaction.cpp)
     kasumi_add_fuzzer_target(kasumi_fuzz_aead fuzz/fuzz_aead.cpp)

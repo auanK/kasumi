@@ -2,7 +2,6 @@
 
 #include "application/concurrency.hpp"
 #include "application/detail.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/detail.hpp"
 #include "history_storage/maintenance_protocol.hpp"
@@ -386,10 +385,6 @@ fsck_impl(const runtime::RuntimeData& runtime_data,
     std::vector<std::string> unknown_storage_identifiers;
     for (const auto& identifier : observation->physical_identifiers) {
         if (history_storage::is_history_object(layout, identifier) ||
-            (history_storage::is_activity_object(layout, identifier) &&
-             history_storage::activity::parse_object_identifier(layout,
-                                                                identifier)
-                 .has_value()) ||
             history_storage::is_content_object(layout, identifier)) {
             continue;
         }

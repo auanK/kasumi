@@ -238,54 +238,6 @@ profile_status_name(application::ProfileExecutionStatus status) noexcept {
     return "unknown";
 }
 
-std::string_view
-remote_publish_name(application::ProfileRemotePublishState state) noexcept {
-    using S = application::ProfileRemotePublishState;
-    switch (state) {
-        case S::NotApplicable:
-            return "not_applicable";
-        case S::Published:
-            return "published";
-        case S::Pending:
-            return "pending";
-    }
-    return "not_applicable";
-}
-
-std::string_view remote_op_name(std::uint8_t op) noexcept {
-    using O = application::RemoteActivityOperation;
-    switch (static_cast<O>(op)) {
-        case O::Fsck:
-            return "fsck";
-        case O::GarbageCollect:
-            return "gc";
-        case O::RemoveWriter:
-            return "gc remove-writer";
-        case O::RemoveBarrier:
-            return "gc remove-barrier";
-    }
-    return "unknown";
-}
-
-std::string_view remote_outcome_name(std::uint8_t outcome) noexcept {
-    using R = application::RemoteActivityOutcome;
-    switch (static_cast<R>(outcome)) {
-        case R::Succeeded:
-            return "ok";
-        case R::IssuesFound:
-            return "issues_found";
-        case R::Blocked:
-            return "blocked";
-        case R::Cancelled:
-            return "cancelled";
-        case R::Failed:
-            return "failed";
-        case R::Uncertain:
-            return "uncertain";
-    }
-    return "unknown";
-}
-
 std::string_view commit_origin_name(std::uint8_t origin) noexcept {
     using O = application::RemoteCommitOrigin;
     switch (static_cast<O>(origin)) {
@@ -466,7 +418,6 @@ json serialize_execution_summary(
          (e.flags & application::profile_execution_flag_origin_daemon) != 0U
              ? "daemon"
              : "cli"},
-        {"remote_publish_state", remote_publish_name(e.remote_publish_state)},
     };
     if (e.finished_at.has_value()) {
         out["finished_at"] = *e.finished_at;
@@ -674,32 +625,6 @@ int present_json_show(
                 serialize_execution_summary(activity.recent_executions[i]));
         }
         data["recent_executions"] = std::move(recent);
-        json cached = json::array();
-        const std::size_t cached_limit =
-            full ? activity.cached_remote_activities.size()
-                 : std::min<std::size_t>(
-                       activity.cached_remote_activities.size(), 5);
-        for (std::size_t i = 0; i < cached_limit; ++i) {
-            const auto& item = activity.cached_remote_activities[i];
-            cached.push_back(json{
-                {"event_id", item.event_id},
-                {"operation", remote_op_name(item.operation)},
-                {"outcome", remote_outcome_name(item.outcome)},
-                {"machine_id", item.machine_id_hex},
-                {"machine_name", item.machine_name},
-                {"started_at", item.started_at},
-                {"finished_at", item.finished_at},
-                {"duration_ms", item.duration_ms},
-                {"metric_primary", item.metric_primary},
-                {"metric_secondary", item.metric_secondary},
-                {"metric_bytes", item.metric_bytes},
-                {"flags", item.flags},
-                {"stage", item.stage},
-                {"detail", item.detail},
-                {"cached_at", item.cached_at},
-            });
-        }
-        data["cached_remote_activities"] = std::move(cached);
     }
     doc["data"] = std::move(data);
     emit_json(doc);
@@ -1215,7 +1140,6 @@ int present_json(std::string_view profile_name,
                      payload.candidate_commit_variants},
                     {"candidate_expired_commits",
                      payload.candidate_expired_commits},
-                    {"candidate_activities", payload.candidate_activities},
                     {"deferred_recent_objects",
                      payload.deferred_recent_objects},
                     {"candidate_bytes", payload.candidate_bytes},
@@ -1316,10 +1240,6 @@ int present_json(std::string_view profile_name,
             {"message", error_message},
         };
     }
-    if (response.activity_publish_warning &&
-        !response.activity_publish_warning->empty()) {
-        doc["warning"] = *response.activity_publish_warning;
-    }
     data["summary"] = format_compact_summary(response);
     doc["data"] = std::move(data);
     emit_json(doc);
@@ -1351,31 +1271,6 @@ int present_json(std::string_view profile_name,
     auto doc = make_envelope(cmd, profile_name, true, 0, duration);
     if (const auto* summary =
             std::get_if<application::RemoteSummaryReport>(&response.payload)) {
-        json activities = json::array();
-        const std::size_t limit =
-            full ? summary->recent_activities.size()
-                 : std::min<std::size_t>(summary->recent_activities.size(), 5);
-        for (std::size_t i = 0; i < limit; ++i) {
-            const auto& item = summary->recent_activities[i];
-            activities.push_back(json{
-                {"event_id", item.event_id},
-                {"operation",
-                 remote_op_name(static_cast<std::uint8_t>(item.operation))},
-                {"outcome",
-                 remote_outcome_name(static_cast<std::uint8_t>(item.outcome))},
-                {"machine_id", item.machine_id_hex},
-                {"machine_name", item.machine_name},
-                {"started_at", item.started_at},
-                {"finished_at", item.finished_at},
-                {"duration_ms", item.duration_ms},
-                {"metric_primary", item.metric_primary},
-                {"metric_secondary", item.metric_secondary},
-                {"metric_bytes", item.metric_bytes},
-                {"flags", item.flags},
-                {"stage", item.stage},
-                {"detail", item.detail},
-            });
-        }
         doc["data"] = json{
             {"history_present", summary->history_present},
             {"observed_height", summary->observed_height},
@@ -1385,8 +1280,6 @@ int present_json(std::string_view profile_name,
             {"missing_content_count", summary->missing_content_count},
             {"orphan_content_count", summary->orphan_content_count},
             {"active_writer_count", summary->active_writer_count},
-            {"invalid_activity_count", summary->invalid_activity_count},
-            {"recent_activities", std::move(activities)},
         };
     } else if (const auto* writers_report =
                    std::get_if<application::RemoteWritersReport>(

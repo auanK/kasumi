@@ -16,7 +16,6 @@
 namespace kasumi::state_storage {
 
 inline constexpr std::size_t max_local_execution_history = 50;
-inline constexpr std::size_t max_cached_remote_activity = 256;
 
 // Persisted synchronized state for a profile.
 struct StoredState {
@@ -71,12 +70,6 @@ enum class LocalExecutionStatus : std::uint8_t {
     Uncertain = 9,
 };
 
-enum class RemotePublishState : std::uint8_t {
-    NotApplicable = 0,
-    Published = 1,
-    Pending = 2,
-};
-
 struct LocalExecutionRecord {
     std::string execution_id;
     LocalOperationKind operation = LocalOperationKind::Sync;
@@ -95,7 +88,6 @@ struct LocalExecutionRecord {
     std::uint64_t summary_c = 0;
     std::uint64_t summary_bytes = 0;
     std::uint32_t flags = 0;
-    RemotePublishState remote_publish_state = RemotePublishState::NotApplicable;
 
     bool operator==(const LocalExecutionRecord&) const = default;
 };
@@ -113,30 +105,9 @@ struct AcceptedCommitMeta {
     bool operator==(const AcceptedCommitMeta&) const = default;
 };
 
-struct CachedRemoteActivity {
-    std::string event_id;
-    std::uint8_t operation = 0;
-    std::uint8_t outcome = 0;
-    std::string machine_id_hex;
-    std::string machine_name;
-    std::int64_t started_at = 0;
-    std::int64_t finished_at = 0;
-    std::uint64_t duration_ms = 0;
-    std::uint64_t metric_primary = 0;
-    std::uint64_t metric_secondary = 0;
-    std::uint64_t metric_bytes = 0;
-    std::uint32_t flags = 0;
-    std::string stage;
-    std::string detail;
-    std::int64_t cached_at = 0;
-
-    bool operator==(const CachedRemoteActivity&) const = default;
-};
-
 struct LocalActivitySnapshot {
     std::vector<LocalExecutionRecord> executions;
     std::optional<AcceptedCommitMeta> accepted_commit;
-    std::vector<CachedRemoteActivity> cached_remote_activities;
 };
 
 struct LocalStateAndActivitySummary {
@@ -161,10 +132,10 @@ struct LocalTreeSnapshot {
     std::optional<LocalActivitySnapshot> activity;
 };
 
-// Creates or validates the canonical v2 database schema.
+// Creates or validates the canonical database schema.
 bool initialize(const std::filesystem::path& database_path);
 
-// Validates an existing v2 database schema without modifying it.
+// Validates an existing database schema without modifying it.
 bool validate(const std::filesystem::path& database_path);
 
 // Loads the state or returns nullopt when it does not exist yet.
@@ -207,12 +178,8 @@ bool record_execution_complete(const std::filesystem::path& database_path,
 bool save_accepted_commit_meta(const std::filesystem::path& database_path,
                                const AcceptedCommitMeta& meta);
 
-// Replaces the cached snapshot of remote operational activity records.
-bool save_remote_activity_cache(const std::filesystem::path& database_path,
-                                std::span<const CachedRemoteActivity> entries);
-
-// Loads auxiliary local execution history, accepted commit authorship, and
-// cached remote activities read-only (returns empty when DB is absent).
+// Loads auxiliary local execution history and accepted commit authorship
+// read-only (returns empty when DB is absent).
 std::expected<LocalActivitySnapshot, std::string>
 load_local_activity(const std::filesystem::path& database_path);
 

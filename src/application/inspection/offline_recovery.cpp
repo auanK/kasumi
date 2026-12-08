@@ -429,8 +429,7 @@ discover_candidates(transport::Transport& storage,
 
     for (auto& id : *full_list) {
         if (history_storage::is_history_object(layout, id) ||
-            history_storage::is_control_object(layout, id) ||
-            history_storage::is_activity_object(layout, id)) {
+            history_storage::is_control_object(layout, id)) {
             ++result.skipped_history;
             continue;
         }
@@ -620,7 +619,6 @@ recover_offline_vault(OfflineRecoveryInput input) {
         switch (hdr->purpose) {
             case crypto::FilePurpose::History:
             case crypto::FilePurpose::Head:
-            case crypto::FilePurpose::Activity:
                 ++report.skipped_history_objects;
                 break;
 

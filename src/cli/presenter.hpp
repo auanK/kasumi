@@ -232,13 +232,6 @@ std::string format_machine_label(std::string_view name,
                                  bool show_id,
                                  bool full_id = false);
 std::string_view commit_origin_label(std::uint8_t origin_op);
-std::string_view activity_operation_label(std::uint8_t op);
-std::string_view activity_outcome_label(std::uint8_t outcome);
-std::string format_activity_metrics(std::uint8_t op,
-                                    std::uint64_t primary,
-                                    std::uint64_t secondary,
-                                    std::uint64_t bytes,
-                                    std::uint32_t flags);
 std::string format_activity_flags(std::uint32_t flags);
 
 } // namespace kasumi::cli

@@ -128,8 +128,6 @@ std::string activity_stage_label(Activity activity) {
             return "probing_consistency";
         case Activity::AnalyzingReachability:
             return "analyzing_reachability";
-        case Activity::LoadingActivities:
-            return "loading_activities";
         case Activity::ReleasingBarrier:
             return "releasing_barrier";
     }

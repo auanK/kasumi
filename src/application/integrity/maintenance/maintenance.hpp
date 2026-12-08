@@ -2,7 +2,6 @@
 #define KASUMI_APPLICATION_INTEGRITY_MAINTENANCE_HPP
 
 #include "application/execute.hpp"
-#include "history_storage/activity.hpp"
 #include "crypto/file_crypto.hpp"
 #include "runtime/resolver.hpp"
 #include "transport/transport.hpp"
@@ -88,7 +87,6 @@ struct GarbageCollectResult {
     std::size_t candidate_content_objects = 0;
     std::size_t candidate_commit_variants = 0;
     std::size_t candidate_expired_commits = 0;
-    std::size_t candidate_activities = 0;
     std::size_t deferred_recent_objects = 0;
     std::uint64_t candidate_bytes = 0;
     std::uint64_t removed_bytes = 0;
@@ -99,8 +97,6 @@ struct GarbageCollectResult {
     std::optional<std::uint64_t> target_retention_sequence = std::nullopt;
     std::optional<std::string> target_retention_id = std::nullopt;
     std::size_t planned_pruned_commits = 0;
-    std::size_t pruned_activities = 0;
-    std::vector<history_storage::activity::LoadedActivity> kept_activities;
 };
 
 using GarbageCollectProgressCallback =

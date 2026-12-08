@@ -79,7 +79,6 @@ ContentObjectKind kind_from_purpose(crypto::FilePurpose purpose) noexcept {
             return ContentObjectKind::Pack;
         case crypto::FilePurpose::History:
         case crypto::FilePurpose::Head:
-        case crypto::FilePurpose::Activity:
             return ContentObjectKind::Any;
     }
     return ContentObjectKind::Any;
@@ -435,8 +434,7 @@ inventory_impl(transport::Transport& storage,
             physical.reserve(listing_span.size());
             for (const auto& identifier : listing_span) {
                 if (is_history_object(layout, identifier) ||
-                    is_control_object(layout, identifier) ||
-                    is_activity_object(layout, identifier)) {
+                    is_control_object(layout, identifier)) {
                     continue;
                 }
                 if (++object_count > maximum_content_object_count) {

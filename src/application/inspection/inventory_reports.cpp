@@ -1,6 +1,5 @@
 #include "application/inspection/inventory_reports.hpp"
 
-#include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -44,12 +43,6 @@ RemoteObjectInfo classify_object(const history_storage::RemoteLayout& layout,
     } else if (id.starts_with(layout.probes_prefix)) {
         result.category = RemoteObjectCategory::Protocol;
         result.structurally_valid = true;
-    } else if (history_storage::is_activity_object(layout, id)) {
-        result.category = RemoteObjectCategory::Activity;
-        result.structurally_valid =
-            history_storage::activity::parse_object_identifier(layout, id)
-                .has_value();
-        result.relation = "operational activity record";
     } else if (id.starts_with(layout.gc_prefix)) {
         result.category = RemoteObjectCategory::Protocol;
     }

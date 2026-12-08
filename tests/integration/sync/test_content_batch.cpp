@@ -2116,10 +2116,9 @@ TEST(SyncContentBatchTest, ResumedPublicationVerifiesChangedLayoutAndBlocksGc) {
     const auto blocked = app::detail::run_garbage_collect(gc, {});
     fixture->storage = std::move(gc.storage);
     ASSERT_FALSE(blocked.response);
-    EXPECT_EQ(blocked.activity.outcome,
-              app::history_storage::activity::ActivityOutcome::Blocked);
+    EXPECT_EQ(blocked.activity.status,
+              kasumi::state_storage::LocalExecutionStatus::Blocked);
     EXPECT_EQ(blocked.activity.stage, "preparing");
-    EXPECT_FALSE(blocked.activity.publish_remote);
     EXPECT_NE(blocked.response.error().detail.find("interrupted upload"),
               std::string::npos);
     for (const auto& object : loose->objects) {

@@ -1,5 +1,4 @@
 #include "application/execute.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/reachability.hpp"
@@ -1726,7 +1725,7 @@ TEST(ApplicationRecoveryContract,
 
 TEST(
     ApplicationMaintenanceContract,
-    MaintenancePublishesRemoteActivityGcRetentionWorksAndInvalidActivityFailsClosed) {
+    MaintenanceDoesNotPublishRemoteActivityAndUnknownActivityPathFailsClosed) {
     auto [workspace, environment, profile, remote, credentials] =
         make_maintenance_env("activity-maintenance-gc-retention", '8');
     ASSERT_TRUE(std::filesystem::create_directories(profile.local_dir));
@@ -1734,12 +1733,13 @@ TEST(
     ASSERT_TRUE(
         kasumi::application::execute(request(Operation::Sync, environment)));
 
-    // 1. Fsck publishes Succeeded record visible via remote summary.
+    // 1. Fsck succeeds without creating any remote activity objects.
     const auto fsck_ok =
         kasumi::application::execute(request(Operation::Fsck, environment));
     ASSERT_TRUE(fsck_ok.has_value()) << fsck_ok.error().detail;
 
-    // 2. Establish writer & remove it + remove absent barrier -> both publish.
+    // 2. Establish writer & remove it + remove absent barrier -> neither creates
+    // remote activity objects.
     auto opened = open_initialized_storage(profile.remote_dir);
     ASSERT_TRUE(opened.has_value());
     auto& storage = *opened;
@@ -1761,60 +1761,26 @@ TEST(
     rb_req.request.confirm_abandoned = true;
     ASSERT_TRUE(kasumi::application::execute(rb_req));
 
-    // 3. Seed old KACT v1 records (> age hours + > depth) and keep newest
-    // Succeeded Fsck record, then run GC -> old non-protected records pruned,
-    // newest Succeeded per (machine, op) + depth retained.
-    const auto machine = kasumi::runtime::resolve_machine_identity(
-        environment.app_data_dir, false);
-    ASSERT_TRUE(machine.has_value());
-    const auto old_stage = kasumi::test::workspace_path(workspace, "old_act");
-    ASSERT_TRUE(std::filesystem::create_directories(old_stage));
-    for (int i = 1; i <= 6; ++i) {
-        const std::string hex_suffix =
-            "0000000000000000000000000000000" + std::to_string(i);
-        kasumi::application::history_storage::activity::ActivityRecord old_rec{
-            .event_id = hex_suffix,
-            .operation = kasumi::application::history_storage::activity::
-                ActivityOperation::Fsck,
-            .outcome = kasumi::application::history_storage::activity::
-                ActivityOutcome::IssuesFound,
-            .machine_id = machine->id,
-            .machine_name = machine->name,
-            .started_at = 100000 + i,
-            .finished_at = 100010 + i,
-        };
-        ASSERT_TRUE(kasumi::application::history_storage::activity::publish(
-            storage, layout, key_bytes, old_rec, old_stage));
-    }
-
     const auto gc_res = kasumi::application::execute(
         request(Operation::GarbageCollect, environment));
     ASSERT_TRUE(gc_res.has_value()) << gc_res.error().detail;
 
-    // 4. Corrupt an object under activity/v1/ -> GC fails closed before
-    // deleting anything and remote objects remain intact.
+    // Verify no activity/ namespace exists on the remote.
+    const auto post_gc_listing = kasumi::transport::list(storage);
+    ASSERT_TRUE(post_gc_listing.has_value());
+    for (const auto& obj : *post_gc_listing) {
+        EXPECT_EQ(obj.find("activity/"), std::string::npos);
+    }
+
+    // 3. A stray object under activity/ classifies as unknown physical object;
+    // GC fails closed before deleting anything while RemoteSummary still works.
     const auto bad_file = kasumi::test::workspace_path(workspace, "bad_act");
-    kasumi::test::write_text(bad_file, "corrupt-activity-payload");
-    const auto bad_id = layout.activity_prefix + "bad-activity-object";
+    kasumi::test::write_text(bad_file, "stray-activity-payload");
+    const auto bad_id = layout.objects_prefix + "activity/bad-activity-object";
     ASSERT_TRUE(kasumi::transport::put(storage, bad_file, bad_id));
     const auto listing_before_fail = kasumi::transport::list(storage);
     ASSERT_TRUE(listing_before_fail.has_value());
-    const auto gc_fail = kasumi::application::execute(
-        request(Operation::GarbageCollect, environment));
-    ASSERT_FALSE(gc_fail.has_value());
-    EXPECT_EQ(gc_fail.error().code,
-              kasumi::application::ErrorCode::GarbageCollectionFailure);
-    for (const auto& obj : *listing_before_fail) {
-        if (!kasumi::application::history_storage::is_activity_object(layout,
-                                                                      obj)) {
-            EXPECT_EQ(kasumi::transport::presence(storage, obj).value(),
-                      kasumi::transport::Presence::Present);
-        }
-    }
-    ASSERT_TRUE(kasumi::transport::remove(storage, bad_id));
 
-    // 5. Inspection from second machine sees remote activities cleanly without
-    // modifying anything.
     const auto summary = kasumi::application::inspect(
         {kasumi::application::InspectionRequest{
              .operation =
@@ -1825,28 +1791,30 @@ TEST(
     ASSERT_TRUE(summary.has_value()) << summary.error().detail;
     const auto& sum_rep =
         std::get<kasumi::application::RemoteSummaryReport>(summary->payload);
-    EXPECT_EQ(sum_rep.invalid_activity_count, 0U);
+    EXPECT_TRUE(sum_rep.history_present);
+
+    const auto gc_fail = kasumi::application::execute(
+        request(Operation::GarbageCollect, environment));
+    ASSERT_FALSE(gc_fail.has_value());
+    EXPECT_EQ(gc_fail.error().code,
+              kasumi::application::ErrorCode::GarbageCollectionFailure);
+    for (const auto& obj : *listing_before_fail) {
+        EXPECT_EQ(kasumi::transport::presence(storage, obj).value(),
+                  kasumi::transport::Presence::Present);
+    }
+    ASSERT_TRUE(kasumi::transport::remove(storage, bad_id));
+
+    // Local execution history still records maintenance attempts on this
+    // device.
     const auto activity =
         kasumi::application::inspect_profile_activity(environment, "demo");
     ASSERT_TRUE(activity.last_attempt);
     const auto& local_failure = *activity.last_attempt;
+    EXPECT_EQ(local_failure.operation,
+              kasumi::application::ProfileOperationKind::GarbageCollect);
     EXPECT_EQ(local_failure.status,
               kasumi::application::ProfileExecutionStatus::IssuesFound);
-    EXPECT_EQ(local_failure.remote_publish_state,
-              kasumi::application::ProfileRemotePublishState::Published);
-
-    const auto remote_failure =
-        std::ranges::find(sum_rep.recent_activities,
-                          local_failure.execution_id,
-                          &kasumi::application::RemoteActivityInfo::event_id);
-    ASSERT_NE(remote_failure, sum_rep.recent_activities.end());
-    EXPECT_EQ(remote_failure->operation,
-              kasumi::application::RemoteActivityOperation::GarbageCollect);
-    EXPECT_EQ(remote_failure->outcome,
-              kasumi::application::RemoteActivityOutcome::IssuesFound);
-    EXPECT_FALSE(remote_failure->stage.empty());
-    EXPECT_EQ(remote_failure->stage, local_failure.stage);
-    EXPECT_EQ(remote_failure->detail, local_failure.detail);
+    EXPECT_FALSE(local_failure.stage.empty());
 }
 
 } // namespace

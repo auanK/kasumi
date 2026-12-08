@@ -2,7 +2,6 @@
 
 #include "application/concurrency.hpp"
 #include "application/detail.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -22,44 +21,6 @@
 
 namespace kasumi::application::detail {
 namespace {
-
-history_storage::activity::ActivityOperation
-to_activity_op(Operation operation) noexcept {
-    using AO = history_storage::activity::ActivityOperation;
-    switch (operation) {
-        case Operation::Fsck:
-            return AO::Fsck;
-        case Operation::GarbageCollect:
-            return AO::GarbageCollect;
-        case Operation::RemoveWriter:
-            return AO::RemoveWriter;
-        case Operation::RemoveBarrier:
-            return AO::RemoveBarrier;
-        default:
-            return AO::Fsck;
-    }
-}
-
-state_storage::LocalExecutionStatus outcome_to_local_status(
-    history_storage::activity::ActivityOutcome outcome) noexcept {
-    using AO = history_storage::activity::ActivityOutcome;
-    using LS = state_storage::LocalExecutionStatus;
-    switch (outcome) {
-        case AO::Succeeded:
-            return LS::Succeeded;
-        case AO::IssuesFound:
-            return LS::IssuesFound;
-        case AO::Blocked:
-            return LS::Blocked;
-        case AO::Cancelled:
-            return LS::Cancelled;
-        case AO::Failed:
-            return LS::Failed;
-        case AO::Uncertain:
-            return LS::Uncertain;
-    }
-    return LS::Failed;
-}
 
 template <typename Callback, typename Progress, typename Stage>
 Callback make_progress_callback(const OperationContext& context,
@@ -117,9 +78,7 @@ writer_removal_completed(const OperationContext& context,
     const auto absent = completed.already_absent_identifiers.size();
     return {
         .response = make_response(context, std::move(completed)),
-        .activity = {.publish_remote = true,
-                     .outcome =
-                         history_storage::activity::ActivityOutcome::Succeeded,
+        .activity = {.status = state_storage::LocalExecutionStatus::Succeeded,
                      .detail = std::move(label),
                      .metric_primary = removed,
                      .metric_secondary = absent}};
@@ -150,67 +109,57 @@ MaintenanceResult run_with_recovery(OperationContext& context,
                 failure_code,
                 "complete the interrupted upload with sync before garbage "
                 "collection"),
-            {.outcome = history_storage::activity::ActivityOutcome::Blocked,
+            {.status = state_storage::LocalExecutionStatus::Blocked,
              .stage = "preparing"});
     }
     auto res = fn(std::move(callback));
     if (!res) {
         const auto& err = res.error();
         MaintenanceActivity activity;
+        using LS = state_storage::LocalExecutionStatus;
         if (context.operation == Operation::Fsck) {
             using IE = integrity::ErrorCode;
-            using AO = history_storage::activity::ActivityOutcome;
             switch (err.code) {
                 case IE::IntegrityFailure:
                 case IE::Unrecoverable:
-                    activity.publish_remote = true;
-                    activity.outcome = AO::IssuesFound;
+                    activity.status = LS::IssuesFound;
                     activity.stage = "auditing";
                     break;
                 case IE::ConcurrentChange:
-                    activity.publish_remote = true;
-                    activity.outcome = AO::Blocked;
+                    activity.status = LS::Blocked;
                     activity.stage = "auditing";
                     break;
                 case IE::TransportFailure:
                 case IE::CryptoFailure:
-                    activity.publish_remote = true;
-                    activity.outcome = AO::Failed;
+                    activity.status = LS::Failed;
                     activity.stage = "auditing";
                     break;
                 case IE::StateFailure:
                     if (platform::cancellation::requested()) {
-                        activity.publish_remote = true;
-                        activity.outcome = AO::Cancelled;
+                        activity.status = LS::Cancelled;
                     } else {
-                        activity.outcome = AO::Failed;
+                        activity.status = LS::Failed;
                     }
                     activity.stage = "auditing";
                     break;
                 case IE::InvalidInput:
                 case IE::WorkspaceFailure:
-                    activity.outcome = AO::Failed;
+                    activity.status = LS::Failed;
                     activity.stage = "preparing";
                     break;
             }
         } else {
             using IE = integrity::ErrorCode;
-            using AO = history_storage::activity::ActivityOutcome;
             const auto& gc = err.garbage_collection;
-            activity.publish_remote = gc.has_value() ||
-                                      err.code == IE::ConcurrentChange ||
-                                      err.code == IE::IntegrityFailure;
             if (gc.has_value()) {
                 activity.metric_primary = gc->candidate_objects;
                 activity.metric_secondary = gc->confirmed_removed;
                 if (gc->barrier_cleanup_error.has_value()) {
-                    activity.flags |=
-                        history_storage::activity::flag_barrier_release_failed;
+                    activity.flags |= profile_execution_flag_barrier_release_failed;
                 }
                 if (gc->mutation_state ==
                     GarbageCollectMutationState::Uncertain) {
-                    activity.flags |=
-                        history_storage::activity::flag_mutation_uncertain;
+                    activity.flags |= profile_execution_flag_mutation_uncertain;
                 }
                 switch (gc->stage) {
                     case GarbageCollectStage::Preparing:
@@ -231,15 +180,15 @@ MaintenanceResult run_with_recovery(OperationContext& context,
             }
             if (gc.has_value() &&
                 gc->mutation_state == GarbageCollectMutationState::Uncertain) {
-                activity.outcome = AO::Uncertain;
+                activity.status = LS::Uncertain;
             } else if (platform::cancellation::requested()) {
-                activity.outcome = AO::Cancelled;
+                activity.status = LS::Cancelled;
             } else if (err.code == IE::ConcurrentChange) {
-                activity.outcome = AO::Blocked;
+                activity.status = LS::Blocked;
             } else if (err.code == IE::IntegrityFailure) {
-                activity.outcome = AO::IssuesFound;
+                activity.status = LS::IssuesFound;
             } else {
-                activity.outcome = AO::Failed;
+                activity.status = LS::Failed;
             }
         }
         return maintenance_failure(
@@ -258,7 +207,6 @@ to_gc_completed(const integrity::GarbageCollectResult& collected) {
         .candidate_content_objects = collected.candidate_content_objects,
         .candidate_commit_variants = collected.candidate_commit_variants,
         .candidate_expired_commits = collected.candidate_expired_commits,
-        .candidate_activities = collected.candidate_activities,
         .deferred_recent_objects = collected.deferred_recent_objects,
         .candidate_bytes = collected.candidate_bytes,
         .removed_objects = collected.removed_objects,
@@ -312,9 +260,7 @@ MaintenanceResult run_fsck(OperationContext& context) {
                                           : 0,
                     }),
                 .activity = {
-                    .publish_remote = true,
-                    .outcome =
-                        history_storage::activity::ActivityOutcome::Succeeded,
+                    .status = state_storage::LocalExecutionStatus::Succeeded,
                     .metric_primary = checked->checked_objects,
                     .metric_bytes = last_progress
                                         ? last_progress->wire_download_bytes
@@ -401,17 +347,13 @@ MaintenanceResult run_garbage_collect(OperationContext& context,
             return MaintenanceResult{
                 .response = make_response(context, to_gc_completed(*collected)),
                 .activity =
-                    {.publish_remote = true,
-                     .outcome =
-                         history_storage::activity::ActivityOutcome::Succeeded,
+                    {.status = state_storage::LocalExecutionStatus::Succeeded,
                      .metric_primary = collected->candidate_objects,
                      .metric_secondary = collected->removed_objects,
                      .flags =
                          collected->analysis_only
-                             ? history_storage::activity::flag_analysis_only
+                             ? profile_execution_flag_analysis_only
                              : 0U},
-                .retained_activity_cache =
-                    std::move(collected->kept_activities),
             };
         });
 }
@@ -440,11 +382,8 @@ run_remove_barrier(OperationContext& context,
                 : BarrierRemovalMutationState::NotAttempted;
 
         using P = history_storage::maintenance_protocol::ErrorCode;
-        using AO = history_storage::activity::ActivityOutcome;
+        using LS = state_storage::LocalExecutionStatus;
         MaintenanceActivity activity;
-        activity.publish_remote =
-            err.code != P::InvalidInput &&
-            stage != BarrierRemovalStage::CheckingPresence;
         switch (stage) {
             case BarrierRemovalStage::CheckingPresence:
                 activity.stage = "checking-presence";
@@ -469,15 +408,14 @@ run_remove_barrier(OperationContext& context,
                 break;
         }
         if (mutation_state == BarrierRemovalMutationState::Uncertain) {
-            activity.flags |=
-                history_storage::activity::flag_mutation_uncertain;
-            activity.outcome = AO::Uncertain;
+            activity.flags |= profile_execution_flag_mutation_uncertain;
+            activity.status = LS::Uncertain;
         } else if (platform::cancellation::requested()) {
-            activity.outcome = AO::Cancelled;
+            activity.status = LS::Cancelled;
         } else if (err.code == P::Blocked) {
-            activity.outcome = AO::Blocked;
+            activity.status = LS::Blocked;
         } else {
-            activity.outcome = AO::Failed;
+            activity.status = LS::Failed;
         }
 
         return maintenance_failure(
@@ -513,12 +451,11 @@ run_remove_barrier(OperationContext& context,
                 .remaining_barriers_count = removed->remaining_barriers_count,
             }),
         .activity = {
-            .publish_remote = true,
-            .outcome = history_storage::activity::ActivityOutcome::Succeeded,
+            .status = state_storage::LocalExecutionStatus::Succeeded,
             .metric_primary = removed->active_writers_count,
             .flags =
                 outcome == BarrierRemovalOutcome::AlreadyAbsent
-                    ? history_storage::activity::flag_barrier_already_absent
+                    ? profile_execution_flag_barrier_already_absent
                     : 0U}};
 }
 
@@ -529,18 +466,15 @@ run_remove_writer(OperationContext& context,
     const auto layout = history_storage::derive_remote_layout(context.key);
     auto handle_failure =
         [&](const history_storage::maintenance_protocol::Error& err,
-            bool invalid_id) {
+            bool /*invalid_id*/) {
             using P = history_storage::maintenance_protocol::ErrorCode;
-            using AO = history_storage::activity::ActivityOutcome;
+            using LS = state_storage::LocalExecutionStatus;
             MaintenanceActivity activity;
-            activity.publish_remote =
-                err.code != P::WorkspaceFailure &&
-                !(err.code == P::InvalidInput && invalid_id);
             activity.stage = "removing-writer";
-            activity.outcome = platform::cancellation::requested()
-                                   ? AO::Cancelled
-                               : err.code == P::Blocked ? AO::Blocked
-                                                        : AO::Failed;
+            activity.status = platform::cancellation::requested()
+                                  ? LS::Cancelled
+                              : err.code == P::Blocked ? LS::Blocked
+                                                       : LS::Failed;
             return maintenance_failure(
                 make_error(
                     context, ErrorCode::WriterRemovalFailure, err.detail),
@@ -643,22 +577,16 @@ repack_operation(OperationContext& context, const RepackOptions& request) {
         });
 }
 
-ExecutionResult track_maintenance(Operation operation,
-                                  MaintenanceResult result) {
+ExecutionResult track_maintenance(MaintenanceResult result) {
     auto& activity = result.activity;
     return {.response = std::move(result.response),
-            .tracking = {.status = outcome_to_local_status(activity.outcome),
+            .tracking = {.status = activity.status,
                          .stage = std::move(activity.stage),
                          .detail = std::move(activity.detail),
                          .summary_a = activity.metric_primary,
                          .summary_b = activity.metric_secondary,
                          .summary_bytes = activity.metric_bytes,
-                         .flags = activity.flags},
-            .remote_activity = RemoteExecutionActivity{
-                .operation = to_activity_op(operation),
-                .outcome = activity.outcome,
-                .publish = activity.publish_remote,
-                .retained_cache = std::move(result.retained_activity_cache)}};
+                         .flags = activity.flags}};
 }
 
 ExecutionResult run_repack(OperationContext& context,

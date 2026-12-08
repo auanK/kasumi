@@ -615,7 +615,6 @@ add_custom_command(
 )
 
 add_library(kasumi_history_storage STATIC
-    src/history_storage/activity.cpp
     src/history_storage/retention.cpp
     src/history_storage/history_storage.cpp
     src/history_storage/inventory.cpp

@@ -1646,9 +1646,9 @@ TEST(ApplicationExecuteTest,
 }
 
 TEST(ApplicationExecuteTest,
-     BestEffortActivityPublishFailureSetsWarningAndPendingPublishState) {
+     RemoveBarrierRecordsLocalExecutionWithoutPublishingRemoteActivity) {
     auto workspace =
-        kasumi::test::make_temp_workspace("exec-activity-publish-warning");
+        kasumi::test::make_temp_workspace("exec-local-execution-only");
     write_profile(workspace);
     const auto remote = kasumi::test::workspace_path(workspace, "remote");
     const ExecutionEnvironment env{
@@ -1657,16 +1657,6 @@ TEST(ApplicationExecuteTest,
     ASSERT_TRUE(opened.has_value()) << opened.error().message;
     ASSERT_TRUE(kasumi::transport::initialize(*opened));
 
-    // A regular file named after the keyed activity root blocks creating
-    // <activity_ns>/<v1_ns>/*.act while leaving barrier checks and
-    // RemoveBarrier intact.
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(
-            application_key());
-    const auto act_root =
-        layout.activity_prefix.substr(0, layout.activity_prefix.find('/'));
-    kasumi::test::write_text(remote / act_root, "blocker");
-
     const auto res = kasumi::application::execute(
         {Request{.operation = Operation::RemoveBarrier,
                  .profile_name = "demo",
@@ -1674,7 +1664,6 @@ TEST(ApplicationExecuteTest,
          Credentials{key()},
          env});
     ASSERT_TRUE(res.has_value()) << res.error().detail;
-    EXPECT_TRUE(res->activity_publish_warning.has_value());
 
     const auto activity =
         kasumi::application::inspect_profile_activity(env, "demo");
@@ -1683,8 +1672,9 @@ TEST(ApplicationExecuteTest,
               kasumi::application::ProfileOperationKind::RemoveBarrier);
     EXPECT_EQ(activity.last_attempt->status,
               kasumi::application::ProfileExecutionStatus::Succeeded);
-    EXPECT_EQ(activity.last_attempt->remote_publish_state,
-              kasumi::application::ProfileRemotePublishState::Pending);
+    const auto listing = kasumi::transport::list(*opened);
+    ASSERT_TRUE(listing.has_value());
+    EXPECT_TRUE(listing->empty());
 }
 
 TEST(ApplicationExecuteTest,
@@ -1732,7 +1722,6 @@ TEST(ApplicationExecuteTest,
     EXPECT_EQ(gc->candidate_objects, 1U);
     EXPECT_EQ(gc->candidate_content_objects, 1U);
     EXPECT_EQ(gc->candidate_commit_variants, 0U);
-    EXPECT_EQ(gc->candidate_activities, 0U);
     EXPECT_EQ(gc->removed_objects, 0U);
 
     // Orphan remains present, no barrier remains, and no activity was

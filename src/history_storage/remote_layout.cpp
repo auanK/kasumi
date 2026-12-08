@@ -78,7 +78,6 @@ RemoteLayout derive_remote_layout(
     layout.barriers_prefix = layout.gc_prefix + "barriers/";
     layout.writers_prefix = layout.gc_prefix + "writers/";
     layout.probes_prefix = layout.gc_prefix + "probes/";
-    layout.activity_prefix = layout.objects_prefix + "activity/" + v2_4 + "/";
     return layout;
 }
 
@@ -168,11 +167,6 @@ bool is_history_object(const RemoteLayout& layout,
            identifier.starts_with(layout.heads_prefix);
 }
 
-bool is_activity_object(const RemoteLayout& layout,
-                        std::string_view identifier) noexcept {
-    return identifier.starts_with(layout.activity_prefix);
-}
-
 bool valid_hex_hash(std::string_view value) noexcept {
     return valid_lower_hex_of_length(value, kHashHexSize);
 }
@@ -207,7 +201,6 @@ bool is_unknown_physical_object(const RemoteLayout& layout,
                                 std::string_view identifier) noexcept {
     return !is_history_object(layout, identifier) &&
            !is_control_object(layout, identifier) &&
-           !is_activity_object(layout, identifier) &&
            !is_content_object(layout, identifier);
 }
 

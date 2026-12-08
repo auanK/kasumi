@@ -38,7 +38,6 @@ enum class FilePurpose : std::uint8_t {
     Pack = 3,
     History = 4,
     Head = 5,
-    Activity = 6,
 };
 
 struct FileHeaderInfo {

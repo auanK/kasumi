@@ -1,5 +1,4 @@
 #include "application/detail.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/detail.hpp"
 #include "history_storage/maintenance_protocol.hpp"
@@ -201,7 +200,6 @@ struct ProgressState {
     std::optional<std::size_t> candidate_content_objects;
     std::optional<std::size_t> candidate_commit_variants;
     std::optional<std::size_t> candidate_expired_commits;
-    std::optional<std::size_t> candidate_activities;
     std::optional<std::size_t> deferred_recent_objects;
     std::optional<std::uint64_t> candidate_bytes;
     std::size_t removed_objects = 0;
@@ -228,7 +226,6 @@ void emit_gc_progress(const ProgressState& state,
             .candidate_content_objects = state.candidate_content_objects,
             .candidate_commit_variants = state.candidate_commit_variants,
             .candidate_expired_commits = state.candidate_expired_commits,
-            .candidate_activities = state.candidate_activities,
             .deferred_recent_objects = state.deferred_recent_objects,
             .candidate_bytes = state.candidate_bytes,
             .removed_bytes = state.removed_bytes,
@@ -361,14 +358,11 @@ required_variants(const history_storage::ReachabilityInventory& inventory,
 struct ObservePlan {
     std::vector<std::string> candidates;
     std::vector<std::uint64_t> candidate_sizes;
-    std::vector<history_storage::activity::LoadedActivity> kept_activities;
     std::size_t candidate_content_objects = 0;
     std::size_t candidate_commit_variants = 0;
     std::size_t candidate_expired_commits = 0;
-    std::size_t candidate_activities = 0;
     std::size_t deferred_recent_objects = 0;
     std::uint64_t candidate_bytes = 0;
-    std::size_t pruned_activities = 0;
     std::optional<history_storage::retention::VerifiedRetention>
         consensus_retention;
     std::optional<history_storage::retention::VerifiedRetention>
@@ -525,9 +519,9 @@ void simulate_reachability_at_retention(
 std::expected<ObservePlan, Error>
 observe(transport::Transport& storage,
         KeySpan key,
-        const history_storage::retention::RetentionPolicy& retention,
+        const history_storage::retention::RetentionPolicy& /*retention*/,
         std::chrono::seconds effective_grace,
-        std::uint32_t effective_min_age_hours,
+        std::uint32_t /*effective_min_age_hours*/,
         std::optional<std::string_view> barrier_identifier,
         const std::filesystem::path& workspace_root,
         const std::filesystem::path& database_path,
@@ -772,21 +766,6 @@ observe(transport::Transport& storage,
         return std::unexpected(valid.error());
     }
 
-    emit_gc_progress(progress,
-                     GarbageCollectStage::Analyzing,
-                     GarbageCollectSubStage::LoadingActivities);
-    auto activities = history_storage::activity::load_all(
-        storage, layout, key, workspace_root, listing);
-    if (!activities) {
-        return std::unexpected(history_error(activities.error()));
-    }
-    if (!activities->invalid_objects.empty()) {
-        return std::unexpected(
-            make_error(ErrorCode::IntegrityFailure,
-                       "remote contains invalid operational activity objects",
-                       activities->invalid_objects.front()));
-    }
-
     // Fail-closed remote clock clamping: when running a mutating GC with
     // positive grace period, clamp effective_now to min(local_now, remote_now)
     // observed from the backend-assigned timestamp on our published barrier.
@@ -829,42 +808,12 @@ observe(transport::Transport& storage,
         return true;
     };
 
-    auto activity_retention = retention;
-    if (effective_grace > std::chrono::seconds{0}) {
-        activity_retention.min_history_age_hours = std::max(
-            activity_retention.min_history_age_hours, effective_min_age_hours);
-    }
-    std::vector<std::string> planned_activities;
-    if (effective_now_unix.has_value()) {
-        planned_activities = history_storage::activity::plan_pruning(
-            activities->valid, activity_retention, *effective_now_unix);
-        history_storage::detail::sort_unique(planned_activities);
-    }
-
     std::size_t deferred_recent_objects = 0;
-    std::vector<std::string> prunable_activities;
-    prunable_activities.reserve(planned_activities.size());
-    std::vector<history_storage::activity::LoadedActivity> kept_activities;
-    kept_activities.reserve(activities->valid.size());
-
     auto protected_objects = required_variants(*history, layout);
     protected_objects.insert(protected_objects.end(),
                              content->reachable_content_ids.begin(),
                              content->reachable_content_ids.end());
-    for (const auto& entry : activities->valid) {
-        if (!std::ranges::binary_search(planned_activities, entry.identifier)) {
-            kept_activities.push_back(entry);
-            protected_objects.push_back(entry.identifier);
-        } else if (!is_old_enough(entry.identifier, std::nullopt)) {
-            ++deferred_recent_objects;
-            kept_activities.push_back(entry);
-            protected_objects.push_back(entry.identifier);
-        } else {
-            prunable_activities.push_back(entry.identifier);
-        }
-    }
     history_storage::detail::sort_unique(protected_objects);
-    history_storage::detail::sort_unique(prunable_activities);
 
     std::vector<std::string> orphan_ids = content->orphan_content_ids;
     history_storage::detail::sort_unique(orphan_ids);
@@ -873,7 +822,6 @@ observe(transport::Transport& storage,
     std::size_t candidate_content_objects = 0;
     std::size_t candidate_commit_variants = 0;
     std::size_t candidate_expired_commits = 0;
-    std::size_t candidate_activities = 0;
 
     const auto validate_unprotected =
         [&](std::string_view identifier) -> std::expected<void, Error> {
@@ -940,14 +888,6 @@ observe(transport::Transport& storage,
         ++candidate_content_objects;
     }
 
-    for (const auto& identifier : prunable_activities) {
-        if (auto ok = validate_unprotected(identifier); !ok) {
-            return std::unexpected(ok.error());
-        }
-        planned.emplace_back(identifier, object_size(identifier));
-        ++candidate_activities;
-    }
-
     std::ranges::sort(
         planned, {}, &std::pair<std::string, std::uint64_t>::first);
     const auto dup = std::ranges::unique(
@@ -968,14 +908,11 @@ observe(transport::Transport& storage,
     return ObservePlan{
         .candidates = std::move(candidates),
         .candidate_sizes = std::move(candidate_sizes),
-        .kept_activities = std::move(kept_activities),
         .candidate_content_objects = candidate_content_objects,
         .candidate_commit_variants = candidate_commit_variants,
         .candidate_expired_commits = candidate_expired_commits,
-        .candidate_activities = candidate_activities,
         .deferred_recent_objects = deferred_recent_objects,
         .candidate_bytes = candidate_bytes,
-        .pruned_activities = candidate_activities,
         .consensus_retention = std::move(history->latest_retention),
         .planned_next_retention = std::move(planned_next_retention),
         .observed_verified_heads = std::move(history->verified_heads),
@@ -1127,7 +1064,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             observed_plan->candidate_commit_variants;
         progress.candidate_expired_commits =
             observed_plan->candidate_expired_commits;
-        progress.candidate_activities = observed_plan->candidate_activities;
         progress.deferred_recent_objects =
             observed_plan->deferred_recent_objects;
         progress.candidate_bytes = observed_plan->candidate_bytes;
@@ -1154,7 +1090,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 observed_plan->candidate_commit_variants,
             .candidate_expired_commits =
                 observed_plan->candidate_expired_commits,
-            .candidate_activities = observed_plan->candidate_activities,
             .deferred_recent_objects = observed_plan->deferred_recent_objects,
             .candidate_bytes = observed_plan->candidate_bytes,
             .removed_bytes = 0,
@@ -1167,8 +1102,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 planned_ref ? std::optional{planned_ref->retention_id}
                             : std::nullopt,
             .planned_pruned_commits = observed_plan->planned_pruned_commits,
-            .pruned_activities = observed_plan->pruned_activities,
-            .kept_activities = std::move(observed_plan->kept_activities),
         };
     }
 
@@ -1326,7 +1259,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                         observed_plan->candidate_commit_variants,
                     .candidate_expired_commits =
                         observed_plan->candidate_expired_commits,
-                    .candidate_activities = observed_plan->candidate_activities,
                     .deferred_recent_objects =
                         observed_plan->deferred_recent_objects,
                     .candidate_bytes = observed_plan->candidate_bytes,
@@ -1337,9 +1269,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                     .target_retention_sequence = target_retention_sequence,
                     .target_retention_id = target_retention_id,
                     .planned_pruned_commits = planned_pruned_commits,
-                    .pruned_activities = observed_plan->pruned_activities,
-                    .kept_activities =
-                        std::move(observed_plan->kept_activities),
                 });
             }
 
@@ -1497,7 +1426,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             observed_plan->candidate_commit_variants;
         progress.candidate_expired_commits =
             observed_plan->candidate_expired_commits;
-        progress.candidate_activities = observed_plan->candidate_activities;
         progress.deferred_recent_objects =
             observed_plan->deferred_recent_objects;
         progress.candidate_bytes = observed_plan->candidate_bytes;
@@ -1523,7 +1451,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                     observed_plan->candidate_commit_variants,
                 .candidate_expired_commits =
                     observed_plan->candidate_expired_commits,
-                .candidate_activities = observed_plan->candidate_activities,
                 .deferred_recent_objects =
                     observed_plan->deferred_recent_objects,
                 .candidate_bytes = observed_plan->candidate_bytes,
@@ -1534,8 +1461,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 .target_retention_sequence = target_retention_sequence,
                 .target_retention_id = target_retention_id,
                 .planned_pruned_commits = planned_pruned_commits,
-                .pruned_activities = observed_plan->pruned_activities,
-                .kept_activities = std::move(observed_plan->kept_activities),
             });
         }
 
@@ -1565,7 +1490,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                         observed_plan->candidate_commit_variants,
                     .candidate_expired_commits =
                         observed_plan->candidate_expired_commits,
-                    .candidate_activities = observed_plan->candidate_activities,
                     .deferred_recent_objects =
                         observed_plan->deferred_recent_objects,
                     .candidate_bytes = observed_plan->candidate_bytes,
@@ -1576,9 +1500,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                     .target_retention_sequence = target_retention_sequence,
                     .target_retention_id = target_retention_id,
                     .planned_pruned_commits = planned_pruned_commits,
-                    .pruned_activities = observed_plan->pruned_activities,
-                    .kept_activities =
-                        std::move(observed_plan->kept_activities),
                 });
             }
         }
@@ -1804,7 +1725,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 observed_plan->candidate_commit_variants,
             .candidate_expired_commits =
                 observed_plan->candidate_expired_commits,
-            .candidate_activities = observed_plan->candidate_activities,
             .deferred_recent_objects = observed_plan->deferred_recent_objects,
             .candidate_bytes = observed_plan->candidate_bytes,
             .removed_bytes = progress.removed_bytes,
@@ -1815,8 +1735,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             .target_retention_sequence = target_retention_sequence,
             .target_retention_id = target_retention_id,
             .planned_pruned_commits = planned_pruned_commits,
-            .pruned_activities = observed_plan->pruned_activities,
-            .kept_activities = std::move(observed_plan->kept_activities),
         });
     } catch (const std::exception& error) {
         return fail_exception(error.what());

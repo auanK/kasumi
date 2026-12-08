@@ -1757,11 +1757,10 @@ TEST(CliPresenterTest, GcDryRunPresentsBreakdownAndNoDeletions) {
                                  .dry_run = true,
                                  .candidate_content_objects = 2,
                                  .candidate_commit_variants = 2,
-                                 .candidate_activities = 1,
                              }});
     EXPECT_NE(with_candidates.find(
                   "GC plan: 5 candidate(s) (2 content object(s), 2 commit "
-                  "variant(s), 1 activity record(s))."),
+                  "variant(s))."),
               std::string::npos);
     EXPECT_NE(with_candidates.find(
                   "Garbage collection dry-run completed: no objects removed."),
@@ -2413,11 +2412,8 @@ TEST(CliPresenterTest,
     EXPECT_NE(commit_out.find("Machine: laptop [cccc]"), std::string::npos);
 }
 
-TEST(CliPresenterTest,
-     RemoteSummaryFullActivityReportAndObjectCategoryWorkCleanly) {
+TEST(CliPresenterTest, RemoteSummaryOmitsActivitySectionsAndUnknownActivityPath) {
     using namespace kasumi::application;
-    const std::string id_a = "aaaa1111222233334444555566667777";
-    const std::string id_b = "bbbb1111222233334444555566667777";
     const InspectionResponse summary_resp{
         .operation = InspectionOperation::RemoteSummary,
         .payload = RemoteSummaryReport{
@@ -2425,49 +2421,7 @@ TEST(CliPresenterTest,
             .observed_height = 4,
             .reachable_commit_count = 4,
             .logical_head_count = 1,
-            .recent_activities =
-                {
-                    RemoteActivityInfo{
-                        .event_id = "00000000000000000000000000000001",
-                        .operation = RemoteActivityOperation::Fsck,
-                        .outcome = RemoteActivityOutcome::IssuesFound,
-                        .machine_id_hex = id_a,
-                        .machine_name = "host-a",
-                        .started_at = 1700000000,
-                        .finished_at = 1700000010,
-                        .duration_ms = 2500,
-                        .metric_primary = 5,
-                        .metric_bytes = 2048,
-                        .stage = "audit",
-                        .detail = "missing blob",
-                    },
-                    RemoteActivityInfo{
-                        .event_id = "00000000000000000000000000000002",
-                        .operation = RemoteActivityOperation::Fsck,
-                        .outcome = RemoteActivityOutcome::Succeeded,
-                        .machine_id_hex = id_b,
-                        .machine_name = "host-b",
-                        .started_at = 1700000100,
-                        .finished_at = 1700000110,
-                        .duration_ms = 1200,
-                        .metric_primary = 8,
-                        .metric_bytes = 4096,
-                    },
-                    RemoteActivityInfo{
-                        .event_id = "00000000000000000000000000000003",
-                        .operation = RemoteActivityOperation::GarbageCollect,
-                        .outcome = RemoteActivityOutcome::Succeeded,
-                        .machine_id_hex = id_a,
-                        .machine_name = "host-a",
-                        .started_at = 1700000200,
-                        .finished_at = 1700000210,
-                        .duration_ms = 500,
-                        .metric_primary = 0,
-                        .metric_secondary = 3,
-                        .flags = remote_activity_flag_analysis_only,
-                    },
-                },
-            .invalid_activity_count = 2,
+            .active_writer_count = 1,
         }};
 
     {
@@ -2475,58 +2429,26 @@ TEST(CliPresenterTest,
         const auto brief = kasumi::test::capture_stdout([&] {
             EXPECT_EQ(kasumi::cli::present(summary_resp, false), 0);
         });
-        EXPECT_NE(brief.find("Invalid activity records: 2"), std::string::npos);
-        EXPECT_NE(brief.find("Recent operational activity (2):"),
-                  std::string::npos);
-        EXPECT_NE(brief.find("3 record(s) total; use --full"),
-                  std::string::npos);
-        EXPECT_NE(brief.find("host-b"), std::string::npos);
-        EXPECT_EQ(brief.find("missing blob"), std::string::npos);
-
-        const auto detailed = kasumi::test::capture_stdout([&] {
-            EXPECT_EQ(kasumi::cli::present(summary_resp, true), 0);
-        });
-        EXPECT_NE(detailed.find("Recent operational activity (3):"),
-                  std::string::npos);
-        EXPECT_NE(detailed.find(id_a), std::string::npos);
-        EXPECT_NE(detailed.find("audit: missing blob"), std::string::npos);
-        EXPECT_NE(detailed.find("analysis only"), std::string::npos);
-        EXPECT_EQ(detailed.find("use --full"), std::string::npos);
+        EXPECT_NE(brief.find("Reachable commits: 4"), std::string::npos);
+        EXPECT_NE(brief.find("Active writers: 1"), std::string::npos);
+        EXPECT_EQ(brief.find("activity"), std::string::npos);
 
         const auto obj_out = present_out(InspectionResponse{
             .operation = InspectionOperation::RemoteObjects,
             .payload = RemoteObjectsReport{
+                .unknown_count = 1,
                 .objects = {{.identifier = "act-obj",
-                             .category = RemoteObjectCategory::Activity,
-                             .structurally_valid = true}}}});
-        EXPECT_NE(obj_out.find("Category: activity"), std::string::npos);
+                             .category = RemoteObjectCategory::Unknown,
+                             .structurally_valid = false}}}});
+        EXPECT_NE(obj_out.find("Category: unknown"), std::string::npos);
     }
 
     const ScopedLanguage pt{Language::Portuguese};
     const auto pt_brief = kasumi::test::capture_stdout([&] {
         EXPECT_EQ(kasumi::cli::present(summary_resp, false), 0);
     });
-    EXPECT_NE(pt_brief.find("Registros de atividade inválidos: 2"),
-              std::string::npos);
-    EXPECT_NE(pt_brief.find("3 registro(s) no total; use --full"),
-              std::string::npos);
-}
-
-TEST(CliPresenterTest,
-     SyncDefaultStdoutUnchangedAndActivityPublishWarningUsesStderr) {
-    using namespace kasumi::application;
-    const ScopedLanguage en{Language::English};
-    auto sync_resp = response(SyncCompleted{}, Operation::Sync);
-    sync_resp.activity_publish_warning = "remote write denied";
-
-    testing::internal::CaptureStdout();
-    testing::internal::CaptureStderr();
-    EXPECT_EQ(kasumi::cli::present(sync_resp, false), 0);
-    const auto out = testing::internal::GetCapturedStdout();
-    const auto err = testing::internal::GetCapturedStderr();
-    EXPECT_EQ(out, "[OK] Synchronization completed.\n");
-    EXPECT_NE(err.find("[WARNING]"), std::string::npos);
-    EXPECT_NE(err.find("remote write denied"), std::string::npos);
+    EXPECT_NE(pt_brief.find("Commits alcançáveis: 4"), std::string::npos);
+    EXPECT_EQ(pt_brief.find("atividade"), std::string::npos);
 }
 
 TEST(CliPresenterTest, JsonMapsInsufficientDiskSpaceErrorCode) {
@@ -2568,7 +2490,6 @@ TEST(CliPresenterTest, JsonMapsRemoteBusyAndExtendedGcCompletedFields) {
         .candidate_content_objects = 2,
         .candidate_commit_variants = 1,
         .candidate_expired_commits = 2,
-        .candidate_activities = 1,
         .deferred_recent_objects = 3,
         .candidate_bytes = 2048,
         .removed_objects = 0,
@@ -2708,10 +2629,9 @@ TEST(CliPresenterTest, CompactSummariesStayLanguageIndependentAndDescriptive) {
     gc_dry.candidate_objects = 5;
     gc_dry.candidate_content_objects = 3;
     gc_dry.candidate_commit_variants = 1;
-    gc_dry.candidate_activities = 1;
     EXPECT_EQ(kasumi::cli::format_compact_summary(
                   response(gc_dry, Operation::GarbageCollect)),
-              "5 candidates (3 content, 1 commits, 1 activities)");
+              "5 candidates (3 content, 1 commits)");
 
     RepackCompleted repack;
     repack.actionable = true;
@@ -3108,17 +3028,8 @@ TEST(CliPresenterTest, PresentsJsonDiagnosticsIgnoreProfileTestAndKey) {
         }
     }
 
-    // Real GarbageCollect removed counts: metric_primary=candidates,
-    // metric_secondary=removed.
     {
         const ScopedLanguage en_scope{Language::English};
-        const auto removed_metrics = kasumi::cli::format_activity_metrics(
-            static_cast<std::uint8_t>(RemoteActivityOperation::GarbageCollect),
-            5U,
-            2U,
-            0U,
-            0U);
-        EXPECT_EQ(removed_metrics, "removed 2/5");
 
         const auto daemon_status_text = kasumi::test::capture_stdout([&] {
             DaemonStatusReport st;

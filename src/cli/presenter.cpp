@@ -296,21 +296,18 @@ std::string format_compact_summary(const application::Response& response) {
                                 payload.candidate_bytes > 0)
                                    ? std::format(
                                          "{} candidates ({} content, {} "
-                                         "variants, {} expired commits, {} "
-                                         "activities, {})",
+                                         "variants, {} expired commits, {})",
                                          payload.candidate_objects,
                                          payload.candidate_content_objects,
                                          payload.candidate_commit_variants,
                                          payload.candidate_expired_commits,
-                                         payload.candidate_activities,
                                          format_size(payload.candidate_bytes))
                                    : std::format(
                                          "{} candidates ({} content, {} "
-                                         "commits, {} activities)",
+                                         "commits)",
                                          payload.candidate_objects,
                                          payload.candidate_content_objects,
-                                         payload.candidate_commit_variants,
-                                         payload.candidate_activities));
+                                         payload.candidate_commit_variants));
                 } else if (payload.removed_objects == 0) {
                     summary = "no eligible objects removed";
                 } else {
@@ -739,13 +736,12 @@ void present(const application::GarbageCollectProgress& progress,
             if (progress.candidate_content_objects ||
                 progress.candidate_commit_variants ||
                 progress.candidate_expired_commits ||
-                progress.candidate_activities || progress.candidate_bytes) {
+                progress.candidate_bytes) {
                 i18n::println(
                     i18n::Key::GcPlanDetails,
                     progress.candidate_content_objects.value_or(0),
                     progress.candidate_commit_variants.value_or(0),
                     progress.candidate_expired_commits.value_or(0),
-                    progress.candidate_activities.value_or(0),
                     format_size(progress.candidate_bytes.value_or(0)));
             }
         } else {
@@ -866,7 +862,6 @@ i18n::Key progress_label(const application::ActivityProgress& event,
         K::ProgressEstablishingBarrier,
         K::ProgressProbingConsistency,
         K::ProgressAnalyzingReachability,
-        K::ProgressLoadingActivities,
         K::ProgressReleasingBarrier,
     };
     static_assert(labels.size() ==
@@ -1585,8 +1580,6 @@ void update_progress_display(ProgressDisplay& display,
                             return A::Authenticating;
                         case S::AnalyzingReachability:
                             return A::AnalyzingReachability;
-                        case S::LoadingActivities:
-                            return A::LoadingActivities;
                         case S::RemovingObjects:
                             return A::Removing;
                         case S::ReleasingBarrier:
@@ -1669,66 +1662,6 @@ std::string_view commit_origin_label(std::uint8_t origin_op) {
     }
 }
 
-std::string_view activity_operation_label(std::uint8_t op) {
-    using O = application::RemoteActivityOperation;
-    switch (static_cast<O>(op)) {
-        case O::Fsck:
-            return "fsck";
-        case O::GarbageCollect:
-            return "gc";
-        case O::RemoveWriter:
-            return "gc remove-writer";
-        case O::RemoveBarrier:
-            return "gc remove-barrier";
-        default:
-            return i18n::tr(i18n::Key::LabelUnknown);
-    }
-}
-
-std::string_view activity_outcome_label(std::uint8_t outcome) {
-    using R = application::RemoteActivityOutcome;
-    static constexpr std::array<std::pair<R, i18n::Key>, 6> kTable{{
-        {R::Succeeded, i18n::Key::LabelStatusOk},
-        {R::IssuesFound, i18n::Key::LabelStatusIssuesFound},
-        {R::Blocked, i18n::Key::LabelStatusBlocked},
-        {R::Cancelled, i18n::Key::LabelStatusCancelled},
-        {R::Failed, i18n::Key::LabelStatusFailed},
-        {R::Uncertain, i18n::Key::LabelStatusUncertain},
-    }};
-    return enum_tr(static_cast<R>(outcome), kTable, i18n::Key::LabelUnknown);
-}
-
-std::string format_activity_metrics(std::uint8_t op,
-                                    std::uint64_t primary,
-                                    std::uint64_t secondary,
-                                    std::uint64_t bytes,
-                                    std::uint32_t flags) {
-    using O = application::RemoteActivityOperation;
-    switch (static_cast<O>(op)) {
-        case O::Fsck:
-            if (primary > 0 || bytes > 0) {
-                return i18n::format(
-                    i18n::Key::LabelMetricFsck, primary, format_size(bytes));
-            }
-            return {};
-        case O::GarbageCollect:
-            if ((flags & application::remote_activity_flag_analysis_only) !=
-                0U) {
-                return i18n::format(i18n::Key::LabelMetricGcCandidates,
-                                    primary > 0 ? primary : secondary);
-            }
-            if (primary > 0 || secondary > 0) {
-                return i18n::format(
-                    i18n::Key::LabelMetricGcRemoved, secondary, primary);
-            }
-            return {};
-        case O::RemoveWriter:
-        case O::RemoveBarrier:
-        default:
-            return {};
-    }
-}
-
 std::string format_activity_flags(std::uint32_t flags) {
     std::string out;
     const auto append = [&](i18n::Key key) {
@@ -1737,18 +1670,18 @@ std::string format_activity_flags(std::uint32_t flags) {
         }
         out += i18n::tr(key);
     };
-    if ((flags & application::remote_activity_flag_analysis_only) != 0U) {
+    if ((flags & application::profile_execution_flag_analysis_only) != 0U) {
         append(i18n::Key::LabelFlagAnalysisOnly);
     }
-    if ((flags & application::remote_activity_flag_barrier_already_absent) !=
+    if ((flags & application::profile_execution_flag_barrier_already_absent) !=
         0U) {
         append(i18n::Key::LabelFlagAlreadyAbsent);
     }
-    if ((flags & application::remote_activity_flag_barrier_release_failed) !=
+    if ((flags & application::profile_execution_flag_barrier_release_failed) !=
         0U) {
         append(i18n::Key::LabelFlagBarrierReleaseFailed);
     }
-    if ((flags & application::remote_activity_flag_mutation_uncertain) != 0U) {
+    if ((flags & application::profile_execution_flag_mutation_uncertain) != 0U) {
         append(i18n::Key::LabelFlagMutationUncertain);
     }
     return out;
@@ -1782,15 +1715,6 @@ int present(const application::Response& response, bool full, bool quiet) {
         }
     }
     if (quiet && response_exit_code(response) == 0) {
-        if (response.activity_publish_warning &&
-            !response.activity_publish_warning->empty()) {
-            std::println(stderr,
-                         "{} {}",
-                         i18n::tr(i18n::Key::LabelWarning),
-                         i18n::format(i18n::Key::LabelActivityPublishWarning,
-                                      sanitize_terminal_text(
-                                          *response.activity_publish_warning)));
-        }
         return 0;
     }
     const auto op = response.operation;
@@ -1947,15 +1871,13 @@ int present(const application::Response& response, bool full, bool quiet) {
                         i18n::println(i18n::Key::GcDryRunSummary,
                                       data.candidate_objects,
                                       data.candidate_content_objects,
-                                      data.candidate_commit_variants,
-                                      data.candidate_activities);
+                                      data.candidate_commit_variants);
                         if (data.candidate_expired_commits > 0 ||
                             data.candidate_bytes > 0 || full) {
                             i18n::println(i18n::Key::GcPlanDetails,
                                           data.candidate_content_objects,
                                           data.candidate_commit_variants,
                                           data.candidate_expired_commits,
-                                          data.candidate_activities,
                                           format_size(data.candidate_bytes));
                         }
                     }
@@ -2017,7 +1939,6 @@ int present(const application::Response& response, bool full, bool quiet) {
                                   data.candidate_content_objects,
                                   data.candidate_commit_variants,
                                   data.candidate_expired_commits,
-                                  data.candidate_activities,
                                   format_size(data.candidate_bytes));
                 }
                 print_deferred_recent(data.min_age_hours,
@@ -2125,15 +2046,6 @@ int present(const application::Response& response, bool full, bool quiet) {
             }
         },
         response.data);
-    if (response.activity_publish_warning &&
-        !response.activity_publish_warning->empty()) {
-        std::println(stderr,
-                     "{} {}",
-                     i18n::tr(i18n::Key::LabelWarning),
-                     i18n::format(i18n::Key::LabelActivityPublishWarning,
-                                  sanitize_terminal_text(
-                                      *response.activity_publish_warning)));
-    }
     return result_code;
 }
 

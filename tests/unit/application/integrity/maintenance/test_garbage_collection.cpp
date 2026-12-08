@@ -1,4 +1,3 @@
-#include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
@@ -2820,7 +2819,6 @@ TEST(GarbageCollectionTest,
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::ListingRemote));
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::AuthenticatingHistory));
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::AnalyzingReachability));
-    EXPECT_TRUE(has_sub(GarbageCollectSubStage::LoadingActivities));
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::ProbingConsistency));
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::RemovingObjects));
     EXPECT_TRUE(has_sub(GarbageCollectSubStage::ReleasingBarrier));
@@ -2838,9 +2836,8 @@ TEST(GarbageCollectionTest,
 }
 
 TEST(GarbageCollectionTest,
-     ExplicitShorterMinAgeDoesNotShrinkActivityRetention) {
-    namespace activity = kasumi::application::history_storage::activity;
-    FakeFixture fixture("gc-min-age-activity-floor");
+     ExplicitShorterMinAgeCollectsOlderOrphansWhileKeepingProtectedContent) {
+    FakeFixture fixture("gc-min-age-orphan-floor");
     fixture.state->list_metadata_supported = true;
     fixture.runtime.min_history_depth = 1;
     fixture.runtime.min_history_age_hours = 168; // 7 days
@@ -2852,49 +2849,20 @@ TEST(GarbageCollectionTest,
     fixture.put_content("live", "live");
     const auto orphan = fixture.put_content("aged-orphan-2h", "orphan-2h");
     fixture.state->object_mtimes[orphan] = now_unix - 2LL * 3600LL;
+    const auto recent_orphan =
+        fixture.put_content("recent-orphan-10m", "orphan-10m");
+    fixture.state->object_mtimes[recent_orphan] = now_unix - 600LL;
 
-    const auto publish_activity = [&](std::string event_id,
-                                      std::int64_t finished_at) {
-        const activity::ActivityRecord record{
-            .event_id = std::move(event_id),
-            .operation = activity::ActivityOperation::Fsck,
-            .outcome = activity::ActivityOutcome::Succeeded,
-            .machine_id = {1, 2, 3, 4},
-            .machine_name = "host-a",
-            .started_at = finished_at - 5,
-            .finished_at = finished_at,
-            .duration_ms = 5000,
-            .metric_primary = 1,
-            .stage = "finalizing",
-            .detail = "ok",
-        };
-        const auto id =
-            activity::publish(fixture.transport,
-                              layout(),
-                              test_key(),
-                              record,
-                              kasumi::test::workspace_root(fixture.workspace));
-        EXPECT_TRUE(id.has_value());
-        fixture.state->object_mtimes[*id] = finished_at;
-        return *id;
-    };
-
-    const auto older_act =
-        publish_activity(std::string(32, 'a'), now_unix - 24LL * 3600LL);
-    const auto newer_act =
-        publish_activity(std::string(32, 'b'), now_unix - 3600LL);
-
-    // Explicit --min-age 1 reclaims the 2h-old orphan content, while keeping
-    // the 24h-old KACT activity protected under the profile's 168h retention.
+    // Explicit --min-age 1 reclaims the 2h-old orphan content, while deferring
+    // the 10m-old orphan content under the 1h floor.
     const auto res = fixture.collect_with_options(
         gc_int::GarbageCollectOptions{.min_orphan_age = std::chrono::hours{1}});
     ASSERT_TRUE(res.has_value()) << res.error().detail;
     EXPECT_EQ(res->candidate_content_objects, 1U);
-    EXPECT_EQ(res->candidate_activities, 0U);
+    EXPECT_EQ(res->deferred_recent_objects, 1U);
     EXPECT_EQ(res->removed_objects, 1U);
     EXPECT_FALSE(fixture.present(orphan));
-    EXPECT_TRUE(fixture.present(older_act));
-    EXPECT_TRUE(fixture.present(newer_act));
+    EXPECT_TRUE(fixture.present(recent_orphan));
 }
 
 TEST(GarbageCollectionTest,

@@ -26,7 +26,7 @@
 namespace kasumi::state_storage {
 namespace {
 
-constexpr int schema_version = 2;
+constexpr int schema_version = 3;
 constexpr std::size_t maximum_pending_materializations = 1'000'000;
 constexpr std::int64_t kUnifiedMetadataKind = 3;
 
@@ -86,7 +86,6 @@ constexpr ColumnDefinition local_execution_columns[]{
     {"summary_c", "INTEGER", true, 0},
     {"summary_bytes", "INTEGER", true, 0},
     {"flags", "INTEGER", true, 0},
-    {"remote_publish_state", "INTEGER", true, 0},
 };
 
 constexpr ColumnDefinition accepted_commit_meta_columns[]{
@@ -97,24 +96,6 @@ constexpr ColumnDefinition accepted_commit_meta_columns[]{
     {"machine_id", "TEXT", true, 0},
     {"machine_name", "TEXT", true, 0},
     {"accepted_at", "INTEGER", true, 0},
-};
-
-constexpr ColumnDefinition remote_activity_cache_columns[]{
-    {"event_id", "TEXT", true, 1},
-    {"operation", "INTEGER", true, 0},
-    {"outcome", "INTEGER", true, 0},
-    {"machine_id", "TEXT", true, 0},
-    {"machine_name", "TEXT", true, 0},
-    {"started_at", "INTEGER", true, 0},
-    {"finished_at", "INTEGER", true, 0},
-    {"duration_ms", "INTEGER", true, 0},
-    {"metric_primary", "INTEGER", true, 0},
-    {"metric_secondary", "INTEGER", true, 0},
-    {"metric_bytes", "INTEGER", true, 0},
-    {"flags", "INTEGER", true, 0},
-    {"stage", "TEXT", true, 0},
-    {"detail", "TEXT", true, 0},
-    {"cached_at", "INTEGER", true, 0},
 };
 
 enum class ObjectKind {
@@ -353,7 +334,7 @@ bool has_base_tables(sqlite3* database) {
            valid_table(database, "file_cache", "path", file_cache_columns);
 }
 
-bool has_v2_tables(sqlite3* database) {
+bool has_activity_tables(sqlite3* database) {
     return valid_table(database,
                        "local_executions",
                        "execution_id",
@@ -361,16 +342,12 @@ bool has_v2_tables(sqlite3* database) {
            valid_table(database,
                        "accepted_commit_meta",
                        "commit_id",
-                       accepted_commit_meta_columns) &&
-           valid_table(database,
-                       "remote_activity_cache",
-                       "event_id",
-                       remote_activity_cache_columns);
+                       accepted_commit_meta_columns);
 }
 
 bool valid_schema(sqlite3* database) {
     return read_schema_version(database) == schema_version &&
-           has_base_tables(database) && has_v2_tables(database);
+           has_base_tables(database) && has_activity_tables(database);
 }
 
 void create_schema(sqlite3* database) {
@@ -419,8 +396,7 @@ void create_schema(sqlite3* database) {
             summary_b INTEGER NOT NULL,
             summary_c INTEGER NOT NULL,
             summary_bytes INTEGER NOT NULL,
-            flags INTEGER NOT NULL,
-            remote_publish_state INTEGER NOT NULL
+            flags INTEGER NOT NULL
         );
         CREATE TABLE accepted_commit_meta (
             commit_id TEXT PRIMARY KEY NOT NULL,
@@ -430,23 +406,6 @@ void create_schema(sqlite3* database) {
             machine_id TEXT NOT NULL,
             machine_name TEXT NOT NULL,
             accepted_at INTEGER NOT NULL
-        );
-        CREATE TABLE remote_activity_cache (
-            event_id TEXT PRIMARY KEY NOT NULL,
-            operation INTEGER NOT NULL,
-            outcome INTEGER NOT NULL,
-            machine_id TEXT NOT NULL,
-            machine_name TEXT NOT NULL,
-            started_at INTEGER NOT NULL,
-            finished_at INTEGER NOT NULL,
-            duration_ms INTEGER NOT NULL,
-            metric_primary INTEGER NOT NULL,
-            metric_secondary INTEGER NOT NULL,
-            metric_bytes INTEGER NOT NULL,
-            flags INTEGER NOT NULL,
-            stage TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            cached_at INTEGER NOT NULL
         );)"));
 }
 
@@ -800,7 +759,7 @@ bool initialize(const std::filesystem::path& database_path) {
                 }
                 create_schema(opened->get());
                 require(
-                    sqlite::execute(opened->get(), "PRAGMA user_version = 2"));
+                    sqlite::execute(opened->get(), "PRAGMA user_version = 3"));
                 if (!valid_schema(opened->get())) {
                     return false;
                 }
@@ -1280,12 +1239,6 @@ bool valid_local_execution_status(std::uint8_t raw) noexcept {
            raw <= static_cast<std::uint8_t>(LocalExecutionStatus::Uncertain);
 }
 
-bool valid_remote_publish_state(std::uint8_t raw) noexcept {
-    return raw >=
-               static_cast<std::uint8_t>(RemotePublishState::NotApplicable) &&
-           raw <= static_cast<std::uint8_t>(RemotePublishState::Pending);
-}
-
 bool upsert_execution_record(const std::filesystem::path& database_path,
                              const LocalExecutionRecord& record,
                              bool prune_old) {
@@ -1293,9 +1246,7 @@ bool upsert_execution_record(const std::filesystem::path& database_path,
         !valid_local_operation_kind(
             static_cast<std::uint8_t>(record.operation)) ||
         !valid_local_execution_status(
-            static_cast<std::uint8_t>(record.status)) ||
-        !valid_remote_publish_state(
-            static_cast<std::uint8_t>(record.remote_publish_state))) {
+            static_cast<std::uint8_t>(record.status))) {
         return false;
     }
     try {
@@ -1312,9 +1263,8 @@ bool upsert_execution_record(const std::filesystem::path& database_path,
             "INSERT INTO local_executions ("
             "execution_id, operation, machine_id, machine_name, started_at, "
             "finished_at, duration_ms, status, recovered, stage, detail, "
-            "commit_id, summary_a, summary_b, summary_c, summary_bytes, flags, "
-            "remote_publish_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?) "
+            "commit_id, summary_a, summary_b, summary_c, summary_bytes, flags"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(execution_id) DO UPDATE SET "
             "operation=excluded.operation, machine_id=excluded.machine_id, "
             "machine_name=excluded.machine_name, "
@@ -1325,8 +1275,7 @@ bool upsert_execution_record(const std::filesystem::path& database_path,
             "stage=excluded.stage, detail=excluded.detail, "
             "commit_id=excluded.commit_id, summary_a=excluded.summary_a, "
             "summary_b=excluded.summary_b, summary_c=excluded.summary_c, "
-            "summary_bytes=excluded.summary_bytes, flags=excluded.flags, "
-            "remote_publish_state=excluded.remote_publish_state");
+            "summary_bytes=excluded.summary_bytes, flags=excluded.flags");
         require(sqlite::bind(stmt, 1, sql_arg(record.execution_id)));
         require(sqlite::bind(
             stmt, 2, sql_arg(static_cast<std::uint8_t>(record.operation))));
@@ -1350,10 +1299,6 @@ bool upsert_execution_record(const std::filesystem::path& database_path,
         require(sqlite::bind(stmt, 15, sql_arg(record.summary_c)));
         require(sqlite::bind(stmt, 16, sql_arg(record.summary_bytes)));
         require(sqlite::bind(stmt, 17, sql_arg(record.flags)));
-        require(sqlite::bind(
-            stmt,
-            18,
-            sql_arg(static_cast<std::uint8_t>(record.remote_publish_state))));
         require(sqlite::run(stmt));
 
         if (prune_old) {
@@ -1417,70 +1362,6 @@ bool save_accepted_commit_meta(const std::filesystem::path& database_path,
     }
 }
 
-bool save_remote_activity_cache(const std::filesystem::path& database_path,
-                                std::span<const CachedRemoteActivity> entries) {
-    try {
-        auto opened = detail::open_state_database_readwrite(database_path);
-        if (!opened) {
-            return false;
-        }
-        auto transaction = sqlite::begin(opened->get());
-        if (!transaction || !valid_schema(opened->get())) {
-            return false;
-        }
-        std::vector<const CachedRemoteActivity*> sorted;
-        sorted.reserve(entries.size());
-        for (const auto& entry : entries) {
-            if (!entry.event_id.empty()) {
-                sorted.push_back(&entry);
-            }
-        }
-        std::ranges::sort(sorted,
-                          [](const CachedRemoteActivity* left,
-                             const CachedRemoteActivity* right) {
-                              if (left->finished_at != right->finished_at) {
-                                  return left->finished_at > right->finished_at;
-                              }
-                              return left->event_id < right->event_id;
-                          });
-        if (sorted.size() > max_cached_remote_activity) {
-            sorted.resize(max_cached_remote_activity);
-        }
-
-        require(sqlite::execute(opened->get(),
-                                "DELETE FROM remote_activity_cache"));
-        auto insert = prepare_stmt(
-            opened->get(),
-            "INSERT OR REPLACE INTO remote_activity_cache ("
-            "event_id, operation, outcome, machine_id, machine_name, "
-            "started_at, finished_at, duration_ms, metric_primary, "
-            "metric_secondary, metric_bytes, flags, stage, detail, cached_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        for (const auto* entry : sorted) {
-            exec_stmt(insert,
-                      entry->event_id,
-                      entry->operation,
-                      entry->outcome,
-                      entry->machine_id_hex,
-                      entry->machine_name,
-                      entry->started_at,
-                      entry->finished_at,
-                      entry->duration_ms,
-                      entry->metric_primary,
-                      entry->metric_secondary,
-                      entry->metric_bytes,
-                      entry->flags,
-                      entry->stage,
-                      entry->detail,
-                      entry->cached_at);
-        }
-        return protect_wal_sidecars(database_path) &&
-               sqlite::commit(*transaction).has_value();
-    } catch (const std::exception&) {
-        return false;
-    }
-}
-
 namespace {
 
 LocalActivitySnapshot read_local_activity_in_txn(sqlite3* database) {
@@ -1491,7 +1372,7 @@ LocalActivitySnapshot read_local_activity_in_txn(sqlite3* database) {
             "SELECT execution_id, operation, machine_id, machine_name, "
             "started_at, finished_at, duration_ms, status, recovered, "
             "stage, detail, commit_id, summary_a, summary_b, summary_c, "
-            "summary_bytes, flags, remote_publish_state "
+            "summary_bytes, flags "
             "FROM local_executions "
             "ORDER BY COALESCE(finished_at, started_at) DESC, "
             "started_at DESC, rowid DESC");
@@ -1505,16 +1386,12 @@ LocalActivitySnapshot read_local_activity_in_txn(sqlite3* database) {
             const auto sc = sqlite::integer(query, 14);
             const auto sbytes = sqlite::integer(query, 15);
             const auto flags_raw = sqlite::integer(query, 16);
-            const auto pub_raw = sqlite::integer(query, 17);
             if (op_raw < 0 || op_raw > 255 ||
                 !valid_local_operation_kind(
                     static_cast<std::uint8_t>(op_raw)) ||
                 status_raw < 0 || status_raw > 255 ||
                 !valid_local_execution_status(
                     static_cast<std::uint8_t>(status_raw)) ||
-                pub_raw < 0 || pub_raw > 255 ||
-                !valid_remote_publish_state(
-                    static_cast<std::uint8_t>(pub_raw)) ||
                 dur_raw < 0 || sa < 0 || sb < 0 || sc < 0 || sbytes < 0 ||
                 flags_raw < 0 ||
                 flags_raw > std::numeric_limits<std::uint32_t>::max()) {
@@ -1540,7 +1417,6 @@ LocalActivitySnapshot read_local_activity_in_txn(sqlite3* database) {
             rec.summary_c = static_cast<std::uint64_t>(sc);
             rec.summary_bytes = static_cast<std::uint64_t>(sbytes);
             rec.flags = static_cast<std::uint32_t>(flags_raw);
-            rec.remote_publish_state = static_cast<RemotePublishState>(pub_raw);
             snapshot.executions.push_back(std::move(rec));
         }
     }
@@ -1565,47 +1441,6 @@ LocalActivitySnapshot read_local_activity_in_txn(sqlite3* database) {
                     .accepted_at = sqlite::integer(query, 6),
                 };
             }
-        }
-    }
-    {
-        auto query = prepare_stmt(
-            database,
-            "SELECT event_id, operation, outcome, machine_id, "
-            "machine_name, "
-            "started_at, finished_at, duration_ms, metric_primary, "
-            "metric_secondary, metric_bytes, flags, stage, detail, "
-            "cached_at FROM remote_activity_cache "
-            "ORDER BY finished_at DESC, event_id ASC");
-        while (step_stmt(query)) {
-            const auto op_raw = sqlite::integer(query, 1);
-            const auto out_raw = sqlite::integer(query, 2);
-            const auto dur_raw = sqlite::integer(query, 7);
-            const auto mp = sqlite::integer(query, 8);
-            const auto ms = sqlite::integer(query, 9);
-            const auto mb = sqlite::integer(query, 10);
-            const auto flags_raw = sqlite::integer(query, 11);
-            if (op_raw < 0 || op_raw > 255 || out_raw < 0 || out_raw > 255 ||
-                dur_raw < 0 || mp < 0 || ms < 0 || mb < 0 || flags_raw < 0 ||
-                flags_raw > std::numeric_limits<std::uint32_t>::max()) {
-                continue;
-            }
-            snapshot.cached_remote_activities.push_back(CachedRemoteActivity{
-                .event_id = sqlite::text(query, 0),
-                .operation = static_cast<std::uint8_t>(op_raw),
-                .outcome = static_cast<std::uint8_t>(out_raw),
-                .machine_id_hex = sqlite::text(query, 3),
-                .machine_name = sqlite::text(query, 4),
-                .started_at = sqlite::integer(query, 5),
-                .finished_at = sqlite::integer(query, 6),
-                .duration_ms = static_cast<std::uint64_t>(dur_raw),
-                .metric_primary = static_cast<std::uint64_t>(mp),
-                .metric_secondary = static_cast<std::uint64_t>(ms),
-                .metric_bytes = static_cast<std::uint64_t>(mb),
-                .flags = static_cast<std::uint32_t>(flags_raw),
-                .stage = sqlite::text(query, 12),
-                .detail = sqlite::text(query, 13),
-                .cached_at = sqlite::integer(query, 14),
-            });
         }
     }
     return snapshot;

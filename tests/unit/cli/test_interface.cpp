@@ -274,7 +274,7 @@ TEST_F(CliInterfaceTest, ShowOfflineRemoteSummaryAndConfigReflectTraceability) {
     EXPECT_NE(shown.out.find("Last change (HEAD):"), std::string::npos);
     EXPECT_NE(shown.out.find("--full"), std::string::npos);
     EXPECT_EQ(shown.out.find("Accepted state:"), std::string::npos);
-    EXPECT_EQ(shown.out.find("Recent local executions (2):"),
+    EXPECT_EQ(shown.out.find("Recent local executions on this device (2):"),
               std::string::npos);
 
     EXPECT_EQ(shown_full.code, 0) << shown_full.err;
@@ -283,7 +283,7 @@ TEST_F(CliInterfaceTest, ShowOfflineRemoteSummaryAndConfigReflectTraceability) {
     EXPECT_NE(shown_full.out.find("Last complete sync:"), std::string::npos);
     EXPECT_NE(shown_full.out.find("Last local attempt:"), std::string::npos);
     EXPECT_NE(shown_full.out.find("fsck"), std::string::npos);
-    EXPECT_NE(shown_full.out.find("Recent local executions (2):"),
+    EXPECT_NE(shown_full.out.find("Recent local executions on this device (2):"),
               std::string::npos);
 
     const auto heads = run({"kasumi", "remote", "heads", "demo"});
@@ -293,9 +293,8 @@ TEST_F(CliInterfaceTest, ShowOfflineRemoteSummaryAndConfigReflectTraceability) {
     const auto summary_full =
         run({"kasumi", "remote", "summary", "demo", "--full"});
     EXPECT_EQ(summary_full.code, 0) << summary_full.err;
-    EXPECT_NE(summary_full.out.find("Recent operational activity (1):"),
-              std::string::npos);
-    EXPECT_NE(summary_full.out.find("fsck"), std::string::npos);
+    EXPECT_NE(summary_full.out.find("Remote summary"), std::string::npos);
+    EXPECT_EQ(summary_full.out.find("activity"), std::string::npos);
 
     std::istringstream input{"q\n"};
     auto* previous = std::cin.rdbuf(input.rdbuf());

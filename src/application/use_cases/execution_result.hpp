@@ -1,6 +1,5 @@
 #pragma once
 
-#include "history_storage/activity.hpp"
 #include "application/result.hpp"
 #include "state_storage/database.hpp"
 
@@ -26,18 +25,9 @@ struct ExecutionTracking {
     std::uint32_t flags = 0;
 };
 
-struct RemoteExecutionActivity {
-    history_storage::activity::ActivityOperation operation;
-    history_storage::activity::ActivityOutcome outcome;
-    bool publish;
-    std::optional<std::vector<history_storage::activity::LoadedActivity>>
-        retained_cache;
-};
-
 struct ExecutionResult {
     std::expected<Response, Error> response;
     ExecutionTracking tracking;
-    std::optional<RemoteExecutionActivity> remote_activity;
 };
 
 ExecutionResult track_execution(std::expected<Response, Error> response);

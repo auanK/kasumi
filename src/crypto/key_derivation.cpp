@@ -30,8 +30,6 @@ constexpr std::string_view domain(KeyPurpose purpose) noexcept {
             return "kasumi/k2/key/remote-id";
         case KeyPurpose::Pack:
             return "kasumi/k2/key/pack";
-        case KeyPurpose::Activity:
-            return "kasumi/k2/key/activity";
     }
     return {};
 }

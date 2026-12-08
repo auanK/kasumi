@@ -169,7 +169,6 @@ struct GarbageCollectCompleted {
     std::size_t candidate_content_objects = 0;
     std::size_t candidate_commit_variants = 0;
     std::size_t candidate_expired_commits = 0;
-    std::size_t candidate_activities = 0;
     std::size_t deferred_recent_objects = 0;
     std::uint64_t candidate_bytes = 0;
     std::size_t removed_objects = 0;
@@ -280,9 +279,6 @@ struct Response {
     // Payload variant corresponding to operation.
     ResponseData data;
     std::optional<InventoryAuditReport> inventory_audit;
-    // Set when a remote operational activity record could not be published
-    // after the main operation completed.
-    std::optional<std::string> activity_publish_warning;
 };
 
 // Application failure categories.

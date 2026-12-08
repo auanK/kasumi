@@ -886,21 +886,6 @@ to_profile_status(state_storage::LocalExecutionStatus status,
     return PS::Failed;
 }
 
-ProfileRemotePublishState
-to_profile_publish(state_storage::RemotePublishState state) noexcept {
-    using SP = state_storage::RemotePublishState;
-    using PP = ProfileRemotePublishState;
-    switch (state) {
-        case SP::NotApplicable:
-            return PP::NotApplicable;
-        case SP::Published:
-            return PP::Published;
-        case SP::Pending:
-            return PP::Pending;
-    }
-    return PP::NotApplicable;
-}
-
 void populate_profile_activity(
     ProfileActivityReport& report,
     const state_storage::LocalActivitySnapshot& loaded_activity,
@@ -940,8 +925,6 @@ void populate_profile_activity(
             .summary_c = rec.summary_c,
             .summary_bytes = rec.summary_bytes,
             .flags = rec.flags,
-            .remote_publish_state =
-                to_profile_publish(rec.remote_publish_state),
         };
         if (!report.last_attempt) {
             report.last_attempt = item;
@@ -954,28 +937,6 @@ void populate_profile_activity(
             report.last_complete_sync = item;
         }
         report.recent_executions.push_back(std::move(item));
-    }
-
-    report.cached_remote_activities.reserve(
-        loaded_activity.cached_remote_activities.size());
-    for (const auto& entry : loaded_activity.cached_remote_activities) {
-        report.cached_remote_activities.push_back(ProfileCachedRemoteActivity{
-            .event_id = entry.event_id,
-            .operation = entry.operation,
-            .outcome = entry.outcome,
-            .machine_id_hex = entry.machine_id_hex,
-            .machine_name = entry.machine_name,
-            .started_at = entry.started_at,
-            .finished_at = entry.finished_at,
-            .duration_ms = entry.duration_ms,
-            .metric_primary = entry.metric_primary,
-            .metric_secondary = entry.metric_secondary,
-            .metric_bytes = entry.metric_bytes,
-            .flags = entry.flags,
-            .stage = entry.stage,
-            .detail = entry.detail,
-            .cached_at = entry.cached_at,
-        });
     }
 }
 

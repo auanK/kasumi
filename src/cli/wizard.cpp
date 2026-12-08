@@ -145,26 +145,22 @@ format_execution_metrics(const application::ProfileExecutionSummary& e) {
         }
         case K::Fsck:
             if (e.summary_a > 0 || e.summary_bytes > 0) {
-                return format_activity_metrics(
-                    static_cast<std::uint8_t>(
-                        application::RemoteActivityOperation::Fsck),
-                    e.summary_a,
-                    e.summary_b,
-                    e.summary_bytes,
-                    e.flags);
+                return i18n::format(i18n::Key::LabelMetricFsck,
+                                    e.summary_a,
+                                    format_size(e.summary_bytes));
             }
             return {};
         case K::GarbageCollect:
-            if (e.summary_a > 0 || e.summary_b > 0 ||
-                (e.flags & application::remote_activity_flag_analysis_only) !=
-                    0U) {
-                return format_activity_metrics(
-                    static_cast<std::uint8_t>(
-                        application::RemoteActivityOperation::GarbageCollect),
-                    e.summary_a,
-                    e.summary_b,
-                    e.summary_bytes,
-                    e.flags);
+            if ((e.flags & application::profile_execution_flag_analysis_only) !=
+                0U) {
+                return i18n::format(
+                    i18n::Key::LabelMetricGcCandidates,
+                    e.summary_a > 0 ? e.summary_a : e.summary_b);
+            }
+            if (e.summary_a > 0 || e.summary_b > 0) {
+                return i18n::format(i18n::Key::LabelMetricGcRemoved,
+                                    e.summary_b,
+                                    e.summary_a);
             }
             return {};
         case K::Repack:
@@ -208,10 +204,6 @@ format_execution_extra(const application::ProfileExecutionSummary& e,
     if ((e.flags &
          application::profile_execution_flag_audit_failed_after_sync) != 0U) {
         append(i18n::tr(i18n::Key::LabelFlagAuditFailedAfterSync));
-    }
-    if (e.remote_publish_state ==
-        application::ProfileRemotePublishState::Pending) {
-        append(i18n::tr(i18n::Key::LabelFlagRemotePublishPending));
     }
     if (e.operation == application::ProfileOperationKind::Fsck ||
         e.operation == application::ProfileOperationKind::GarbageCollect ||
@@ -351,10 +343,6 @@ void present_profile_activity(std::string_view profile_name,
             0U) {
             i18n::println(i18n::Key::WizardShowAttemptAuditWarning);
         }
-        if (a.remote_publish_state ==
-            application::ProfileRemotePublishState::Pending) {
-            i18n::println(i18n::Key::WizardShowAttemptPendingPublish);
-        }
     } else {
         i18n::println(i18n::Key::WizardShowNoAttempts);
     }
@@ -448,115 +436,6 @@ void present_profile_activity(std::string_view profile_name,
                               sorted.size(),
                               profile_name);
             }
-        }
-    }
-
-    if (!report.cached_remote_activities.empty()) {
-        i18n::println(i18n::Key::WizardShowCachedRemoteHeader, profile_name);
-        std::vector<const application::ProfileCachedRemoteActivity*> sorted;
-        sorted.reserve(report.cached_remote_activities.size());
-        for (const auto& item : report.cached_remote_activities) {
-            sorted.push_back(&item);
-        }
-        std::ranges::sort(sorted, [](const auto* a, const auto* b) {
-            if (a->finished_at != b->finished_at) {
-                return a->finished_at > b->finished_at;
-            }
-            return a->started_at > b->started_at;
-        });
-
-        std::map<std::string, std::set<std::string>> ids_by_name;
-        for (const auto* item : sorted) {
-            if (!item->machine_name.empty() && !item->machine_id_hex.empty()) {
-                ids_by_name[item->machine_name].insert(item->machine_id_hex);
-            }
-        }
-
-        std::vector<const application::ProfileCachedRemoteActivity*> shown;
-        if (full) {
-            shown = sorted;
-        } else {
-            std::set<std::uint8_t> seen_ops;
-            for (const auto* item : sorted) {
-                if (seen_ops.insert(item->operation).second) {
-                    shown.push_back(item);
-                }
-            }
-        }
-        for (const auto* item : shown) {
-            const auto ts =
-                platform::clock::format_local_timestamp(item->finished_at);
-            const auto op = activity_operation_label(item->operation);
-            const auto outcome = activity_outcome_label(item->outcome);
-            const bool collide = ids_by_name.contains(item->machine_name) &&
-                                 ids_by_name.at(item->machine_name).size() > 1;
-            const auto machine = format_machine_label(item->machine_name,
-                                                      item->machine_id_hex,
-                                                      full || collide,
-                                                      full);
-            const auto metrics = format_activity_metrics(item->operation,
-                                                         item->metric_primary,
-                                                         item->metric_secondary,
-                                                         item->metric_bytes,
-                                                         item->flags);
-            const auto flags = format_activity_flags(item->flags);
-            std::string extra;
-            if (!metrics.empty()) {
-                extra += metrics;
-            }
-            if (!flags.empty()) {
-                if (!extra.empty()) {
-                    extra += ", ";
-                }
-                extra += flags;
-            }
-            if (full) {
-                const auto dur = format_duration(
-                    std::chrono::milliseconds(item->duration_ms));
-                const auto cached_note = i18n::format(
-                    i18n::Key::WizardShowCachedAt,
-                    platform::clock::format_local_timestamp(item->cached_at));
-                if (!extra.empty()) {
-                    extra += ", ";
-                }
-                extra += cached_note;
-                std::println("  {} | {:<17} | {} | {} | {} ({})",
-                             ts,
-                             op,
-                             outcome,
-                             dur,
-                             machine,
-                             extra);
-                if (!item->stage.empty() || !item->detail.empty()) {
-                    std::string note;
-                    if (!item->stage.empty()) {
-                        note = sanitize_terminal_text(item->stage);
-                    }
-                    if (!item->detail.empty()) {
-                        if (!note.empty()) {
-                            note += ": ";
-                        }
-                        note += sanitize_terminal_text(item->detail);
-                    }
-                    std::println("    {}", note);
-                }
-            } else {
-                if (extra.empty()) {
-                    std::println(
-                        "  {:<17} {} | {} | {}", op, ts, outcome, machine);
-                } else {
-                    std::println("  {:<17} {} | {} | {} ({})",
-                                 op,
-                                 ts,
-                                 outcome,
-                                 machine,
-                                 extra);
-                }
-            }
-        }
-        if (!full && sorted.size() > shown.size()) {
-            i18n::println(i18n::Key::WizardShowCachedRemoteMoreHint,
-                          sorted.size());
         }
     }
 }

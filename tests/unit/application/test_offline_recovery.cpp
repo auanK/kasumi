@@ -136,7 +136,6 @@ TEST(OfflineRecoveryTest,
     std::filesystem::remove_all(vault_dir / layout.commits_prefix);
     std::filesystem::remove_all(vault_dir / layout.heads_prefix);
     std::filesystem::remove_all(vault_dir / layout.gc_prefix);
-    std::filesystem::remove_all(vault_dir / layout.activity_prefix);
     ASSERT_FALSE(std::filesystem::exists(app_dir));
     ASSERT_FALSE(std::filesystem::exists(vault_dir / layout.commits_prefix));
     ASSERT_FALSE(std::filesystem::exists(vault_dir / layout.heads_prefix));

@@ -4,7 +4,6 @@
 #include "crypto/file_crypto.hpp"
 #include "crypto/key_derivation.hpp"
 #include "crypto/pack.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
@@ -2298,27 +2297,14 @@ TEST(ApplicationInspectionTest,
     };
     const auto published = publish(fixture, *authored);
 
-    // Publish an operational activity record (Fsck Succeeded).
-    const kasumi::application::history_storage::activity::ActivityRecord act{
-        .event_id = "0123456789abcdef0123456789abcdef",
-        .operation = kasumi::application::history_storage::activity::
-            ActivityOperation::Fsck,
-        .outcome = kasumi::application::history_storage::activity::
-            ActivityOutcome::Succeeded,
-        .machine_id = machine_id,
-        .machine_name = "BuilderPC",
-        .started_at = 1700000100,
-        .finished_at = 1700000105,
-        .duration_ms = 5000,
-        .metric_primary = 1,
-    };
-    const auto act_id = kasumi::application::history_storage::activity::publish(
-        fixture.transport,
-        layout,
-        test_key(),
-        act,
-        kasumi::test::workspace_root(fixture.workspace));
-    ASSERT_TRUE(act_id.has_value()) << act_id.error().detail;
+    // Put a stray object under a legacy activity/ path; inspection classifies
+    // it safely as Unknown and RemoteSummary ignores it.
+    const auto stray_act_id =
+        layout.objects_prefix + "activity/0123456789abcdef0123456789abcdef";
+    const auto stray_file =
+        kasumi::test::workspace_path(fixture.workspace, "stray_act");
+    kasumi::test::write_text(stray_file, "stray-activity");
+    ASSERT_TRUE(kasumi::transport::put(fixture.transport, stray_file, stray_act_id));
 
     const auto heads = inspect(workspace, InspectionOperation::RemoteHeads);
     ASSERT_TRUE(heads.has_value()) << heads.error().detail;
@@ -2345,24 +2331,22 @@ TEST(ApplicationInspectionTest,
     ASSERT_TRUE(objects.has_value()) << objects.error().detail;
     const auto& objects_rep =
         std::get<kasumi::application::RemoteObjectsReport>(objects->payload);
-    EXPECT_EQ(objects_rep.unknown_count, 0U);
+    EXPECT_EQ(objects_rep.unknown_count, 1U);
     const auto act_obj =
         std::ranges::find(objects_rep.objects,
-                          *act_id,
+                          stray_act_id,
                           &kasumi::application::RemoteObjectInfo::identifier);
     ASSERT_NE(act_obj, objects_rep.objects.end());
     EXPECT_EQ(act_obj->category,
-              kasumi::application::RemoteObjectCategory::Activity);
-    EXPECT_TRUE(act_obj->structurally_valid);
+              kasumi::application::RemoteObjectCategory::Unknown);
+    EXPECT_FALSE(act_obj->structurally_valid);
 
     const auto summary = inspect(workspace, InspectionOperation::RemoteSummary);
     ASSERT_TRUE(summary.has_value()) << summary.error().detail;
     const auto& summary_rep =
         std::get<kasumi::application::RemoteSummaryReport>(summary->payload);
-    EXPECT_EQ(summary_rep.invalid_activity_count, 0U);
-    ASSERT_EQ(summary_rep.recent_activities.size(), 1U);
-    EXPECT_EQ(summary_rep.recent_activities.front().event_id, act.event_id);
-    EXPECT_EQ(summary_rep.recent_activities.front().machine_name, "BuilderPC");
+    EXPECT_TRUE(summary_rep.history_present);
+    EXPECT_EQ(summary_rep.reachable_commit_count, 1U);
 }
 
 TEST(ApplicationInspectionTest,

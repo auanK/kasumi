@@ -7,7 +7,6 @@ const STAGE_KEY_ALIASES = {
   listing_remote: 'listing',
   authenticating_history: 'authenticating',
   analyzing_reachability: 'analyzing_reachability',
-  loading_activities: 'loading_activities',
   removing_objects: 'removing',
   releasing_barrier: 'releasing_barrier',
   auditing_content: 'auditing_content',
@@ -189,7 +188,6 @@ export function extractJobMetrics(job, t) {
     }
     add('maintenance.candidateContent', value.candidate_content_objects)
     add('maintenance.candidateCommits', value.candidate_expired_commits)
-    add('maintenance.candidateActivities', value.candidate_activities)
     add('maintenance.deferredRecent', value.deferred_recent_objects)
   } else if (op === 'repack') {
     add('maintenance.liveSmallBlobs', value.live_small_blobs)

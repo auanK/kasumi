@@ -267,11 +267,11 @@ TEST(StateStorageDatabaseTest, UnknownAuxiliaryTablesAreIgnoredAndPreserved) {
                   db, "SELECT directory_count FROM directory_lineage_metadata"),
               std::vector<std::string>{"2"});
     EXPECT_EQ(query_text(db, "PRAGMA user_version"),
-              std::vector<std::string>{"2"});
+              std::vector<std::string>{"3"});
 }
 TEST(StateStorageDatabaseTest, FreshDatabaseCreatesInitialSchemaAndEmptyCache) {
     auto [workspace, database_path] = make_db("persistence-schema");
-    EXPECT_EQ(query_text(database_path, "PRAGMA user_version").front(), "2");
+    EXPECT_EQ(query_text(database_path, "PRAGMA user_version").front(), "3");
     EXPECT_TRUE(
         query_text(database_path,
                    "SELECT name FROM sqlite_master WHERE name='file_cache'")
@@ -288,12 +288,11 @@ TEST(StateStorageDatabaseTest, FreshDatabaseCreatesInitialSchemaAndEmptyCache) {
             "SELECT name FROM sqlite_master WHERE name='accepted_commit_meta'")
             .size(),
         1U);
-    EXPECT_EQ(
+    EXPECT_TRUE(
         query_text(
             database_path,
             "SELECT name FROM sqlite_master WHERE name='remote_activity_cache'")
-            .size(),
-        1U);
+            .empty());
     EXPECT_EQ(query_text(database_path,
                          "SELECT name FROM sqlite_master WHERE "
                          "name='pending_materializations'")
@@ -725,7 +724,7 @@ TEST(StateStorageDatabaseTest, ValidationRecoversSchemaFromUncheckpointedWal) {
     auto writer = open_database(database, SQLITE_OPEN_READWRITE);
     ASSERT_EQ(
         sqlite3_exec(
-            writer.get(), "PRAGMA user_version = 2", nullptr, nullptr, nullptr),
+            writer.get(), "PRAGMA user_version = 3", nullptr, nullptr, nullptr),
         SQLITE_OK);
 
     const auto recovered = database.parent_path() / "recovered.sqlite";
@@ -736,7 +735,7 @@ TEST(StateStorageDatabaseTest, ValidationRecoversSchemaFromUncheckpointedWal) {
     ASSERT_TRUE(std::filesystem::copy_file(wal(database), wal(recovered)));
     EXPECT_TRUE(kasumi::state_storage::validate(recovered));
     EXPECT_EQ(query_text(recovered, "PRAGMA user_version"),
-              std::vector<std::string>{"2"});
+              std::vector<std::string>{"3"});
 }
 
 TEST(StateStorageDatabaseTest, RejectsRedirectedDatabaseAndWal) {
@@ -1390,8 +1389,6 @@ TEST(StateStorageDatabaseTest,
     start_rec.finished_at = 1700000010;
     start_rec.duration_ms = 10000;
     start_rec.status = kasumi::state_storage::LocalExecutionStatus::Succeeded;
-    start_rec.remote_publish_state =
-        kasumi::state_storage::RemotePublishState::Published;
     start_rec.summary_a = 42;
     ASSERT_TRUE(kasumi::state_storage::record_execution_finish(db, start_rec));
 
@@ -1424,22 +1421,6 @@ TEST(StateStorageDatabaseTest,
     };
     ASSERT_TRUE(kasumi::state_storage::save_accepted_commit_meta(db, meta));
 
-    const std::vector<kasumi::state_storage::CachedRemoteActivity> cached{
-        kasumi::state_storage::CachedRemoteActivity{
-            .event_id = std::string(32, 'e'),
-            .operation = 1,
-            .outcome = 1,
-            .machine_id_hex = std::string(32, 'b'),
-            .machine_name = "Notebook",
-            .started_at = 1700000400,
-            .finished_at = 1700000410,
-            .duration_ms = 10000,
-            .metric_primary = 9,
-            .cached_at = 1700000600,
-        },
-    };
-    ASSERT_TRUE(kasumi::state_storage::save_remote_activity_cache(db, cached));
-
     const auto loaded = kasumi::state_storage::load_local_activity(db);
     ASSERT_TRUE(loaded.has_value()) << loaded.error();
     EXPECT_EQ(loaded->executions.size(),
@@ -1447,8 +1428,6 @@ TEST(StateStorageDatabaseTest,
     EXPECT_EQ(loaded->executions.front().execution_id, "sync-54");
     ASSERT_TRUE(loaded->accepted_commit.has_value());
     EXPECT_EQ(*loaded->accepted_commit, meta);
-    ASSERT_EQ(loaded->cached_remote_activities.size(), 1U);
-    EXPECT_EQ(loaded->cached_remote_activities.front(), cached.front());
 }
 
 TEST(StateStorageDatabaseTest,

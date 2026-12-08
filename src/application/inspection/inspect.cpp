@@ -1,7 +1,6 @@
 #include "application/inspection/inspect.hpp"
 
 #include "application/concurrency.hpp"
-#include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/history_storage.hpp"
@@ -1505,43 +1504,6 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
         if (!writers) {
             return obs_fail(operation, "failed to observe remote writers");
         }
-        auto activities =
-            history_storage::activity::load_all(context.storage,
-                                                context.layout,
-                                                context.key,
-                                                context.workspace->root);
-        if (!activities) {
-            return obs_fail(operation,
-                            "failed to observe remote operational activity");
-        }
-        std::vector<RemoteActivityInfo> recent;
-        recent.reserve(activities->valid.size());
-        for (const auto& entry : activities->valid) {
-            const auto& rec = entry.record;
-            recent.push_back(RemoteActivityInfo{
-                .event_id = rec.event_id,
-                .operation =
-                    static_cast<RemoteActivityOperation>(rec.operation),
-                .outcome = static_cast<RemoteActivityOutcome>(rec.outcome),
-                .machine_id_hex = encode_machine_id_hex(rec.machine_id),
-                .machine_name = rec.machine_name,
-                .started_at = rec.started_at,
-                .finished_at = rec.finished_at,
-                .duration_ms = rec.duration_ms,
-                .metric_primary = rec.metric_primary,
-                .metric_secondary = rec.metric_secondary,
-                .metric_bytes = rec.metric_bytes,
-                .flags = rec.flags,
-                .stage = rec.stage,
-                .detail = rec.detail,
-            });
-        }
-        std::ranges::sort(recent, [](const auto& left, const auto& right) {
-            if (left.finished_at != right.finished_at) {
-                return left.finished_at > right.finished_at;
-            }
-            return left.event_id < right.event_id;
-        });
         std::optional<RemoteSpaceUsage> usage;
         if (req.include_space_usage) {
             auto inventory =
@@ -1582,8 +1544,6 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
                 .missing_content_count = observed->missing_content_count,
                 .orphan_content_count = observed->orphan_content_count,
                 .active_writer_count = writers->size(),
-                .recent_activities = std::move(recent),
-                .invalid_activity_count = activities->invalid_objects.size(),
                 .space_usage = usage,
             });
     }

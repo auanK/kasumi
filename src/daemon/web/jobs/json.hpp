@@ -132,7 +132,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(GarbageCollectCompleted,
                                                   candidate_content_objects,
                                                   candidate_commit_variants,
                                                   candidate_expired_commits,
-                                                  candidate_activities,
                                                   deferred_recent_objects,
                                                   candidate_bytes,
                                                   removed_objects,
@@ -189,7 +188,6 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
      {Activity::EstablishingBarrier, "establishing_barrier"},
      {Activity::ProbingConsistency, "probing_consistency"},
      {Activity::AnalyzingReachability, "analyzing_reachability"},
-     {Activity::LoadingActivities, "loading_activities"},
      {Activity::ReleasingBarrier, "releasing_barrier"}})
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ActivityProgress,
@@ -220,7 +218,6 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
      {GarbageCollectSubStage::ListingRemote, "listing_remote"},
      {GarbageCollectSubStage::AuthenticatingHistory, "authenticating_history"},
      {GarbageCollectSubStage::AnalyzingReachability, "analyzing_reachability"},
-     {GarbageCollectSubStage::LoadingActivities, "loading_activities"},
      {GarbageCollectSubStage::RemovingObjects, "removing_objects"},
      {GarbageCollectSubStage::ReleasingBarrier, "releasing_barrier"}})
 

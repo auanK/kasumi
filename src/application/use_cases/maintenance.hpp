@@ -1,6 +1,5 @@
 #pragma once
 
-#include "history_storage/activity.hpp"
 #include "application/use_cases/execution_result.hpp"
 
 #include <cstdint>
@@ -8,16 +7,14 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <vector>
 
 namespace kasumi::application::detail {
 
 struct OperationContext;
 
 struct MaintenanceActivity {
-    bool publish_remote = false;
-    history_storage::activity::ActivityOutcome outcome =
-        history_storage::activity::ActivityOutcome::Failed;
+    state_storage::LocalExecutionStatus status =
+        state_storage::LocalExecutionStatus::Failed;
     std::string stage;
     std::string detail;
     std::uint64_t metric_primary = 0;
@@ -29,13 +26,9 @@ struct MaintenanceActivity {
 struct MaintenanceResult {
     std::expected<Response, Error> response;
     MaintenanceActivity activity;
-    // A successful GC replaces the cache, including when it keeps no entries.
-    std::optional<std::vector<history_storage::activity::LoadedActivity>>
-        retained_activity_cache;
 };
 
-ExecutionResult track_maintenance(Operation operation,
-                                  MaintenanceResult result);
+ExecutionResult track_maintenance(MaintenanceResult result);
 
 struct GarbageCollectOptions {
     bool dry_run = false;

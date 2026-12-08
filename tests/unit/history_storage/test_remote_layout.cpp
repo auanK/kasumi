@@ -30,7 +30,6 @@ TEST(RemoteLayoutTest, DeriveLayoutIsDeterministicAndNamespacedUnderK2) {
     EXPECT_EQ(layout1.barriers_prefix, layout2.barriers_prefix);
     EXPECT_EQ(layout1.writers_prefix, layout2.writers_prefix);
     EXPECT_EQ(layout1.probes_prefix, layout2.probes_prefix);
-    EXPECT_EQ(layout1.activity_prefix, layout2.activity_prefix);
 }
 
 TEST(RemoteLayoutTest, DistinctKeysProduceDistinctLayouts) {
@@ -41,7 +40,6 @@ TEST(RemoteLayoutTest, DistinctKeysProduceDistinctLayouts) {
     EXPECT_NE(layout_a.commits_prefix, layout_b.commits_prefix);
     EXPECT_NE(layout_a.heads_prefix, layout_b.heads_prefix);
     EXPECT_NE(layout_a.barriers_prefix, layout_b.barriers_prefix);
-    EXPECT_NE(layout_a.activity_prefix, layout_b.activity_prefix);
 }
 
 TEST(RemoteLayoutTest, PrefixesAreWellFormedAndNestedUnderK2VaultRoot) {
@@ -62,8 +60,6 @@ TEST(RemoteLayoutTest, PrefixesAreWellFormedAndNestedUnderK2VaultRoot) {
     EXPECT_TRUE(layout.writers_prefix.ends_with('/'));
     EXPECT_TRUE(layout.probes_prefix.starts_with(layout.gc_prefix));
     EXPECT_TRUE(layout.probes_prefix.ends_with('/'));
-    EXPECT_TRUE(layout.activity_prefix.starts_with(layout.objects_prefix));
-    EXPECT_TRUE(layout.activity_prefix.ends_with('/'));
 }
 
 TEST(RemoteLayoutTest, WriterAndBarrierIdentifiersRequireK2ShapeAndVaultPrefix) {
@@ -144,7 +140,6 @@ TEST(RemoteLayoutTest, ContentObjectRoundTripAndClassification) {
     EXPECT_TRUE(is_content_object(layout, content));
     EXPECT_FALSE(is_history_object(layout, content));
     EXPECT_FALSE(is_control_object(layout, content));
-    EXPECT_FALSE(is_activity_object(layout, content));
     EXPECT_FALSE(is_unknown_physical_object(layout, content));
 
     const auto barrier_id =
@@ -170,13 +165,8 @@ TEST(RemoteLayoutTest, ContentObjectRoundTripAndClassification) {
     EXPECT_FALSE(is_control_object(layout, head));
     EXPECT_FALSE(is_content_object(layout, head));
 
-    const std::string activity_id =
-        layout.activity_prefix +
-        "00000000001700000100-0123456789abcdef0123456789abcdef";
-    EXPECT_TRUE(is_activity_object(layout, activity_id));
-    EXPECT_FALSE(is_history_object(layout, activity_id));
-    EXPECT_FALSE(is_control_object(layout, activity_id));
-
+    EXPECT_TRUE(is_unknown_physical_object(
+        layout, layout.objects_prefix + "activity/0000/123"));
     EXPECT_TRUE(is_unknown_physical_object(layout, content_hex));
     EXPECT_TRUE(
         is_unknown_physical_object(layout, layout.objects_prefix + "stray"));

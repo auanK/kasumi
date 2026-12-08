@@ -2029,16 +2029,7 @@ int run(int argc, char* argv[]) {
                 details.push_back(platform::path::to_utf8(p));
             }
         }
-        if (res.activity_publish_warning &&
-            !res.activity_publish_warning->empty()) {
-            details.push_back("warning: " + *res.activity_publish_warning);
-        }
-        const std::string_view status =
-            code == 2 ? "PARTIAL"
-                      : ((res.activity_publish_warning &&
-                          !res.activity_publish_warning->empty())
-                             ? "WARN"
-                             : "OK");
+        const std::string_view status = code == 2 ? "PARTIAL" : "OK";
         const auto summary = format_compact_summary(res);
         return log_text_entry({.status = status,
                                .command = request_cmd,

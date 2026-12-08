@@ -43,7 +43,6 @@ Json compact_job_summary(const WebJob& job) {
                                     "candidate_bytes",
                                     "candidate_content_objects",
                                     "candidate_expired_commits",
-                                    "candidate_activities",
                                     "deferred_recent_objects",
                                     "removed_objects",
                                     "removed_bytes",
@@ -331,8 +330,6 @@ void run_job(const WebContext& ctx,
                 report->data);
             if (report->inventory_audit)
                 result["inventory_audit"] = *report->inventory_audit;
-            if (report->activity_publish_warning)
-                result["warning"] = *report->activity_publish_warning;
             state = "completed";
         } else {
             auto& error = report.error();

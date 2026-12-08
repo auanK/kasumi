@@ -773,18 +773,18 @@ class CliProcessTest(unittest.TestCase):
 
         self.assertIn(b"Last complete sync:", shown)
         self.assertIn(b"--full", shown)
-        self.assertNotIn(b"Recent local executions (2):", shown)
+        self.assertNotIn(b"Recent local executions on this device (2):", shown)
         self.assertIn(b"Accepted state:", shown_full)
         self.assertIn(b"Commit origin: sync", shown_full)
         self.assertIn(b"Last complete sync:", shown_full)
         self.assertIn(b"Last local attempt:", shown_full)
         self.assertIn(b"fsck", shown_full)
-        self.assertIn(b"Recent local executions (2):", shown_full)
+        self.assertIn(b"Recent local executions on this device (2):", shown_full)
 
         summary = self.invoke("remote", "summary", "demo")
         summary_full = self.invoke("remote", "summary", "demo", "--full")
-        self.assertIn(b"Recent operational activity (1):", summary)
-        self.assertIn(b"fsck", summary_full)
+        self.assertIn(b"Remote summary", summary)
+        self.assertNotIn(b"activity", summary_full.lower())
 
         listed = self.invoke("config", input=b"q\n")
         self.assertIn(b"Last sync", listed)
@@ -803,7 +803,8 @@ class CliProcessTest(unittest.TestCase):
         self.assertIn(b"Garbage collection dry-run completed: no objects removed.", dry)
 
         summary = self.invoke("remote", "summary", "demo")
-        self.assertIn(b"Recent operational activity: none", summary)
+        self.assertIn(b"Remote summary", summary)
+        self.assertNotIn(b"activity", summary.lower())
 
     def test_quiet_suppresses_operational_stdout_while_keeping_errors(self):
         local, remote = self.root / "local", self.root / "remote"

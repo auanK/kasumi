@@ -72,38 +72,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteCommitsReport,
                                                   logical_head_ids,
                                                   commits)
 
-NLOHMANN_JSON_SERIALIZE_ENUM(
-    RemoteActivityOperation,
-    {{RemoteActivityOperation::Fsck, "fsck"},
-     {RemoteActivityOperation::GarbageCollect, "garbage_collect"},
-     {RemoteActivityOperation::RemoveWriter, "remove_writer"},
-     {RemoteActivityOperation::RemoveBarrier, "remove_barrier"}})
-
-NLOHMANN_JSON_SERIALIZE_ENUM(RemoteActivityOutcome,
-                             {{RemoteActivityOutcome::Succeeded, "succeeded"},
-                              {RemoteActivityOutcome::IssuesFound,
-                               "issues_found"},
-                              {RemoteActivityOutcome::Blocked, "blocked"},
-                              {RemoteActivityOutcome::Cancelled, "cancelled"},
-                              {RemoteActivityOutcome::Failed, "failed"},
-                              {RemoteActivityOutcome::Uncertain, "uncertain"}})
-
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteActivityInfo,
-                                                  event_id,
-                                                  operation,
-                                                  outcome,
-                                                  machine_id_hex,
-                                                  machine_name,
-                                                  started_at,
-                                                  finished_at,
-                                                  duration_ms,
-                                                  metric_primary,
-                                                  metric_secondary,
-                                                  metric_bytes,
-                                                  flags,
-                                                  stage,
-                                                  detail)
-
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteSpaceUsage,
                                                   current_content_bytes,
                                                   retained_content_bytes,
@@ -119,8 +87,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteSummaryReport,
                                                   missing_content_count,
                                                   orphan_content_count,
                                                   active_writer_count,
-                                                  recent_activities,
-                                                  invalid_activity_count,
                                                   space_usage)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteChunkInfo, hash, size)
@@ -181,7 +147,6 @@ NLOHMANN_JSON_SERIALIZE_ENUM(RemoteObjectCategory,
                               {RemoteObjectCategory::Writer, "writer"},
                               {RemoteObjectCategory::Barrier, "barrier"},
                               {RemoteObjectCategory::Protocol, "protocol"},
-                              {RemoteObjectCategory::Activity, "activity"},
                               {RemoteObjectCategory::Unknown, "unknown"}})
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(

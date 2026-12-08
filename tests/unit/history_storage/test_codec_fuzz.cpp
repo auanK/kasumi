@@ -1,4 +1,3 @@
-#include "history_storage/activity.hpp"
 #include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
 #include "history_storage/retention.hpp"
@@ -268,7 +267,6 @@ struct SeedCorpus {
     std::vector<std::uint8_t> head_sealed;
     std::vector<std::uint8_t> transaction;
     std::vector<std::uint8_t> kpak_plaintext;
-    std::vector<std::uint8_t> kact_plaintext;
     std::vector<std::uint8_t> aead_content;
     std::vector<std::uint8_t> aead_pack;
     kasumi::application::history_storage::retention::PhysicalHeadReference
@@ -334,28 +332,6 @@ SeedCorpus build_corpus() {
 
     auto kpak_plain = make_kpak_plaintext_seed();
 
-    const kasumi::application::history_storage::activity::ActivityRecord act{
-        .event_id = std::string(32, 'a'),
-        .operation = kasumi::application::history_storage::activity::
-            ActivityOperation::GarbageCollect,
-        .outcome = kasumi::application::history_storage::activity::
-            ActivityOutcome::Succeeded,
-        .machine_id = {9, 8, 7, 6},
-        .machine_name = "fuzz-node",
-        .started_at = 1'700'000'000LL,
-        .finished_at = 1'700'000'005LL,
-        .duration_ms = 5'000ULL,
-        .metric_primary = 3ULL,
-        .metric_secondary = 1ULL,
-        .metric_bytes = 4'096ULL,
-        .flags =
-            kasumi::application::history_storage::activity::flag_analysis_only,
-        .stage = "analyzing",
-        .detail = "ok",
-    };
-    auto kact_plain =
-        kasumi::application::history_storage::activity::encode(act).value();
-
     const std::string payload = "protocol-k2-seed-payload";
     const std::span<const std::uint8_t> payload_span{
         reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()};
@@ -374,7 +350,6 @@ SeedCorpus build_corpus() {
         .head_sealed = std::move(sealed.bytes),
         .transaction = std::move(transaction),
         .kpak_plaintext = std::move(kpak_plain),
-        .kact_plaintext = std::move(kact_plain),
         .aead_content = std::move(aead_content),
         .aead_pack = std::move(aead_pack),
         .head_ref = std::move(sealed.reference),
@@ -401,9 +376,6 @@ TEST(CodecFuzzTest, SeedCorpusDecodesCleanlyBeforeMutation) {
     EXPECT_TRUE(kasumi::crypto::pack::decode_verified_pack_plaintext(
                     corpus.kpak_plaintext)
                     .has_value());
-    EXPECT_TRUE(kasumi::application::history_storage::activity::decode(
-                    corpus.kact_plaintext)
-                    .has_value());
     EXPECT_TRUE(
         kasumi::crypto::decrypt_bytes(corpus.aead_content,
                                       corpus.key,
@@ -417,14 +389,13 @@ TEST(CodecFuzzTest, SeedCorpusDecodesCleanlyBeforeMutation) {
 
 TEST(CodecFuzzTest, MutatedBinaryCodecsAndEnvelopesDoNotCrash) {
     const auto corpus = build_corpus();
-    const std::array<const std::vector<std::uint8_t>*, 9> seeds{
+    const std::array<const std::vector<std::uint8_t>*, 8> seeds{
         &corpus.kcom_bootstrap,
         &corpus.kcom_manifest,
         &corpus.head_plaintext,
         &corpus.head_sealed,
         &corpus.transaction,
         &corpus.kpak_plaintext,
-        &corpus.kact_plaintext,
         &corpus.aead_content,
         &corpus.aead_pack,
     };
@@ -463,11 +434,6 @@ TEST(CodecFuzzTest, MutatedBinaryCodecsAndEnvelopesDoNotCrash) {
                         std::move(bytes)));
                 break;
             case 6:
-                static_cast<void>(
-                    kasumi::application::history_storage::activity::decode(
-                        bytes));
-                break;
-            case 7:
                 static_cast<void>(kasumi::crypto::decrypt_bytes(
                     bytes, corpus.key, kasumi::crypto::FilePurpose::LooseFile));
                 break;

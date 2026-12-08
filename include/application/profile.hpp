@@ -217,12 +217,13 @@ enum class ProfileExecutionStatus : std::uint8_t {
     Interrupted = 11,
 };
 
-enum class ProfileRemotePublishState : std::uint8_t {
-    NotApplicable = 0,
-    Published = 1,
-    Pending = 2,
-};
-
+inline constexpr std::uint32_t profile_execution_flag_analysis_only = 1U << 0U;
+inline constexpr std::uint32_t profile_execution_flag_barrier_already_absent =
+    1U << 1U;
+inline constexpr std::uint32_t profile_execution_flag_barrier_release_failed =
+    1U << 2U;
+inline constexpr std::uint32_t profile_execution_flag_mutation_uncertain =
+    1U << 3U;
 inline constexpr std::uint32_t profile_execution_flag_audit_failed_after_sync =
     1U << 8;
 inline constexpr std::uint32_t profile_execution_flag_published = 1U << 9;
@@ -246,8 +247,6 @@ struct ProfileExecutionSummary {
     std::uint64_t summary_c = 0;
     std::uint64_t summary_bytes = 0;
     std::uint32_t flags = 0;
-    ProfileRemotePublishState remote_publish_state =
-        ProfileRemotePublishState::NotApplicable;
 };
 
 struct ProfileCommitAuthorship {
@@ -260,31 +259,12 @@ struct ProfileCommitAuthorship {
     std::int64_t accepted_at = 0;
 };
 
-struct ProfileCachedRemoteActivity {
-    std::string event_id;
-    std::uint8_t operation = 0;
-    std::uint8_t outcome = 0;
-    std::string machine_id_hex;
-    std::string machine_name;
-    std::int64_t started_at = 0;
-    std::int64_t finished_at = 0;
-    std::uint64_t duration_ms = 0;
-    std::uint64_t metric_primary = 0;
-    std::uint64_t metric_secondary = 0;
-    std::uint64_t metric_bytes = 0;
-    std::uint32_t flags = 0;
-    std::string stage;
-    std::string detail;
-    std::int64_t cached_at = 0;
-};
-
 struct ProfileActivityReport {
     bool database_present = false;
     std::optional<ProfileCommitAuthorship> accepted_commit;
     std::optional<ProfileExecutionSummary> last_attempt;
     std::optional<ProfileExecutionSummary> last_complete_sync;
     std::vector<ProfileExecutionSummary> recent_executions;
-    std::vector<ProfileCachedRemoteActivity> cached_remote_activities;
 };
 
 struct ProfileLocalSummary {
@@ -293,15 +273,14 @@ struct ProfileLocalSummary {
     ProfileActivityReport activity;
 };
 
-// Inspects local state and offline activity coherently using a single SQLite
-// snapshot without accessing remote storage or modifying state.
+// Inspects local state and offline local execution history coherently using a
+// single SQLite snapshot without accessing remote storage or modifying state.
 ProfileLocalSummary
 inspect_profile_local_summary(const ExecutionEnvironment& environment,
                               std::string_view profile_name);
 
-// Inspects offline local traceability and cached remote activity for a
-// profile without accessing remote storage, initializing SQLite, or
-// creating lock files.
+// Inspects local execution traceability on this device without accessing remote
+// storage, initializing SQLite, or creating lock files.
 ProfileActivityReport
 inspect_profile_activity(const ExecutionEnvironment& environment,
                          std::string_view profile_name);
