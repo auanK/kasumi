@@ -1,55 +1,47 @@
-# Remote Layout and Publication
+# Remote Layout and Publication (Protocol K2)
 
-The production remote layout is derived from the 32-byte vault master key using
-the remote-identifier subkey and namespace-specific domain tags. Truncated
-lowercase hexadecimal components identify history, commits, heads, epochs, GC,
-barrier, writers, and probes. History-family components are eight hexadecimal
-characters; the version component is four hexadecimal characters. The remote
-root also contains 64-hex-character keyed Content IDs (for loose files and individual FastCDC chunks) and keyed Pack IDs (for `KPAK\x01` Micro-Packs). The following is
-structural notation, not literal path names:
+The Protocol K2 remote layout is rooted under `k2/` using 32-byte vault master key derivations with domain-separated BLAKE3 (`IdentifierPurpose::Namespace`, `kasumi/k2/id/namespace`). Lowercase hexadecimal components identify the vault namespace (`<vault-ns>`, 8 hex chars) and sub-protocol version namespace (`<v2-ns>`, 4 hex chars). Content objects (loose files, individual FastCDC chunks, `KANC` v2 FastCDC Anchors, and `KPAK` v2 Micro-Packs) live directly under `k2/<vault-ns>/` with 64-hex-character keyed identifiers.
 
 ```text
 <remote root>/
-  <content-id>
-  <pack-id>
-  <history-ns>/<commits-ns>/<commit-id>_<ciphertext-id>
-  <history-ns>/<heads-ns>/<commit-id>-<ciphertext-id>
-  <history-ns>/<epochs-ns>/<version-ns>/<20-digit-sequence>-<epoch-id>
-  <history-ns>/<gc-ns>/<version-ns>/<barriers-ns>/<token>
-  <history-ns>/<gc-ns>/<version-ns>/<writers-ns>/<token>
-  <history-ns>/<gc-ns>/<version-ns>/<probes-ns>/<token>
-  <activity-ns>/<version-ns>/<20-digit-finished-at>-<event-id>
+  k2/<vault-ns>/
+    <content-or-pack-or-anchor-id>
+    commits/<commit-id>_<ciphertext-id>
+    heads/<head-id>-<ciphertext-tag>
+    gc/<v2-ns>/barriers/<token>
+    gc/<v2-ns>/writers/<token>
+    gc/<v2-ns>/probes/<token>
+    activity/<v2-ns>/<20-digit-finished-at>-<event-id>
 ```
 
-Commit variants, physical markers, Epoch objects, writer/probe objects, activity
-records, Pack IDs, and ordinary Content IDs are extensionless. Commits are published at the flat path `<history-ns>/<commits-ns>/<commit-id>_<ciphertext-id>` so that all commit variants in the namespace can be discovered with a single directory listing, while immutable operational activity records (`KACT` v1, encrypted with Protocol v1 under `FilePurpose::Activity`) live in their own derived namespace `<activity-ns>/<version-ns>/` so they remain bounded (`maximum_activity_object_count = 1024`) independently of the 8,192-identifier history inventory cap, which counts both commit variants and physical HEAD markers. Normal `sync` adds zero extra remote objects or requests for traceability: commit authorship rides inside `KCOM` v1, and download-only or no-op syncs are recorded locally in `db.sqlite`. The active layout is key-derived.
-Unrecognized objects are left untouched.
-For backup requirements, see
-[Best Practices](../best-practices.md).
+Commits, encrypted self-sufficient HEAD objects (`KHED` + `KRET`), writer/barrier/probe control records, activity records, Pack IDs, Anchor IDs, and Content IDs are extensionless. Commits are published at `k2/<vault-ns>/commits/<commit-id>_<ciphertext-id>`, and self-sufficient K2 HEAD objects are published at `k2/<vault-ns>/heads/<head-id>-<ciphertext-tag>` where `<ciphertext-tag>` is the first 16 hex characters of the encrypted HEAD payload digest. Because retention continuity (`KRET`) is embedded inside each authenticated HEAD object, Protocol K2 has **no separate `epochs/` namespace or independent Epoch objects**. Immutable operational activity records (`KACT`, encrypted with Protocol K2 under `FilePurpose::Activity`) live in `k2/<vault-ns>/activity/<v2-ns>/` bounded at `maximum_activity_object_count = 1024`. Normal `sync` adds zero extra remote activity objects: commit authorship rides inside `KCOM` v2, and download-only or no-op syncs are recorded locally in SQLite v2 `db.sqlite`. Unrecognized objects outside `k2/<vault-ns>/` are left untouched (`unknown-objects`). See [Best Practices](../best-practices.md).
 
-## Physical Storage Layout: Loose Objects, Micro-Packs (`KPAK\x01`), and FastCDC Chunks
+## Physical Storage Layout: Loose Objects (`KLOS` v2), Micro-Packs (`KPAK` v2), and FastCDC Anchors (`KANC` v2)
 
-Logical file rows in a `Snapshot` are always identified by their whole-file plaintext BLAKE3 `logical_hash` and `size`. How a logical file is stored physically at the remote root is determined by the commit's canonical `StorageManifest`:
+Logical file rows in a `Snapshot` are always identified by their whole-file plaintext BLAKE3 `logical_hash` and `size`. Every uploaded content payload uses a self-describing encrypted Protocol K2 file envelope (`KASUMI\x02\x00`) whose authenticated `FilePurpose` byte makes loose files, chunks, anchors, and Micro-Packs independently recognizable without needing commits, HEADs, or `db.sqlite`:
 
-1. **Micro-Packed Small Files (`<= 256 KiB`, `KPAK\x01`)**:
-   * Sync considers files up to 256 KiB, excluding `.kasumiignore`. It sorts candidates by hash and targets 4 MiB of member data per pack. Packing starts at two candidates when the transport exposes batch physical hashing, or sixteen otherwise. A bin containing just one candidate stays loose.
-   * Each pack has a deterministic **Pack Hash** (`BLAKE3` over the bytes of `KASUMI_PACK_V1` including the trailing NUL, a little-endian 32-bit member count, and sorted `(32-byte hash, little-endian 32-bit size)` pairs) and is stored at the remote root under its 64-hex-character **Pack ID** (`crypto::pack_identifier`, keyed BLAKE2b under `IdentifierPurpose::Pack`), compressed and encrypted with Protocol v1 under `KeyPurpose::Pack` (`FilePurpose::Pack`).
-   * `StorageManifest.packed_blobs` binds the blob hash and size to the logical pack hash. Readers derive the keyed Pack ID and find the member in the authenticated pack table. Offsets are relative to the start of the payload area. The pack codec supports 65,536 members and the writer bounds aggregate member data at 16 MiB. [Manifest types](../../include/core/history.hpp) · [Pack codec](../../src/crypto/pack.cpp)
-2. **FastCDC Chunked Large Files (`> 8 MiB`)**:
-   * Uploaded files larger than `8 MiB` (`FASTCDC_FILE_THRESHOLD`) are split into content-defined chunks using a normalized 64-bit Gear rolling hash with size-tiered bounds: `256 KiB`–`4 MiB` (`1 MiB` average) up to `64 MiB`, `1 MiB`–`16 MiB` (`4 MiB` average) up to `512 MiB`, and `4 MiB`–`32 MiB` (`16 MiB` average) above `512 MiB`.
-   * Each unique chunk is hashed with BLAKE3 (`chunk_hash`) and stored at the remote root under its 64-hex-character **Content ID** (`crypto::remote_identifier(chunk_hash)`, `IdentifierPurpose::Content`), streamed in `1 MiB` frames with Protocol v1 under `KeyPurpose::Content` (`FilePurpose::Content`).
-   * The commit's `StorageManifest.chunked_files` records `(logical_hash, file_size, chunks[])` where each `ChunkSlice` specifies `(chunk_hash, size)` (`size <= 32 MiB`, summing to `file_size`).
-3. **Loose Content Objects**:
-   * Files absent from `StorageManifest` (such as medium files between `256 KiB` and `8 MiB`, or `.kasumiignore`) are stored directly at `<remote root>/<content-id>` where `<content-id>` is derived from the whole-file `logical_hash`.
+1. **Loose Content Objects (`KLOS` v2, `FilePurpose::LooseFile`)**:
+   * Medium files (`256 KiB < size <= 8 MiB`), `.kasumiignore`, and small singletons that do not meet packing thresholds are stored at `k2/<vault-ns>/<content-id>` where `<content-id>` derives from `logical_hash` (`IdentifierPurpose::Content`, `kasumi/k2/id/content`).
+   * Inside `FilePurpose::LooseFile`, the plaintext carries an authenticated `KLOS` v2 prefix containing an auxiliary recovery filename hint (`aux_filename`), letting offline recovery (`kasumi recovery`) reconstruct original filenames without remote commits while preserving logical-hash content identity and deduplication.
+2. **Micro-Packed Small Files (`<= 256 KiB`, `KPAK` v2, `FilePurpose::Pack`)**:
+   * Sync considers files up to 256 KiB, excluding `.kasumiignore`. It sorts candidates by hash and targets 4 MiB of member data per pack (minimum 2 candidates when batch physical hashing is supported, or 16 otherwise).
+   * Each pack has a canonical **Pack Hash** and is stored at `k2/<vault-ns>/<pack-id>` (`crypto::pack_identifier`, `IdentifierPurpose::Pack`), compressed and encrypted with `KASUMI\x02\x00` under `KeyPurpose::Pack` (`FilePurpose::Pack`).
+   * The `KPAK` v2 member table records each member's 32-byte `logical_hash`, offset, size, and authenticated auxiliary filename hint (`aux_filename`). `StorageManifest.packed_blobs` binds the blob hash, size, and `pack_hash` inside `KCOM` v2 commits. The pack codec supports up to 65,536 members and bounds aggregate member data at 16 MiB. [Manifest types](../../include/core/history.hpp) · [Pack codec](../../src/crypto/pack.cpp)
+3. **FastCDC Anchors and Chunks (`> 8 MiB`, `KANC` v2, `FilePurpose::Anchor` + `FilePurpose::Chunk`)**:
+   * Uploaded files larger than `8 MiB` (`FASTCDC_FILE_THRESHOLD`) are split using deterministic Gear FastCDC with seed `KASUMI_FASTCDC_GEAR_V1` and size-tiered bounds (`256 KiB`–`4 MiB` up to `64 MiB`, `1 MiB`–`16 MiB` up to `512 MiB`, and `4 MiB`–`32 MiB` above `512 MiB`).
+   * One chunk per file is deterministically chosen (`select_anchor_chunk_index`, minimum chunk digest) and embedded together with the full ordered reconstruction recipe (`aux_filename`, `file_hash`, `file_size`, `anchor_index`, `(chunk_hash, size)[]`) inside a self-describing `KANC` v2 Anchor object at `k2/<vault-ns>/<anchor-id>` (`crypto::anchor_identifier`, `FilePurpose::Anchor`).
+   * All remaining distinct chunks are stored at `k2/<vault-ns>/<chunk-content-id>` (`crypto::content_identifier`, `FilePurpose::Chunk`), deduplicated across files. During offline recovery (`kasumi recovery`), `KANC` v2 objects reassemble large chunked files directly from vault storage without commits or local databases.
 
 ## Identities and Visibility
 
-A **Commit ID** is a keyed identifier of canonical Commit bytes (`KCOM` v1): the complete Snapshot, sorted parents, height, timestamp, commit authorship (`origin`, `machine_id`, `machine_name`), and canonical `StorageManifest`. A **Ciphertext ID** is BLAKE3 of one encrypted Commit payload. Random encryption nonces permit several physical ciphertext variants for one logical Commit ID. `HeadReference` binds both IDs. A physical HEAD marker names that reference and records publication; a **logical head** is a marked Commit that is not an ancestor of another marked Commit. Old ancestral markers can coexist until pruning. Content IDs and Pack IDs derive from plaintext logical BLAKE3 hashes and Pack Hashes under the vault key, enabling deduplication inside a vault without exposing raw hashes as object names. See [History and Concurrency](history-and-concurrency.md) and [Security](../security.md).
+A **Commit ID** is a keyed BLAKE3 identifier of canonical Commit bytes (`KCOM` v2): the vault's immutable `history_root`, complete Snapshot, sorted parents, height, timestamp, commit authorship (`origin`, `machine_id`, `machine_name`), and canonical `StorageManifest`. A **Ciphertext ID** is BLAKE3 of one encrypted Commit payload. Random encryption nonces permit several physical ciphertext variants for one logical Commit ID. A physical K2 **HEAD** object (`KHED` + `KRET`, encrypted under `FilePurpose::Head` with `IdentifierPurpose::Head`) atomically binds `commit_id`, `ciphertext_id`, `history_root`, retention policy, `previous_steps[]`, and frontier `anchors[]`; a **logical head** is a marked Commit that is not an ancestor of another marked Commit. Old ancestral HEADs can coexist until pruned after publication.
 
-Remote storage still sees object count, byte sizes, access timing, deduplication, opaque IDs, Commit/Ciphertext relationships, and the clear decimal Epoch sequence in its object name. Derived namespace components hide literal protocol labels from a storage listing but are short and do not hide the structural pattern. Commit payloads contain encrypted paths, metadata, parents, and trees. Provider metadata and transport behavior remain outside Kasumi's encrypted payload boundary.
+Remote storage still sees object count, byte sizes, access timing, deduplication, opaque IDs, `<commit-id>_<ciphertext-id>` and `<head-id>-<ciphertext-tag>` object names, writer/barrier/probe objects, and the `k2/<vault-ns>/...` hierarchy. Canonical paths, directory trees, file timestamps, `history_root`, retention sequences, and auxiliary filenames stay encrypted inside AEAD payloads.
 
 ## Publication Order
 
-The client confirms required encrypted content first. It prepares a canonical Commit for the validated publication tree and observed logical heads (or a parentless genesis Commit), uploads or reuses an authenticated variant, and checks its remote physical representation before publishing a HEAD marker. A backend SHA-256 **physical hash** can be used for this transport check; when unsupported, Kasumi downloads and validates the object. The provider-supplied hash is not an independent cryptographic attestation against a malicious provider; later history loading authenticates the protected Commit. Only after the Commit check does it publish and verify the marker. Bootstrap publishes an authenticated genesis Epoch under single-initializer admission. Ordinary Sync retains `DeferMultiWriter` on established vaults and validates any confirmed successor against its local checkpoint, while maintenance [`kasumi gc`](garbage-collection.md) advances pruning Epochs under cooperative maintenance exclusion and durable `.pending-gc-epoch` recovery. SQLite `StoredState` advances after the remote publication checks, then observed ancestral markers are pruned and the transaction journal is cleared. A concurrent client can publish another immutable branch while this happens; later reconciliation resolves both heads. Ambiguous visibility or failed verification stops or enters [recovery](transactions-and-recovery.md), rather than treating a PUT response alone as acceptance.
+The client confirms required encrypted content first (`LooseFile`, `KPAK` v2 packs, `KANC` v2 anchors + `Chunk`s). It prepares a canonical `KCOM` v2 Commit for the validated tree, observed logical heads, and immutable `history_root`, uploads or reuses an authenticated ciphertext variant, and checks its remote physical representation (`verify_commit_object` using physical hash or verified readback fallback). Only after Commit verification does it compute and seal the self-sufficient K2 HEAD (`KHED` + `KRET`) via `publish_commit` / `publish_head_scoped` and verify the HEAD object on storage.
 
-Content, Commit, and marker publication can use verified reuse and scoped inventory fast paths; these avoid redundant transfers without changing the identity or validation requirements. Once authenticated Epoch anchors advance, older superseded Commit variants behind the Epoch frontier become eligible for garbage collection after passing dual-clock (`Commit.created_at` and remote `ModTime`) grace checks, while Epoch objects and active controls remain protected. The [Transport](transport.md) page owns backend capabilities and fallbacks.
+At bootstrap, ordinary Sync creates the genesis Commit (`history_root` initialized from bootstrap inputs) and genesis HEAD (`sequence = 0`). On established vaults, Sync preserves existing retention prefixes (`DeferMultiWriter`) and adopts valid retention advancement published by `kasumi gc`. SQLite `StoredState` advances (`commit_id`, `ciphertext_id`, `history_root`, `head_object_id`, `retention_id`, `retention_sequence`) only after remote publication checks pass, then obsolete ancestral HEADs are pruned and the transaction journal is cleared. Ambiguous visibility or failed verification stops or enters [recovery](transactions-and-recovery.md).
+
+Content, Commit, and HEAD publication reuse verified objects and scoped inventories when permitted without skipping cryptographic validation on download. Once `kasumi gc` advances retention inside newly published HEADs, older superseded Commit variants strictly behind the frontier anchors qualify for physical deletion after dual-clock (`Commit.created_at` and remote `ModTime`) grace checks. The [Transport](transport.md) page documents backend capabilities and fallbacks.

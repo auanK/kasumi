@@ -6,21 +6,22 @@ Remote history records publications as immutable commits. Each commit records ca
 
 A `Commit` contains:
 
+* `history_root`: Permanent immutable vault history identifier bound into `KCOM` v2 and checked across every commit and K2 HEAD in the vault.
 * `tree`: Canonical Merkle Snapshot of the entire synchronized directory.
 * `parents`: Sorted, unique canonical commit IDs.
 * `height`: Maximum height of parents + 1.
 * `created_at`: Unix creation timestamp included in the authenticated commit payload.
-* `authorship`: Authenticated commit provenance recording origin (`sync`, `repack`, `resolve-missing`, or `unknown`), persistent `machine_id` (16 bytes), and `machine_name` captured at commit creation, serialized as part of `KCOM` v1.
-* `storage_manifest`: Canonical `StorageManifest` mapping packed logical file hashes to logical pack hashes and member sizes (`packed_blobs`) and FastCDC-chunked logical file hashes to ordered chunk lists (`chunked_files`), serialized as part of `KCOM` v1. Every manifest entry is validated against the commit's live Snapshot file rows (`size` consistency, canonical sorting, disjointness between packed and chunked entries, and slice bounds). When resolving multiple concurrent heads, `resolve` deterministically merges and filters the heads' `StorageManifest` entries against the resolved Snapshot (`filter_and_merge_storage_manifests`).
+* `authorship`: Authenticated commit provenance recording origin (`sync`, `repack`, `resolve-missing`, or `unknown`), persistent `machine_id` (16 bytes), and `machine_name` captured at commit creation, serialized as part of `KCOM` v2.
+* `storage_manifest`: Canonical `StorageManifest` mapping packed logical file hashes to logical pack hashes and member sizes (`packed_blobs`) and FastCDC-chunked logical file hashes to ordered chunk lists (`chunked_files`), serialized as part of `KCOM` v2. Every manifest entry is validated against the commit's live Snapshot file rows (`size` consistency, canonical sorting, disjointness between packed and chunked entries, and slice bounds). When resolving multiple concurrent heads, `resolve` deterministically merges and filters the heads' `StorageManifest` entries against the resolved Snapshot (`filter_and_merge_storage_manifests`).
 
-The genesis commit, `C0`, has zero parents and height 0. Subsequent commits reference their ancestor publication(s).
+The genesis commit, `C0`, has zero parents and height 0. Subsequent commits reference their ancestor publication(s) and must preserve the same `history_root`.
 
-## Physical HEAD Markers vs. Logical Heads
+## Physical K2 HEAD Objects vs. Logical Heads
 
-* A **Physical HEAD marker** is a remote protocol object in the key-derived heads namespace binding a Commit ID to a specific Ciphertext ID. It signals that this encrypted Commit variant has been published.
+* A **Physical K2 HEAD object** (`k2/<vault-ns>/heads/<head-id>-<ct16>`) is an authenticated `FilePurpose::Head` object containing `KHED` + `KRET`. It atomically binds a `Commit ID` + `Ciphertext ID`, `history_root`, and the authenticated retention continuity state.
 * A **Logical head** is a marked Commit in the DAG that is not an ancestor of any other marked Commit.
 
-Ancestral physical markers may temporarily linger during pruning windows. For example, markers for `C0`, `CA`, and `CB` might coexist physically even though `C0` is already an ancestor of the other two. In this scenario, `C0` is an ancestral physical marker, while the active logical heads are `{CA, CB}`.
+Ancestral physical HEAD objects may temporarily linger during pruning windows. For example, HEADs for `C0`, `CA`, and `CB` might coexist physically even though `C0` is already an ancestor of the other two. In this scenario, `C0` is an ancestral HEAD, while the active logical heads are `{CA, CB}`.
 
 ## Linear vs. Concurrent History
 
@@ -54,15 +55,10 @@ The client's accepted Commit can supply a `cached_anchor`: its already accepted
 Snapshot and height bound history loading without rereading that tree's entire
 ancestry. Scoped observation limits remote discovery to the HEADs and ancestry
 needed for the current view; it still authenticates newly loaded history.
-On backends with native batch GET support, scoped HEAD discovery overlaps the
-Epoch listing and authenticated read. All reads finish before using their
-results, including on failure or cancellation; other backends remain sequential.
-An unchanged Epoch is still downloaded and authenticated on each observation.
-An unchanged accepted Epoch permits considering the shortcut. A changed Epoch
-uses its authenticated retention frontier instead.
+On backends with native batch GET support, scoped HEAD discovery reads and authenticates physical K2 HEAD objects (`KHED` + `KRET`) concurrently. All reads finish before using their results, including on failure or cancellation; other backends remain sequential. An unchanged consensus retention prefix permits considering the `cached_anchor` shortcut; an advanced retention frontier uses the consensus authenticated anchors instead.
 
 The cached anchor is usable only when the loaded graph proves linkage back to
-that anchor for every loaded branch. Seeing the anchor's own physical marker is
+that anchor for every loaded branch. Seeing the anchor's own physical HEAD is
 insufficient. If A and B publish sibling commits from P, A's cached commit is not
 an ancestor of B's commit. Truncating at A would hide the common ancestry needed
 to resolve the siblings. When linkage cannot be established, loading retries
@@ -75,7 +71,7 @@ The authenticated branches are then resolved by the merge-base rules below.
 This history frontier is distinct from the file-hash cache and cannot bypass
 ancestry validation. Within a command, stabilization reobservation can reuse the
 previously authenticated `Commit ID -> Ciphertext ID` variant addresses when the
-observed HEAD marker set and Epoch are unchanged, rereading and re-authenticating
+observed HEAD object set and consensus retention are unchanged, rereading and re-authenticating
 the physical objects in bounded batches without per-ancestor prefix listings.
 
 ### Selecting the merge base
@@ -139,18 +135,16 @@ When a file has been modified both locally and remotely relative to the reconcil
 
 When one branch deletes a file while another modifies it, the non-absent modified content is retained.
 
-## Epochs & Retention Horizons
+## HEAD-Embedded Retention Horizons (`KRET`)
 
-As history accumulates, an authenticated **Epoch** establishes a pruning horizon for the active DAG:
+As history accumulates, authenticated **retention continuity (`KRET`)** carried inside every K2 HEAD establishes a pruning horizon without separate Epoch objects:
 
 | Field | Description |
 |---|---|
-| `vault_id` | Stable unique identifier of the shared vault |
-| `sequence` | Monotonic position in the Epoch chain |
-| `issued_at` | Authenticated issuance timestamp |
-| `policy` | Minimum retention depth and retention age parameters |
-| `anchors` | Set of retained boundary commits |
-| `previous_epoch_id` | Identifier linking the Epoch to its predecessor |
+| `history_root` | Immutable permanent identity of the shared vault history |
+| `policy` | Minimum retention depth and minimum retention age parameters |
+| `previous_steps` | Ordered continuity chain of `(policy, anchor_commitment)` commitments verified via keyed BLAKE3 (`IdentifierPurpose::RetentionState`) |
+| `current_frontier` | Set of retained boundary anchor commits (`commit_id`, `height`) committed via `IdentifierPurpose::RetentionAnchor` |
 
 ### Default Retention Policy
 ```text
@@ -163,14 +157,16 @@ A Commit reaches the pruning boundary only when **both** minimum retained depth 
 * **Depth in a multi-head DAG**: `shortest_depth` is computed via breadth-first search (in parent edges) starting at distance `0` from all current logical heads and all validly marked commits. Only commits with `shortest_depth >= min_history_depth` qualify.
 * **Age since supersession (not file `mtime`)**: A commit's age runs from when it was superseded (`superseded_at = max(child.created_at)` across its direct children in the observed DAG), compared against the trusted reference clock `min(local_now, barrier_remote_now)` (or `min(local_now, newest_reachable_head_created_at)` during `--min-age 0` runs without backend metadata). Filesystem `mtime` inside `Snapshot` never triggers commit expiration, so an unchanged file created years ago that remains present in the live snapshot stays protected forever; conversely, an old commit replaced minutes ago remains protected for `min_history_age_hours` from the replacement commit's timestamp.
 * **Merge-base and branch protection**: When multiple unreconciled logical heads exist, the planner computes their common merge-base closure (`merge_closure`) and protects every commit needed to reconcile those branches, along with marked commits and the collector's locally accepted base commit (`protected_commit_ids`). Every surviving unmerged branch tip stays at depth `0` with all objects needed to reconstruct its snapshot intact.
-* **Distinct from GC physical grace**: Version retention age (`min_history_age_hours` in the Epoch policy) governs when superseded commits lose retention protection; GC's physical deletion grace (`--min-age`, defaulting to `min_history_age_hours`) separately defers physical removal of orphaned objects, redundant variants, and expired commits from storage.
+* **Distinct from GC physical grace**: Version retention age (`min_history_age_hours` in the `KRET` policy) governs when superseded commits lose retention protection; GC's physical deletion grace (`--min-age`, defaulting to `min_history_age_hours`) separately defers physical removal of orphaned objects, redundant variants, and expired commits from storage.
 
-An authenticated Epoch records boundary anchors (`anchors`, preserving existing anchors where needed) and links to its predecessor; the genesis Epoch establishes `vault_id`. The local accepted Epoch ID and sequence act as a continuity checkpoint. Clients reject sequence regression, same-sequence replacement, or ancestry that does not reach their trusted checkpoint. A newly enrolled client can authenticate the presented chain to genesis but cannot detect a newer valid Epoch it has never observed. Anchors retain the validation frontier; older unreachable Commits strictly behind the Epoch frontier (and orphaned Commits) can qualify for physical deletion by [GC](garbage-collection.md) after passing **both** `Commit.created_at` and remote object `ModTime` grace checks, while Epoch objects themselves stay strictly protected. When an offline device returns with an accepted local base commit strictly behind an advanced Epoch (`epoch_advanced` and `local_generation < anchor.height`), Sync preserves its `expired_base_tree` read-only to fast-forward untouched files (`Download`), preserves local edits via explicit conflict handling, and never emits `DeleteLocal` or `DeleteRemote` from the expired base alone; missing bases not preceded by a qualifying Epoch advance still fail closed with `StorageHistoryRegression`. [Remote Layout](remote-layout.md) owns physical Epoch paths and [Security](../security.md) owns the trust boundary.
+When loading remote HEADs (`select_retention_consensus`), clients verify that every HEAD shares the vault's `history_root` and that shorter `KRET` chains are exact prefixes (`is_compatible_prefix`) of longer chains, selecting the unique longest chain. If two heads carry divergent steps at the same index or differing `history_root`s, observation fails closed with `Conflict`.
+
+The local SQLite checkpoint `(history_root, head_object_id, retention_id, retention_sequence)` prevents silent rollback or vault cross-contamination (`matches_checkpoint`). Older unreachable Commits strictly behind the consensus retention frontier (and orphaned Commits) can qualify for physical deletion by [GC](garbage-collection.md) after passing **both** `Commit.created_at` and remote object `ModTime` grace checks. When an offline device returns with an accepted local base commit strictly behind an advanced consensus retention frontier (`retention_advanced` and `local_generation < anchor.height`), Sync preserves its `expired_base_tree` read-only to fast-forward untouched files (`Download`), preserves local edits via explicit conflict handling, and never emits `DeleteLocal` or `DeleteRemote` from the expired base alone; missing bases not preceded by a qualifying retention advancement fail closed with `StorageHistoryRegression`. [Remote Layout](remote-layout.md) owns physical paths and [Security](../security.md) owns the trust boundary.
 
 ### Multi-Writer Retention & Cooperative Maintenance Advancement
 
-Remote storage backends do not provide a cross-client atomic Compare-And-Swap on Epoch sequence slots, and `Epoch` identifiers include issuance timestamps (`issued_at`). If two independent writers observe Epoch `N` concurrently and both attempt to advance the retention frontier to `N+1`, they can publish two distinct authenticated objects at sequence `N+1`, causing subsequent `load_latest` / `load_chain` / GC scans to fail closed with `Conflict`.
+If two independent writers concurrently attempted to advance the retention frontier sequence inside their newly published HEADs with different anchors, `select_retention_consensus` would detect divergent prefixes at the new step and fail closed with `Conflict`.
 
 To preserve concurrent multi-writer synchronization without losing history expiration:
-* **Ordinary Sync keeps `DeferMultiWriter`**: Multi-writer `sync` initializes genesis Epoch `0` on empty vaults and validates/adopts observed Epoch contracts, but never publishes `N+1` pruning Epochs during normal synchronization. Concurrent writers can safely publish independent branches and merge commits without competing on Epoch slots.
-* **Maintenance `kasumi gc` advances the Epoch**: Concentrating pruning Epoch advancement in [`kasumi gc`](garbage-collection.md) places successor computation and publication under the cooperative maintenance barrier, provider-visibility probe, pre-publish `epochs/` and `heads/` inventory revalidation, durable `.pending-gc-epoch` crash recovery, and post-publish verification + mandatory second full observation before any object deletion. If two collectors start from Epoch `N` or a writer publishes a new branch during maintenance, pre-publish revalidation or post-publish `load_latest` verification fails closed with zero candidate deletions. Regular `kasumi gc` runs keep the reachable DAG compact well within the 4,096-commit traversal limit.
+* **Ordinary Sync keeps `RetentionAdvancementPolicy::DeferMultiWriter`**: Multi-writer `sync` initializes genesis HEAD retention (`sequence = 0`) at bootstrap and validates/adopts consensus `KRET` state observed on remote HEADs, but never advances retention depth during normal synchronization. Concurrent writers can safely publish independent branches and merge commits without competing on retention steps.
+* **Maintenance `kasumi gc` advances retention**: Concentrating retention frontier advancement inside [`kasumi gc`](garbage-collection.md) runs advancement computation under the cooperative maintenance barrier, provider-visibility probe, and pre-publish `heads/` revalidation before publishing a K2 HEAD carrying the next `KRET` step (`sequence + 1`) and executing a second full observation before any deletion. Regular `kasumi gc` runs keep the reachable DAG compact well within the 4,096-commit traversal limit.

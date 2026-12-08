@@ -20,7 +20,7 @@ Symptom-oriented diagnosis and safe recovery steps for Kasumi. Remediations prio
   - [Conflicts and Preserved Conflict Files](#conflicts-and-preserved-conflict-files)
   - [Multiple Logical Heads](#multiple-logical-heads)
   - [History Regression or Inconsistent Remote History](#history-regression-or-inconsistent-remote-history)
-  - [Epoch Chain Conflict](#epoch-chain-conflict)
+  - [Retention Chain Conflict](#retention-chain-conflict)
 - **GC, Repack & Performance**
   - [Repack completed or old files were deleted, but GC reports little or no space to reclaim](#repack-completed-or-old-files-were-deleted-but-gc-reports-little-or-no-space-to-reclaim)
   - [GC Partial Failures and Uncertain Deletions](#gc-partial-failures-and-uncertain-deletions)
@@ -264,7 +264,7 @@ Multiple machines synchronized and published changes concurrently without synchr
 ## History Regression or Inconsistent Remote History
 
 ### Symptom
-Synchronization fails with a history continuity diagnostic. For example, the error detail can say `local base commit is not reachable from storage`; other history or Epoch failures have different details.
+Synchronization fails with a history continuity diagnostic. For example, the error detail can say `local base commit is not reachable from storage`; other history or retention continuity failures have different details.
 
 ### Likely Meaning
 The observed remote history is inconsistent with the client's locally accepted state. This typically happens if:
@@ -273,46 +273,42 @@ The observed remote history is inconsistent with the client's locally accepted s
 * Storage backend replication or caching returned stale data.
 
 ### Safe Next Steps
-1. Run diagnostic commands to inspect remote history and Epoch state:
+1. Run diagnostic commands to inspect remote history and retention state:
    ```bash
    kasumi remote health <profile>
-   kasumi remote epochs <profile>
+   kasumi remote retention <profile>
    kasumi remote heads <profile>
    ```
 2. Verify backend storage consistency. If using cloud storage, ensure caching layers or eventual consistency delays have settled.
 3. If remote storage was rolled back from an external backup, consult the project documentation for recovery procedures. Do not attempt to force synchronization or delete local SQLite state without understanding the cause.
 
 ### Related Documentation
-* [Epochs & Retention Horizons](architecture/history-and-concurrency.md#epochs--retention-horizons)
-* [Remote History Inspection](architecture/remote-history-inspection.md)
+* [HEAD-Embedded Retention Horizons (`KRET`)](architecture/history-and-concurrency.md#head-embedded-retention-horizons-kret)
+* [Remote History & Retention Inspection](architecture/remote-history-inspection.md)
 
 ---
 
 ## First Sync stopped while initializing a shared destination
 
-If two devices start against an empty destination, both may back off. Let one initializer finish and accept its first HEAD and Epoch in SQLite before starting the other. After a crash, keep the initializing profile and its journal and rerun Sync there. A visible HEAD alone can be an intermediate bootstrap state. An abandoned writer can also block admission. Inspect `kasumi remote writers <profile>` and verify that its owner has stopped before using marker removal. [Bootstrap and recovery](architecture/vault-protocol.md#protocol-transitions)
+If two devices start against an empty destination, both may back off. Let one initializer finish and accept its first Commit and K2 HEAD in SQLite before starting the other. After a crash, keep the initializing profile and its journal and rerun Sync there. An abandoned writer can also block admission. Inspect `kasumi remote writers <profile>` and verify that its owner has stopped before using marker removal. [Bootstrap and recovery](architecture/vault-protocol.md#protocol-transitions)
 
 ## Repack completed or old files were deleted, but GC reports little or no space to reclaim
 
-With the default policy, a historical commit only expires once **both** conditions hold: it is at least **5 generations** (`min_history_depth`) behind every logical head or marked commit **and** at least **6 hours** (`min_history_age_hours`) have passed since its child commit superseded it (independent of filesystem `mtime`, and separate from GC's physical `--min-age` deletion grace). Additionally, unmerged remote branches protect their common merge-base closure, and shared chunks or Micro-Pack members referenced by any still-retained commit keep the whole physical pack/chunk protected. Ordinary Sync keeps the existing Epoch, while running `kasumi gc <profile>` (not `--dry-run`) advances the Epoch whenever commits pass both thresholds; note that a run that just confirmed Epoch `N+1` with freshly created remote objects may defer physical removal into `deferred_recent_objects` until the physical grace window elapses (unless run with `--min-age 0` while all Sync clients are stopped). Inspect `kasumi remote epochs <profile>`, `kasumi remote heads <profile>`, and `kasumi gc <profile> --dry-run`. A collector that cannot observe its accepted commit or exact Epoch stops before classifying candidates; preserve that checkpoint while investigating provider visibility. [Repack](architecture/repack.md) · [GC planning](architecture/garbage-collection.md#global-deletion-plan)
+With the default policy, a historical commit only expires once **both** conditions hold: it is at least **5 generations** (`min_history_depth`) behind every logical head or valid HEAD **and** at least **6 hours** (`min_history_age_hours`) have passed since its child commit superseded it (independent of filesystem `mtime`, and separate from GC's physical `--min-age` deletion grace). Additionally, unmerged remote branches protect their common merge-base closure, and shared chunks or Micro-Pack members referenced by any still-retained commit keep the whole physical pack/chunk/anchor protected. Ordinary Sync keeps existing retention continuity (`DeferMultiWriter`), while running `kasumi gc <profile>` (not `--dry-run`) advances HEAD-embedded retention whenever commits pass both thresholds; note that a run that just confirmed retention `N+1` with freshly created remote objects may defer physical removal into `deferred_recent_objects` until the physical grace window elapses (unless run with `--min-age 0` while all Sync clients are stopped). Inspect `kasumi remote retention <profile>`, `kasumi remote heads <profile>`, and `kasumi gc <profile> --dry-run`. A collector that cannot observe its accepted commit or matching `history_root`/`retention_id` stops before classifying candidates; preserve that checkpoint while investigating provider visibility. [Repack](architecture/repack.md) · [GC planning](architecture/garbage-collection.md#global-deletion-plan)
 
 ---
 
-## Epoch Chain Conflict
+## Retention Chain Conflict
 
 ### Symptom
-Synchronization, history inspection, or garbage collection fails closed with:
-```text
-epoch sequence <N> has multiple identifiers
-```
-or `epoch sequence has conflict`.
+Synchronization, history inspection, or garbage collection fails closed with a retention conflict or `history_root` mismatch across remote K2 HEAD objects.
 
 ### Likely Meaning
-Two authenticated Epoch objects were published for the same sequence `N`. Because Kasumi fails closed on duplicate Epoch sequences, normal history loading and GC refuse to arbitrarily pick one branch (such as lowest ID or newest timestamp), which could invalidate another device's accepted checkpoint.
+Two authenticated K2 HEAD objects contain divergent `KRET` continuity prefixes at the same sequence step `N`, or belong to mismatched `history_root`s. Because Kasumi fails closed on conflicting retention sequences, normal history loading and GC refuse to arbitrarily pick one branch, which could invalidate another device's accepted checkpoint.
 
 ### Safe Next Steps
-1. **Do not delete any remote Epoch objects blindly and do not run destructive maintenance.** Preserve a full backup of both the remote `epochs/` namespace and commits/content before any recovery action.
-2. **Inspect every participating device's local checkpoint** (`db.sqlite` and the profile's diagnostics) and inspect remote objects so you know which Epoch ID(s) (`E_a` vs. `E_b`) clients have already persisted and which branch anchors each Epoch protects. Individual candidate Epochs can be authenticated by exact ID (`epoch::load_by_id`), whereas picking the lower ID or latest timestamp silently can strand another device.
+1. **Do not delete any remote HEAD objects blindly and do not run destructive maintenance.** Preserve a full backup of both `k2/<ns8>/heads/`, `commits/`, and content objects before any recovery action.
+2. **Inspect every participating device's local checkpoint** (`db.sqlite` and `kasumi show <profile> --full`) and inspect `kasumi remote heads <profile>` to see which HEADs and `history_root`/`retention_id` checkpoints clients hold before reconciling. (If history cannot be reconciled cleanly, use `kasumi recovery <source> <dst>` to extract all self-describing content files offline and initialize a fresh vault.)
 
 ### Related Documentation
 * [Multi-Writer Retention & Cooperative Maintenance Advancement](architecture/history-and-concurrency.md#multi-writer-retention--cooperative-maintenance-advancement)

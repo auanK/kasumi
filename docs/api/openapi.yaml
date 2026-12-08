@@ -1396,7 +1396,45 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
-  /v1/remote/{profile}/epochs:
+  /v1/recovery:
+    post:
+      operationId: recoverOfflineVault
+      tags: [Remote explorer]
+      summary: Run independent K2 offline vault recovery without configured profiles
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, dst]
+              properties:
+                source: {type: string, minLength: 1}
+                dst: {type: string, minLength: 1}
+                dry_run: {type: boolean, default: true}
+                async: {type: boolean, default: false}
+                rclone_config: {type: string}
+                bandwidth_limit: {type: string}
+                master_key_hex: {type: string}
+                password: {type: string}
+                salt_password: {type: string}
+      responses:
+        '200':
+          description: Completed offline recovery report (sync mode or dry-run).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OfflineRecoveryReport'}
+        '202':
+          description: Queued background offline recovery job (`async: true`, `dry_run: false`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/remote/{profile}/retention:
     parameters:
     - name: profile
       in: path
@@ -1404,15 +1442,15 @@ paths:
       description: Profile name.
       schema: {type: string, pattern: '^[A-Za-z0-9_-]+$'}
     get:
-      operationId: listRemoteEpochs
+      operationId: getRemoteRetention
       tags: [Remote explorer]
-      summary: List authenticated retention epochs
+      summary: Read consensus retention state embedded in authenticated remote K2 HEADs
       responses:
         '200':
           description: Success.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/RemoteEpochsReport'}
+              schema: {$ref: '#/components/schemas/RemoteRetentionReport'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -2966,15 +3004,15 @@ components:
         removed_objects: {type: integer, format: int64, minimum: 0}
         removed_bytes: {type: integer, format: int64, minimum: 0}
         min_age_hours: {type: integer, format: int64, minimum: 0}
-        epoch_advanced: {type: boolean}
-        epoch_advancement_planned: {type: boolean}
-        target_epoch_sequence: {type: [integer, "null"], format: int64, minimum: 0}
-        target_epoch_id: {type: [string, "null"]}
+        retention_advanced: {type: boolean}
+        retention_advancement_planned: {type: boolean}
+        target_retention_sequence: {type: [integer, "null"], format: int64, minimum: 0}
+        target_retention_id: {type: [string, "null"]}
         planned_pruned_commits: {type: integer, format: int64, minimum: 0}
         warning: {type: string}
       required: [candidate_objects, analysis_only, dry_run, candidate_content_objects, candidate_commit_variants,
         candidate_expired_commits, candidate_activities, deferred_recent_objects, candidate_bytes, removed_objects,
-        removed_bytes, min_age_hours, epoch_advanced, epoch_advancement_planned, planned_pruned_commits]
+        removed_bytes, min_age_hours, retention_advanced, retention_advancement_planned, planned_pruned_commits]
     GarbageCollectProgress:
       type: object
       properties:
@@ -3425,14 +3463,15 @@ components:
         ready: {type: boolean}
         vault_state: {$ref: '#/components/schemas/RemoteVaultState'}
         head_count: {type: integer, format: int64, minimum: 0}
-        epoch_sequence:
+        history_root: {type: string}
+        retention_sequence:
           anyOf:
           - {type: integer, format: int64, minimum: 0}
           - {type: 'null'}
-        epoch_id: {type: string}
+        retention_id: {type: string}
         detail: {type: string}
-      required: [profile_name, remote_dir, transport_ok, ready, vault_state, head_count, epoch_sequence, epoch_id,
-        detail]
+      required: [profile_name, remote_dir, transport_ok, ready, vault_state, head_count, history_root, retention_sequence,
+        retention_id, detail]
     ProfileCredentials:
       anyOf:
       - {$ref: '#/components/schemas/MasterKeyCredentials'}
@@ -3695,35 +3734,81 @@ components:
           type: array
           items: {$ref: '#/components/schemas/RemoteCommitInfo'}
       required: [history_present, observed_height, logical_head_ids, commits]
-    RemoteEpochAnchorInfo:
+    RemoteRetentionAnchorInfo:
       type: object
       properties:
         commit_id: {type: string}
         height: {type: integer, format: int64, minimum: 0}
       required: [commit_id, height]
-    RemoteEpochInfo:
+    RemoteRetentionStepInfo:
       type: object
       properties:
-        vault_id: {type: string}
         sequence: {type: integer, format: int64, minimum: 0}
-        epoch_id: {type: string}
-        issued_at: {type: integer, format: int64}
+        retention_id: {type: string}
         min_history_depth: {type: integer, format: int64, minimum: 0}
         min_history_age_hours: {type: integer, format: int64, minimum: 0}
-        anchors:
-          type: array
-          items: {$ref: '#/components/schemas/RemoteEpochAnchorInfo'}
-        previous_epoch_id: {type: string}
-        next_epoch_id: {type: string}
-      required: [vault_id, sequence, epoch_id, issued_at, min_history_depth, min_history_age_hours, anchors, previous_epoch_id,
-        next_epoch_id]
-    RemoteEpochsReport:
+        anchor_commitment: {type: string}
+      required: [sequence, retention_id, min_history_depth, min_history_age_hours, anchor_commitment]
+    RemoteRetentionReport:
       type: object
       properties:
-        epochs:
+        history_root: {type: string}
+        sequence: {type: integer, format: int64, minimum: 0}
+        retention_id: {type: string}
+        min_history_depth: {type: integer, format: int64, minimum: 0}
+        min_history_age_hours: {type: integer, format: int64, minimum: 0}
+        head_count: {type: integer, format: int64, minimum: 0}
+        anchors:
           type: array
-          items: {$ref: '#/components/schemas/RemoteEpochInfo'}
-      required: [epochs]
+          items: {$ref: '#/components/schemas/RemoteRetentionAnchorInfo'}
+        steps:
+          type: array
+          items: {$ref: '#/components/schemas/RemoteRetentionStepInfo'}
+      required: [history_root, sequence, retention_id, min_history_depth, min_history_age_hours, head_count, anchors, steps]
+    OfflineRecoveryItemKind:
+      type: string
+      enum: [loose_file, pack_member, chunked_anchor]
+    OfflineRecoveryFileInfo:
+      type: object
+      properties:
+        kind: {$ref: '#/components/schemas/OfflineRecoveryItemKind'}
+        object_identifier: {type: string}
+        aux_filename: {type: string}
+        output_relative_path: {type: string}
+        logical_hash: {type: string}
+        size: {type: integer, format: int64, minimum: 0}
+      required: [kind, object_identifier, aux_filename, output_relative_path, logical_hash, size]
+    OfflineRecoveryIssue:
+      type: object
+      properties:
+        object_identifier: {type: string}
+        kind: {type: string}
+        detail: {type: string}
+        missing_chunks: {type: integer, format: int64, minimum: 0}
+      required: [object_identifier, kind, detail, missing_chunks]
+    OfflineRecoveryReport:
+      type: object
+      properties:
+        dry_run: {type: boolean}
+        source_location: {type: string}
+        destination_path: {type: string}
+        objects_scanned: {type: integer, format: int64, minimum: 0}
+        loose_files_recovered: {type: integer, format: int64, minimum: 0}
+        pack_members_recovered: {type: integer, format: int64, minimum: 0}
+        chunked_files_recovered: {type: integer, format: int64, minimum: 0}
+        skipped_history_objects: {type: integer, format: int64, minimum: 0}
+        skipped_non_vault_objects: {type: integer, format: int64, minimum: 0}
+        duplicate_contents_deduplicated: {type: integer, format: int64, minimum: 0}
+        total_recovered_bytes: {type: integer, format: int64, minimum: 0}
+        recovered_files:
+          type: array
+          items: {$ref: '#/components/schemas/OfflineRecoveryFileInfo'}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/OfflineRecoveryIssue'}
+      required: [dry_run, source_location, destination_path, objects_scanned, loose_files_recovered,
+        pack_members_recovered, chunked_files_recovered, skipped_history_objects, skipped_non_vault_objects,
+        duplicate_contents_deduplicated, total_recovered_bytes, recovered_files, issues]
     RemoteHeadInfo:
       type: object
       properties:
@@ -3824,7 +3909,7 @@ components:
       required: [path, observed_height, present_in_current_tree, entries]
     RemoteObjectCategory:
       type: string
-      enum: [content, commit_variant, head_marker, epoch, writer, barrier, protocol, activity, unknown]
+      enum: [content, commit_variant, head_marker, writer, barrier, protocol, activity, unknown]
     RemoteObjectInfo:
       type: object
       properties:
@@ -3850,7 +3935,7 @@ components:
       required: [identifier, kind, removal_candidate]
     RemoteOrphanKind:
       type: string
-      enum: [commit, commit_variant, redundant_variant, invalid_variant, content, protected_epoch, unknown]
+      enum: [commit, commit_variant, redundant_variant, invalid_variant, content, unknown]
     RemoteOrphansReport:
       type: object
       properties:

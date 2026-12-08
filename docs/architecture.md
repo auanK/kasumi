@@ -7,7 +7,7 @@
 
 The [vault protocol](architecture/vault-protocol.md) defines the interoperability and safety contract shared by Sync, recovery, and maintenance.
 
-Kasumi is a C++23 client that synchronizes local directories through a passive shared object store. Clients authenticate and reconcile history locally; the provider stores encrypted payloads and protocol objects. Each machine has its own profile and accepted SQLite state. The shared vault is identified by its key and authenticated genesis Epoch. Concurrent clients can publish immutable Commit branches without a global sync lock. A later client resolves the branches and may publish a merge Commit.
+Kasumi is a C++23 client that synchronizes local directories through a passive shared object store using Protocol K2 (`k2/<ns8>/`). Clients authenticate and reconcile history locally; the provider stores encrypted payloads and protocol objects. Each machine has its own profile and accepted SQLite state. The shared vault is identified by its key and immutable commit `history_root`. Concurrent clients can publish immutable Commit branches without a global sync lock. A later client resolves the branches and may publish a merge Commit.
 
 ## Module Layout and Dependencies
 
@@ -28,7 +28,7 @@ include/  (public library interfaces)          src/  (private implementation)
 ├── runtime/          (kasumi_runtime)         ├── runtime/          config.toml, profile paths, OS vault / key.bin
 ├── transport/        (kasumi_transport)       ├── transport/        local/ and rclone/ passive object-store backends
 ├── state_storage/    (kasumi_state_storage)   ├── state_storage/    SQLite accepted state (database.cpp, sqlite.hpp)
-├── history_storage/  (kasumi_history_storage) ├── history_storage/  vault history, epochs, layout, barriers (detail.hpp)
+├── history_storage/  (kasumi_history_storage) ├── history_storage/  vault history, K2 HEAD retention, layout, barriers (detail.hpp)
 ├── application/      (kasumi_application)     ├── application/      dispatch, shared helpers, and child subsystems:
 │   └── inspection/                            │   ├── use_cases/    context/, sync, plan, maintenance, resolve_missing
 │                                              │   ├── profile/      connection, file_entry, local_inspection
@@ -75,7 +75,7 @@ Layer 0 (Foundations): kasumi_crypto        -> kasumi_core, kasumi_platform
 | `kasumi_runtime` | `include/runtime/` | `platform` | `config.toml`, profile path resolution, OS credential vault / `key.bin` |
 | `kasumi_state_storage` | `include/state_storage/` | `core`, `platform` | Local SQLite accepted state, file-hash cache, execution/activity tables |
 | `kasumi_transport` | `include/transport/` | `crypto`, `platform` | Local and rclone passive object-store backends |
-| `kasumi_history_storage` | `include/history_storage/` | `core`, `crypto`, `platform`, `transport` | Authenticated remote history, Commit DAG, Epochs, remote layout, maintenance barriers |
+| `kasumi_history_storage` | `include/history_storage/` | `core`, `crypto`, `platform`, `transport` | Authenticated K2 remote history, Commit DAG, HEAD-embedded retention, `k2/` layout, maintenance barriers |
 | `kasumi_application` | `include/application/` | `history_storage`, `state_storage`, `runtime`, `transport`, `crypto`, `core`, `platform` | Operation dispatch, profiles, observation, sync, integrity, inspection |
 | `kasumi_daemon` | `include/application/daemon.hpp` and profile diagnostics | `application`, `history_storage`, `state_storage`, `runtime`, `transport`, `crypto`, `core`, `platform` | Scheduling, IPC, HTTP, and embedded Web assets |
 | `kasumi_cli` | `include/cli/` | `application`, `daemon`, `history_storage`, `crypto`, `platform` | Argument parsing, interactive wizard, terminal/JSON presentation, i18n |
@@ -102,8 +102,8 @@ Its build output can be embedded in the daemon when `web/dist` is available.
 ```text
 CLI/profile → local observation + authenticated remote history + StoredState
              → remote DAG resolution → reconciliation → SyncPlan
-             → reobservation → staged execution → verified Commit and HEAD when publishing
-             → genesis Epoch on bootstrap, or checkpoint validation on established history
+             → verified KCOM v2 Commit and self-sufficient K2 HEAD (KHED + KRET) when publishing
+             → genesis retention at bootstrap, or continuity validation on established history
              → SQLite accepted state and cleanup
 ```
 
@@ -124,10 +124,10 @@ CLI/profile → local observation + authenticated remote history + StoredState
 | How does `fsck` audit structure and every referenced payload? | [Fsck](architecture/fsck.md) |
 | How does `repack` consolidate Micro-Packs without downloading or deleting remote objects? | [Micro-Pack Repack](architecture/repack.md) |
 | How does GC authorize direct deletion and preserve partial results? | [Garbage Collection](architecture/garbage-collection.md) |
-| How are Commit DAGs, logical heads, merge bases, Epochs, and retention resolved? | [History and Concurrency](architecture/history-and-concurrency.md) |
+| How are Commit DAGs, logical heads, merge bases, and HEAD retention resolved? | [History and Concurrency](architecture/history-and-concurrency.md) |
 | What is the actual remote namespace and publication order? | [Remote Layout and Publication](architecture/remote-layout.md) |
 | What must a backend implement, and how are optional capabilities verified? | [Transport](architecture/transport.md) |
-| What does each `remote ...` family inspect? | [Remote Inspection](architecture/remote-inspection.md) → [History/Epoch](architecture/remote-history-inspection.md), [Content](architecture/remote-content-inspection.md), [Physical/Maintenance](architecture/remote-maintenance-inspection.md) |
+| What does each `remote ...` family inspect? | [Remote Inspection](architecture/remote-inspection.md) → [History/Retention](architecture/remote-history-inspection.md), [Content](architecture/remote-content-inspection.md), [Physical/Maintenance](architecture/remote-maintenance-inspection.md) |
 | What can the provider see, and what does `key.bin` protect? | [Security](security.md) |
 
 ## Effects at a Glance
@@ -135,7 +135,7 @@ CLI/profile → local observation + authenticated remote history + StoredState
 | Request | Local effects | Remote effects |
 |---|---|---|
 | `config` list/create/edit/rename/delete, `profile <create\|edit\|clone\|storage\|rename\|delete>`, `key` | Reads or changes `config.toml`, private profile paths, and persisted keys in the OS vault or `key.bin`; delete preserves the synchronized directory | None (`profile create --verify` checks the candidate connection before publishing the name) |
-| `profile test <profile>` | Validates credentials and opens transport read-only without changing local SQLite state | Lists/observes vault readiness (`empty_ready_for_init` or authenticated HEAD/Epoch probe) read-only |
+| `profile test <profile>` | Validates credentials and opens transport read-only without changing local SQLite state | Lists/observes vault readiness (`empty_ready_for_init` or authenticated K2 HEAD/retention probe) read-only |
 | `ignore check`, `ignore init` | `ignore check` evaluates `.kasumiignore` rules read-only; `ignore init` writes (or previews with `--dry-run`) `.kasumiignore` in `local_dir` | None |
 | `list`, `show`, `diagnostics`, `conflicts [<profile>]`, `web`, `completion` | `list`/`show`/`diagnostics`/`conflicts <profile>` inspect `config.toml`, `.kasumiignore` syntax, local/SQLite traceability, or `.kasumiconflict_*` artifacts read-only without contacting remote storage or exposing secrets; `web` launches/opens the daemon's embedded Web UI (or configures `web-password.json` via `web set-password`); `completion` prints shell completion scripts | None |
 | `conflicts resolve` | Under `profile-<name>.lock` (skipped for `--dry-run`): optionally promotes the chosen `.kasumiconflict_*` file atomically over the canonical path, and retains the other artifacts in an excluded local recovery directory | None |
@@ -143,9 +143,10 @@ CLI/profile → local observation + authenticated remote history + StoredState
 | Sync | May change synchronized files, file-hash cache, transaction journal, and accepted `StoredState` | May upload content and publish/prune history; registers a writer for active work |
 | Resolve Missing | `--dry-run`: read-only preview of pending paths. `--confirm` (or confirmed prompt): preceding recovery, logical deletion updates in `StoredState` | `--dry-run`: observation only. Confirmed run: registers writer and publishes a `KCOM` Commit/HEAD marking unresolved paths deleted |
 | Fsck | Workspace; preceding recovery can change local state | Audit reads plus best-effort `KACT` v1 activity record publication; preceding transaction recovery may publish Sync changes |
-| Repack | `--dry-run`: read-only observation (refuses pending journal). Real run: preceding recovery if applicable, file-hash cache delta, and updated `StoredState` + `StorageManifest`; zero synchronized-file mutations | `--dry-run`: observation only. Real run: registers writer, uploads consolidated `KPAK\x01` packs, publishes tree-preserving Commit/HEAD, prunes superseded HEAD markers; zero remote deletions |
-| GC | `--dry-run`: read-only observation (refuses pending journal). Real run: workspace; preceding recovery can change local state | `--dry-run`: observation only. Real run: direct deletion of eligible orphan Content, redundant CommitVariants, expired unreachable Commits behind Epochs, and pruned `KACT` activities under cooperative multi-barrier controls and a globally validated plan, plus `KACT` v1 activity publication; preceding recovery may publish |
-| `remote ...` | Temporary workspace; `remote get` writes its chosen destination and `remote restore` materializes a snapshot/subtree into a verified empty directory | Inspection reads only; no normal transaction recovery |
+| Repack | `--dry-run`: read-only observation (refuses pending journal). Real run: preceding recovery if applicable, file-hash cache delta, and updated `StoredState` + `StorageManifest`; zero synchronized-file mutations | `--dry-run`: observation only. Real run: registers writer, uploads consolidated `KPAK` v2 packs, publishes tree-preserving Commit/HEAD, prunes superseded HEAD objects; zero remote deletions |
+| GC | `--dry-run`: read-only observation (refuses pending journal). Real run: workspace; preceding recovery can change local state | `--dry-run`: observation only. Real run: direct deletion of eligible orphan Content, redundant CommitVariants, expired unreachable Commits behind consensus retention anchors, and pruned `KACT` activities under cooperative multi-barrier controls and a globally validated plan, plus `KACT` activity publication and HEAD-embedded retention advancement when eligible; preceding recovery may publish |
+| `remote ...` | Temporary workspace; `remote get` writes its chosen destination and `remote restore` materializes a snapshot/subtree into a verified empty directory | Inspection reads only (including `remote retention`); no normal transaction recovery |
+| `recovery` | Writes deduplicated loose, Micro-Pack (`KPAK` v2), and FastCDC Anchor (`KANC` v2) files into an empty directory (or `--dry-run`); requires no profiles or SQLite DB | Read-only scan/decryption of encrypted content objects directly from storage |
 | Web API removal of selected unknown objects | Holds the local profile lock and validates the confirmed selection | Revalidates the inventory and removes only selected unknown objects while holding a maintenance barrier |
 
 Read the linked owners for exact invariants. The [README](../README.md) is a short entry point.

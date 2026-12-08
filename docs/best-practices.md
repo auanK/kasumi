@@ -18,7 +18,7 @@ Kasumi is a multi-master synchronization system without a central coordination s
 * **Machines Offline for Extended Periods**: A machine can remain offline indefinitely while continuing to modify files locally. When reconnecting:
   * Run `kasumi status <profile>` or `kasumi sync <profile> --dry-run` to inspect incoming changes before modifying files.
   * Run `kasumi sync <profile>` to pull remote changes, reconcile branches, and publish your local updates.
-  * If the offline machine's accepted base commit has aged past the remote vault's active Epoch retention horizon, Kasumi automatically rebases observation on current authenticated history.
+  * If the offline machine's accepted base commit has aged past the remote vault's active HEAD-embedded retention horizon, Kasumi automatically rebases observation on current authenticated history.
 * **Inspect Before Large Operations**: Before performing major directory reorganizations, mass file deletions, or large imports, run `kasumi status <profile>` to ensure your local view is current with remote storage.
 * **Concurrent Operation**: Kasumi does not require clients to acquire an exclusive global synchronization lock during ordinary file synchronization. Multiple clients can publish independent commits concurrently, which are reconciled during subsequent synchronizations.
 
@@ -67,13 +67,13 @@ state or transaction evidence merely to make a failing synchronization proceed.
 ## Garbage Collection
 
 `kasumi gc <profile>` reclaims storage by directly deleting eligible orphan
-Content (loose objects, `KPAK\x01` Micro-Packs with no reachable members, and
+Content (loose `KLOS` v2 objects, `KPAK` v2 Micro-Packs with no reachable members, `KANC` v2 FastCDC Anchors, and
 unreferenced FastCDC chunks), redundant CommitVariants, expired unreachable
-Commits behind Epochs, and pruned `KACT` activity records while preserving
-required history and Epochs. Deletions are permanent; keep independent backups.
+Commits behind consensus retention anchors, and pruned `KACT` activity records while preserving
+required history and active HEADs. Deletions are permanent; keep independent backups.
 
 * **Scheduled vs. Manual Maintenance**: Routine unattended `kasumi gc <profile>`
-  safely advances the authenticated Epoch frontier when superseded commits exceed both
+  safely advances the authenticated HEAD-embedded retention frontier when superseded commits exceed both
   `min_history_depth` (default `5` commits) and `min_history_age_hours` (default `6` hours
   from supersession), using the remote-clock-clamped physical grace period (`--min-age`,
   default `6h`), read-only `remote_busy` backoff, multi-barrier settle checks, and
@@ -87,12 +87,12 @@ required history and Epochs. Deletions are permanent; keep independent backups.
   all 3 versions (`v1`, `v2`, and `v3`) intact because depth is below 5 even if weeks
   have passed (`both` depth and age protect versions). Only after at least **5 newer
   versions** follow `v1` (say `v1..v6` synced over time) **and** more than 6 hours have
-  elapsed since `v2` replaced `v1` can weekly GC advance the Epoch and delete `v1`. If
+  elapsed since `v2` replaced `v1` can weekly GC advance the retention frontier and delete `v1`. If
   `v1` is a large photo (`> 8 MiB`) and only part of the image or metadata changed, any
   FastCDC chunks (or intact files like an unchanged 10-year-old photo still in `v6`)
   shared with any surviving commit remain protected in storage; only chunks exclusive
   to expired `v1` are removed.
-* **Preview and Inspect Results**: Use `kasumi gc <profile> --dry-run` to simulate Epoch
+* **Preview and Inspect Results**: Use `kasumi gc <profile> --dry-run` to simulate retention
   advancement and preview reclaimable counts and bytes read-only, check acknowledged
   removals after a real run, and investigate partial or uncertain results before retrying. A later run
   builds a new plan.
@@ -106,7 +106,7 @@ integrity tools below to audit payloads.
 ## Micro-Pack Consolidation (Repack)
 
 Over time, deleting or editing packed small files leaves dead bytes inside
-immutable `KPAK\x01` Micro-Packs, and incremental small syncs can leave loose
+immutable `KPAK` v2 Micro-Packs, and incremental small syncs can leave loose
 small blobs or underfilled packs. `kasumi repack <profile>` consolidates them
 from verified local files **without downloading payloads or deleting remote objects**:
 
@@ -119,7 +119,7 @@ from verified local files **without downloading payloads or deleting remote obje
 * **Reclaiming Large Dirty Packs**: Large fragmented packs (`>= 2 MiB` live
   bytes with dead blobs) are skipped by default to avoid upload amplification.
   Pass `--reclaim-dirty` when dead space justifies rewriting them.
-* **Space after repack.** A retained commit protects its old pack even after the current snapshot uses a smaller pack. Ordinary Sync keeps the existing Epoch, so waiting alone does not delete old packs; run `kasumi gc <profile> --dry-run` to see which replaced commits have satisfied both retention depth and age (`min_history_depth` and `min_history_age_hours`) so GC can advance the Epoch and reclaim those bytes.
+* **Space after repack.** A retained commit protects its old pack even after the current snapshot uses a smaller pack. Ordinary Sync preserves existing retention continuity, so waiting alone does not delete old packs; run `kasumi gc <profile> --dry-run` to see which replaced commits have satisfied both retention depth and age (`min_history_depth` and `min_history_age_hours`) so GC can advance retention and reclaim those bytes.
 
 See [Micro-Pack Repack Architecture](architecture/repack.md) for planning
 thresholds, publication invariants, and cooperative writer controls.
@@ -129,7 +129,7 @@ thresholds, publication invariants, and cooperative writer controls.
 Kasumi provides distinct tools for auditing vault integrity and remote storage health:
 
 * **`kasumi fsck <profile>`**: Audits the observed vault structure and downloads every content payload referenced by the effective remote tree. For each referenced payload, Fsck decrypts AEAD ciphertext, verifies plaintext BLAKE3 logical hash and size against committed metadata, and verifies keyed Content ID binding. Fsck recovers interrupted sync transactions before auditing.
-* **`kasumi remote health <profile>`**: A non-destructive operational diagnostic covering physical listing, authenticated history and Epoch reachability, content availability, writer controls, and orphan/unknown counts. It does not perform Fsck's payload audit.
+* **`kasumi remote health <profile>`**: A non-destructive operational diagnostic covering physical listing, authenticated history and retention continuity, content availability, writer controls, and orphan/unknown counts. It does not perform Fsck's payload audit.
 * **`kasumi remote contents <profile> --audit`**: Audits and validates all **physically present** content objects in remote storage (including orphans), without preceding transaction recovery.
 
 | Tool | Audits Referenced Payloads | Audits Orphan Payloads | Runs Transaction Recovery | Modifies Remote Vault |
@@ -213,7 +213,7 @@ Choose synchronization and audit intervals from the vault's change rate, storage
 cost, and integrity requirements. Frequent synchronization reduces the time
 branches can diverge but does not prevent conflicts. Fsck downloads every
 referenced payload; scheduled `kasumi gc <profile>` safely reclaims aged orphans,
-expired unreachable commits behind Epochs, redundant CommitVariants, and pruned
+expired unreachable commits behind consensus retention anchors, redundant CommitVariants, and pruned
 activities using its default 6-hour grace period and read-only `remote_busy`
 backoff, while manual `--min-age 0` cleanups require all Sync clients to be stopped
 first.
@@ -222,7 +222,7 @@ first.
 
 Avoid these operational anti-patterns:
 
-* **Do NOT manually delete raw remote objects**: Never delete files directly in the remote storage directory using cloud consoles, SFTP clients, or `rclone delete`. Kasumi manages object reachability, Epoch anchors, and retention internally; deleting files manually can cause missing-content errors and break history continuity.
+* **Do NOT manually delete raw remote objects**: Never delete files directly in the remote storage directory using cloud consoles, SFTP clients, or `rclone delete`. Kasumi manages object reachability, retention anchors, and continuity internally; deleting files manually can cause missing-content errors and break history continuity. (If commits/HEADs are ever lost, `kasumi recovery` can still recover intact self-describing K2 content objects offline.)
 * **Do NOT replace binaries during an unfinished transaction**: Complete recovery before replacing the application binary. Never delete the journal to bypass recovery.
 * **Do NOT rely on `key.bin` for offline protection without Full-Disk Encryption**: `key.bin` uses a reversible XOR mask and OS file permissions; always enable BitLocker or LUKS on devices containing sensitive profile keys.
 * **Do NOT run concurrent normal application operations on the same profile**: `status`, `sync --dry-run`, `sync`, `fsck`, `repack`, `resolve-missing`, and `gc` use the local exclusive `profile-<name>.lock`. `remote ...` inspection does not acquire it and reports a point-in-time view.

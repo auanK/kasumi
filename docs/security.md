@@ -13,12 +13,12 @@ The threat model distinguishes three threat scenarios:
 ### Threat A: Untrusted Remote Storage & Network Eavesdropping
 * **Threat Profile**: The remote storage provider (cloud bucket, SFTP host, NAS share), an untrusted third party, or a network eavesdropper inspects or tampers with stored objects.
 * **Mitigations & Observable Data**:
-  * File content payloads (loose objects, FastCDC chunks, and `KPAK\x01` Micro-Packs), commit payloads, Epoch records, and `KACT` v1 maintenance activity records are compressed in memory (where applicable) and encrypted and authenticated client-side using **XChaCha20-Poly1305** before remote storage.
+  * File content payloads (loose `KLOS` v2 objects, FastCDC `Chunk`s, `KANC` v2 FastCDC Anchors, and `KPAK` v2 Micro-Packs), commit payloads (`KCOM` v2), self-sufficient K2 HEAD objects (`KHED` + `KRET`), and `KACT` maintenance activity records are compressed in memory (where applicable) and encrypted and authenticated client-side using **XChaCha20-Poly1305** (`KASUMI\x02\x00`) before remote storage.
   * The local transaction journal is also encrypted and authenticated, but resides exclusively on local client storage and is not uploaded to remote storage.
-  * Domain-separated keyed BLAKE2b derivations generate Content, Pack, Commit, Epoch, and namespace identifiers. Canonical file paths, directory structure, file modification timestamps, and `StorageManifest` pack/chunk mappings are contained within encrypted Commit payloads when represented in remote history and are not used directly as remote object identifiers. The local transaction journal may also contain synchronization paths and logical hashes inside its encrypted record.
-  * Protected payloads that fail AEAD authentication, purpose-binding checks, or identifier/structural validation are rejected.
-  * History continuity checks compare the observed remote history with locally persisted state when such state exists.
-  * **Observable Metadata**: Remote storage providers cannot read authenticated plaintext file contents or the encrypted Commit tree without the key. They can observe the key-derived namespace structure, opaque identifiers, `<commit-id>_<ciphertext-id>` object names, clear Epoch sequence numbers, physical HEAD-marker presence, writer/barrier/probe objects, compressed/packed/chunked object count and size distributions, deduplication within a vault, and access/operation timing. Because Protocol v3 compresses chunks with Zstandard before encryption when compression saves more than 32 bytes, encrypted object sizes reflect compressed chunk lengths rather than raw plaintext lengths. See [Remote Layout](architecture/remote-layout.md).
+  * Domain-separated keyed **BLAKE3** derivations (`kasumi/k2/id/*`) generate Content, Anchor, Pack, Commit, Head, RetentionAnchor, RetentionState, and Namespace identifiers. Canonical file paths, directory structure, file modification timestamps, and `StorageManifest` pack/chunk mappings reside inside encrypted Commit payloads (plus authenticated auxiliary filename hints inside loose/pack/anchor payloads for offline recovery) and are never used in plaintext as remote object names.
+  * Protected payloads that fail AEAD authentication, `FilePurpose` header binding, or identifier/structural validation are rejected.
+  * History continuity checks compare the observed consensus retention state inside K2 HEADs (`history_root` + `KRET`) against locally persisted state in `db.sqlite` when such state exists.
+  * **Observable Metadata**: Remote storage providers cannot read authenticated plaintext file contents or the encrypted Commit/HEAD payloads without the key. They can observe the `k2/<ns8>/` namespace hierarchy, opaque 64-hex identifiers, `<commit-id>_<ciphertext-id>` and `<head-id>-<ct16>` object names, physical HEAD object presence, writer/barrier/probe objects, compressed/packed/chunked/anchor object count and size distributions, deduplication within a vault, and access/operation timing. Because Protocol K2 compresses frames with Zstandard before encryption when compression saves more than 32 bytes, encrypted object sizes reflect compressed lengths rather than raw plaintext lengths. See [Remote Layout](architecture/remote-layout.md).
 
 ### Threat B: Stolen or Offline Physical Disk
 * **Threat Profile**: A physical device is lost or stolen, and an adversary gains offline read access to the local storage drive.
@@ -82,27 +82,30 @@ Each profile in `config.toml` requires `key_storage = "vault" | "file" | "memory
 
 ### Domain-Separated Subkeys
 
-Keyed BLAKE2b derives distinct 32-byte subkeys across isolated domains:
+Keyed **BLAKE3** (`blake3_hasher_init_derive_key`) derives distinct 32-byte subkeys across isolated Protocol K2 domains:
 
-* `Content`: loose file content and FastCDC chunk payload encryption
-* `History`: commit DAG encryption
-* `Epoch`: Epoch lifecycle envelope encryption
-* `Journal`: local transaction journal encryption
-* `RemoteIdentifier`: keyed identifier derivation (`Content`, `Commit`, `Epoch`, `Namespace`, `Pack`)
-* `Pack`: `KPAK\x01` Micro-Pack container payload encryption
-* `Activity`: immutable `KACT` v1 operational maintenance record encryption
+* `LooseFile` (`kasumi/k2/key/loose`): `KLOS` v2 loose file encryption
+* `Chunk` (`kasumi/k2/key/chunk`): FastCDC chunk payload encryption
+* `Anchor` (`kasumi/k2/key/anchor`): `KANC` v2 FastCDC Anchor encryption
+* `Pack` (`kasumi/k2/key/pack`): `KPAK` v2 Micro-Pack container payload encryption
+* `History` (`kasumi/k2/key/history`): `KCOM` v2 commit DAG encryption
+* `Head` (`kasumi/k2/key/head`): self-sufficient K2 `HEAD` (`KHED` + `KRET`) encryption
+* `Journal` (`kasumi/k2/key/journal`): local transaction journal encryption
+* `RemoteIdentifier` (`kasumi/k2/key/remote-id`): keyed identifier derivation (`Content`, `Anchor`, `Pack`, `Commit`, `Head`, `RetentionAnchor`, `RetentionState`, `Namespace`)
+* `Activity` (`kasumi/k2/key/activity`): immutable `KACT` operational maintenance record encryption
 
-Content, Pack, Commit, Epoch, and namespace identifiers also use disjoint cryptographic domain tags. Derived namespace components are truncated to eight hex characters (the version component to four), so namespace derivation is not a confidentiality guarantee for protocol structure. Ephemeral subkey buffers in memory are wiped at defined cleanup points using `crypto_wipe`; Kasumi does not claim to prevent all copies or swap exposure of secrets.
+Content, Anchor, Pack, Commit, Head, Retention, and Namespace identifiers also use disjoint BLAKE3 derive-key domains (`kasumi/k2/id/*`). Derived namespace components are truncated to eight hex characters (the version component to four), so namespace derivation is not a confidentiality guarantee for protocol structure. Ephemeral subkey buffers in memory are wiped at defined cleanup points using `crypto_wipe`; Kasumi does not claim to prevent all copies or swap exposure of secrets.
 
 ## Encryption Standards
 
-File contents, FastCDC chunks, `KPAK\x01` Micro-Packs, and commit payloads use **Protocol v1 (`KASUMI\x01\x00`, `FILE_HEADER_SIZE = 57`)** with **XChaCha20-Poly1305** authenticated encryption (AEAD) via Monocypher and per-chunk **Zstandard (`zstd` level 1)** compression:
+File contents (`LooseFile`, `Chunk`, `Anchor`), `KPAK` v2 Micro-Packs, `KCOM` v2 commits, `K2 HEAD` objects, and `KACT` activity records use **Protocol K2 (`KASUMI\x02\x00`, `FILE_HEADER_SIZE = 57`)** with **XChaCha20-Poly1305** authenticated encryption (AEAD) via Monocypher and per-chunk **Zstandard (`zstd` level 1)** compression:
 
-* **Authenticated Header (`57 bytes`)**: Contains the 8-byte magic `KASUMI\x01\x00`, a 1-byte `FilePurpose` tag (`Content = 0`, `History = 1`, `Pack = 2`, `Activity = 3`), a random 24-byte file nonce, the 8-byte little-endian uncompressed total plaintext size, and a 16-byte Poly1305 header authentication tag. Binding `FilePurpose` into the header's associated data prevents cross-domain substitution between loose/chunk Content blobs, Commit objects, `KPAK\x01` Micro-Packs, and `KACT` v1 activity records even if an attacker renames objects in remote storage.
-* **In-Memory Chunk Compression & AEAD (`CHUNK_SIZE = 1 MiB`)**: Plaintext streams are processed in chunks of up to `1 MiB` (`1,048,576` bytes). The writer tries Zstandard level 1 in memory and can skip compression attempts on a run of incompressible frames. If compression reduces the chunk size by more than 32 bytes, the compressed payload is used (`flags = 1`); otherwise the raw uncompressed bytes are used (`flags = 0`). Each encrypted chunk prepends a 5-byte cleartext prefix (`CHUNK_PREFIX_SIZE = 5`: 1-byte `flags` + 4-byte little-endian `wire_len`), followed by the 16-byte authentication tag and then `wire_len` bytes of ciphertext. The associated data binds the header fields preceding the header MAC, the chunk index, expected plaintext length, and the five prefix bytes. Decompressed chunk lengths are verified against the expected plaintext slice size (bounded by `1 MiB` per chunk and the declared file total size) before release.
-* **Micro-Pack Container Format (`KPAK\x01`)**: The plaintext inside a `FilePurpose::Pack` stream starts with `KPAK\x01` (5 bytes), a little-endian 4-byte entry count (1 through 65,536), a directory table of `(32-byte logical_hash, 4-byte offset, 4-byte size)` entries sorted canonically by `logical_hash`, and contiguous concatenated file payloads. During extraction, every requested member's bounds are checked against the pack buffer and its extracted bytes are re-hashed with BLAKE3 and verified against `logical_hash`.
+* **Authenticated Header (`57 bytes`)**: Contains the 8-byte magic `KASUMI\x02\x00`, a 1-byte `FilePurpose` tag (`LooseFile = 0`, `Chunk = 1`, `Anchor = 2`, `Pack = 3`, `History = 4`, `Head = 5`, `Activity = 6`), a random 24-byte file nonce, the 8-byte little-endian envelope plaintext size, and a 16-byte Poly1305 header authentication tag. Binding `FilePurpose` into the header's associated data makes every K2 object self-describing while preventing cross-domain substitution even if an attacker renames objects in remote storage.
+* **In-Memory Chunk Compression & AEAD (`CHUNK_SIZE = 1 MiB`)**: Plaintext streams are processed in chunks of up to `1 MiB` (`1,048,576` bytes). The writer tries Zstandard level 1 in memory and can skip compression attempts on a run of incompressible frames. If compression reduces the chunk size by more than 32 bytes, the compressed payload is used (`flags = 1`); otherwise the raw uncompressed bytes are used (`flags = 0`). Each encrypted chunk prepends a 5-byte cleartext prefix (`CHUNK_PREFIX_SIZE = 5`: 1-byte `flags` + 4-byte little-endian `wire_len`), followed by the 16-byte authentication tag and then `wire_len` bytes of ciphertext. The associated data binds the header fields preceding the header MAC, the chunk index, expected plaintext length, and the five prefix bytes. Decompressed chunk lengths are verified against the expected plaintext slice size before release.
+* **Loose & Anchor Auxiliary Recovery Envelopes (`KLOS` v2 & `KANC` v2)**: `LooseFile` plaintexts begin with a `KLOS` v2 header carrying an auxiliary filename hint (`<= 255` UTF-8 bytes); `Anchor` plaintexts (`KANC` v2) embed one deterministically chosen FastCDC chunk plus the full ordered `(chunk_hash, size)` reconstruction recipe and `aux_filename`, enabling offline recovery via `kasumi recovery` / `POST /v1/recovery` without commits or HEADs.
+* **Micro-Pack Container Format (`KPAK` v2)**: The plaintext inside a `FilePurpose::Pack` stream starts with `KPAK` v2, entry count (`1..65,536`), a directory table of `(32-byte logical_hash, 4-byte offset, 4-byte size, aux_filename)` entries sorted canonically by `logical_hash`, and contiguous concatenated file payloads. During extraction, every requested member's bounds are checked against the pack buffer and its extracted bytes are re-hashed with BLAKE3 and verified against `logical_hash`.
 
-Epoch records use an authenticated XChaCha20-Poly1305 envelope under the Epoch subkey, with the AEAD nonce derived from the Epoch identifier.
+Self-sufficient K2 `HEAD` objects use `KASUMI\x02\x00` under `FilePurpose::Head` with payload magic `KHED` + `KRET`. There are **no separate Epoch objects**.
 
 The local transaction journal uses the same AEAD scheme with the Journal subkey, a random nonce, and verified format headers. The transaction journal is local and is not stored on remote storage.
 
@@ -115,38 +118,37 @@ An authentication failure, `FilePurpose` mismatch, decompression failure, or pos
 | Identifier | Derivation | Purpose |
 |---|---|---|
 | Logical Hash | Plaintext BLAKE3 | `NodeRow` identity, FastCDC chunk logical identity, change detection, deduplication |
-| Content ID | Keyed BLAKE2b of logical hash (`IdentifierPurpose::Content`) | Opaque remote storage object name for loose files and individual FastCDC chunks |
-| Pack Hash | Plaintext BLAKE3 over the NUL-terminated `KASUMI_PACK_V1` domain, member count, and sorted `(logical_hash, size)` descriptors | Deterministic content-addressed identity of a `KPAK\x01` Micro-Pack |
-| Pack ID | Keyed BLAKE2b of Pack Hash (`IdentifierPurpose::Pack`) | Opaque remote storage object name for a `KPAK\x01` Micro-Pack |
-| Commit ID | Keyed BLAKE2b of canonical commit (`IdentifierPurpose::Commit`) | Parent references, `<commit-id>_<ciphertext-id>` object path, and HEAD-marker binding |
-| Epoch ID | Keyed BLAKE2b of canonical Epoch (`IdentifierPurpose::Epoch`) | Lifecycle chain sequencing and Epoch object path |
+| Content ID | Keyed BLAKE3 (`IdentifierPurpose::Content`, `kasumi/k2/id/content`) | Opaque remote object name under `k2/<ns8>/` for loose files and non-anchor chunks |
+| Anchor ID | Keyed BLAKE3 (`IdentifierPurpose::Anchor`, `kasumi/k2/id/anchor`) | Opaque remote object name under `k2/<ns8>/` for `KANC` v2 FastCDC Anchors |
+| Pack Hash | Plaintext BLAKE3 over the canonical pack descriptor | Deterministic content-addressed identity of a `KPAK` v2 Micro-Pack |
+| Pack ID | Keyed BLAKE3 (`IdentifierPurpose::Pack`, `kasumi/k2/id/pack`) | Opaque remote object name under `k2/<ns8>/` for a `KPAK` v2 Micro-Pack |
+| Commit ID | Keyed BLAKE3 (`IdentifierPurpose::Commit`, `kasumi/k2/id/commit`) | `KCOM` v2 logical identity, parent links, and `<commit-id>_<ciphertext-id>` path |
+| Head ID & Retention IDs | Keyed BLAKE3 (`Head`, `RetentionAnchor`, `RetentionState`) | Self-sufficient K2 HEAD (`heads/<head-id>-<ct16>`) and `KRET` continuity chain |
 | Ciphertext ID | BLAKE3 of encrypted Commit payload | Physical Commit variant tracking |
-| Physical Hash | SHA-256 of stored bytes | Remote transport and transfer integrity verification |
-| Namespace component | Truncated keyed BLAKE2b derivation (`IdentifierPurpose::Namespace`) | Remote protocol path components |
+| Physical Hash | Transport SHA-256 / BLAKE3 / DropboxHash | Post-PUT upload verification over stored ciphertext bytes |
+| Namespace component | Truncated keyed BLAKE3 (`IdentifierPurpose::Namespace`) | `k2/<vault-ns>/...` remote protocol hierarchy |
 
-Under different master keys, the keyed Content, Pack, Commit, and Epoch identifier derivations produce different identifiers for the same logical input. Plaintext BLAKE3 logical hashes and Pack Hashes are not used directly as remote object identifiers. They may appear in encrypted commit or transaction journal records and in protected local database state.
+Under different master keys, keyed BLAKE3 identifier derivations produce distinct namespaces and object names for the same logical input. Plaintext BLAKE3 logical hashes and Pack Hashes are never used directly as remote object names.
 
 ## History DAG Integrity
 
-A canonical commit (`KCOM` v1) contains the Snapshot tree, parent commit IDs, tree height, creation timestamp, commit authorship (`origin` operation, declared `machine_id`, and `machine_name` recorded at creation), and canonical `StorageManifest`. The commit ID authenticates this entire canonical serialized representation (including authorship and `StorageManifest`) under the vault key, and the commit payload is encrypted and authenticated under the History domain (`FilePurpose::History`).
+A canonical commit (`KCOM` v2) binds the vault's immutable `history_root`, Snapshot tree, parent commit IDs, tree height, creation timestamp, commit authorship (`origin`, `machine_id`, `machine_name`), and canonical `StorageManifest`. The commit ID authenticates this entire canonical serialized representation under the vault key, and the commit payload is encrypted and authenticated under `FilePurpose::History`.
 
-Declared `machine_id` and `machine_name` provenance (also carried in encrypted `KACT` v1 `FilePurpose::Activity` records) represents an installation-declared identifier from a client holding the vault master key, **not** individual user authentication or hardware attestation; copying the private app-data directory (`machine.id`) copies that identity. Historical records retain the machine name captured when created and never log passwords, salts, keys, or secrets.
+Declared `machine_id` and `machine_name` provenance (also carried in encrypted `KACT` `FilePurpose::Activity` records) represents an installation-declared identifier from a client holding the vault master key, **not** individual user authentication or hardware attestation; copying the private app-data directory (`machine.id`) copies that identity. Historical records retain the machine name captured when created and never log passwords, salts, keys, or secrets.
 
 Before accepting any commit into the local history DAG, Kasumi verifies:
 * AEAD authentication tag validity and `FilePurpose::History` binding;
-* Keyed commit ID integrity;
+* Keyed Commit ID integrity and constant vault `history_root`;
 * Snapshot canonical structure, ordering, hierarchy, and path constraints;
 * `StorageManifest` canonical ordering, uniqueness, size bounds (`packed_blobs` entries `<= 16 MiB`; `chunked_files` slices `<= 32 MiB` each and summing exactly to `file_size`), disjointness between packed and chunked logical hashes, and consistency with the commit's live Snapshot file rows;
 * Parent existence, height consistency (`height = max(parent height) + 1`), and absence of cycles;
 * Timestamp non-regression along parent edges.
 
 ```text
-Encrypted Commit → AEAD Auth → Topological Validation → HEAD Marker Validation → Physical Verification → Local State
+Encrypted Commit + K2 HEAD → AEAD Auth (KCOM v2 + KHED/KRET) → Topological & Consensus Retention Validation → Local SQLite v2 State
 ```
 
-The commit object is published and verified using the transport's physical-hash capability or readback fallback before its HEAD marker is published. HEAD markers are structurally validated and bind a commit ID to a ciphertext ID. The referenced commit variant is cryptographically authenticated before the marked commit participates in validated history.
-
-Epochs define authenticated retention horizons and boundary anchors. The cooperative writer and multi-barrier protocol checks for active synchronization writers and competing barriers (with a post-publish settle delay and periodic `Apply` revalidation) during garbage collection; it remains cooperative on passive storage and does not provide atomic distributed CAS or fencing.
+The commit object is published and verified before its self-sufficient K2 HEAD (`KHED` + `KRET`) is published and verified. Authenticated K2 HEADs carry consensus retention horizons (`KRET`) and boundary anchors directly without separate Epoch objects. The cooperative writer and multi-barrier protocol checks for active synchronization writers and competing barriers (with a post-publish settle delay and periodic `Apply` revalidation) during garbage collection; it remains cooperative on passive storage and does not provide atomic distributed CAS or fencing.
 
 ## Local Filesystem Isolation
 
@@ -155,7 +157,7 @@ Epochs define authenticated retention horizons and boundary anchors. The coopera
 
 Internal routines reject symlinks and Windows reparse points inside private state directories. Writing configuration, master key, and journal files employs temporary files, filesystem flush (`fsync` / `FlushFileBuffers`), and atomic rename replacement.
 
-`db.sqlite` persists accepted history trees, Commit and Epoch references, pending materializations, and the file-hash cache (logical paths, hashes, sizes, timestamps, and native identities). It is not encrypted or authenticated as a whole. These local files rely on filesystem permissions and disk encryption for at-rest privacy. The `transaction.bin.enc/` directory contains encrypted journal snapshot/deltas and authenticated confirmation/retirement records used by [interruption recovery](architecture/transactions-and-recovery.md). Staging and plaintext backups under `.transactions/<id>/` are not uniformly encrypted. [Local Persistent State](architecture/local-state.md) distinguishes these authorities from caches and checkpoints.
+`db.sqlite` (schema v2) persists accepted history trees, Commit, `history_root`, `head_object_id`, and retention checkpoints (`retention_id`, `retention_sequence`), pending materializations, and the file-hash cache (logical paths, hashes, sizes, timestamps, and native identities). It is not encrypted or authenticated as a whole. These local files rely on filesystem permissions and disk encryption for at-rest privacy. The `transaction.bin.enc/` directory contains encrypted journal snapshot/deltas and authenticated confirmation/retirement records used by [interruption recovery](architecture/transactions-and-recovery.md). Staging and plaintext backups under `.transactions/<id>/` are not uniformly encrypted. [Local Persistent State](architecture/local-state.md) distinguishes these authorities from caches and checkpoints.
 
 Hash-cache fingerprint equality is a metadata optimization, not a proof of
 unchanged bytes. Sync independently hashes destructive targets, but its final
@@ -168,7 +170,7 @@ independent backups; retention and GC can permanently remove the last vault copy
 
 ## Remote Metadata Privacy
 
-Remote storage providers observe key-derived protocol namespace components and their hierarchy, keyed or otherwise opaque object identifiers, Commit ID/Ciphertext ID relationships, clear Epoch sequence numbers, HEAD-marker and maintenance control-object presence, object counts and sizes, deduplication/reuse patterns within a vault, and operation timing. Canonical file paths, directory hierarchy, file modification timestamps, Commit parent IDs, and Snapshot rows are inside protected Commit payloads and are not directly remote object names. Provider-specific metadata may reveal further operational information outside Kasumi's payload encryption boundary.
+Remote storage providers observe `k2/<vault-ns>/` hierarchy and key-derived namespace components, opaque 64-hex object identifiers, `<commit-id>_<ciphertext-id>` and `<head-id>-<ct16>` names, maintenance control-object presence, object counts and sizes, deduplication/reuse patterns within a vault, and operation timing. Canonical file paths, directory hierarchy, file modification timestamps, `history_root`, retention sequences, Commit parent IDs, auxiliary recovery filenames, and Snapshot rows remain inside encrypted AEAD payloads. Provider-specific metadata may reveal further operational information outside Kasumi's payload encryption boundary.
 
 Directory listings are treated as untrusted observations. Where publication or maintenance requires byte confirmation, Kasumi compares a remote physical SHA-256 when supported or uses a verified readback fallback; downloaded protected payloads still require cryptographic authentication. A provider-reported hash alone is not a substitute for fsck's payload audit. See [Transport](architecture/transport.md).
 
@@ -187,9 +189,10 @@ Provider-supplied checksums are valid confirmation only when computed over store
 ## Rollback Protection & History Continuity
 
 Each client validates history continuity against its own local accepted state:
-* The base commit in `db.sqlite` must remain reachable in the remote DAG unless an authenticated, newer Epoch explicitly moves the retention horizon forward (`epoch_advanced` and `local_generation < anchor.height`, in which case unchanged files fast-forward from `expired_base_tree` while local edits are preserved cleanly and zero deletions are inferred from the expired base alone). Missing base commit without a qualifying Epoch advance reports `StorageHistoryRegression`.
-* An exact locally trusted Epoch reference serves as an ancestry checkpoint: sequence regression, same-sequence ID replacement, and presented ancestry that fails to reach the trusted checkpoint are rejected.
-* **Newly Enrolled Clients**: A newly enrolled client without an existing local Epoch checkpoint authenticates the chain presented by remote storage back to genesis, but cannot independently infer whether the remote storage has withheld a newer valid state it has never observed.
+* The base commit in `db.sqlite` must remain reachable in the remote DAG unless an authenticated, consensus retention advancement explicitly moves the retention horizon forward (`retention_advanced` and `local_generation < anchor.height`, in which case unchanged files fast-forward from `expired_base_tree` while local edits are preserved cleanly and zero deletions are inferred from the expired base alone). Missing base commit without a qualifying retention advance fails closed with `StorageHistoryRegression`.
+* The locally persisted `(history_root, retention_sequence, retention_id)` checkpoint must appear as a valid prefix of the remote consensus `KRET` chain carried by K2 HEADs (`matches_checkpoint`): `history_root` mismatch, sequence regression, same-sequence ID divergence, or incompatible prefix are rejected.
+* **Newly Enrolled Clients**: A newly enrolled client without an existing local checkpoint authenticates the HEADs and `KRET` chains presented by remote storage, but cannot independently infer whether the remote storage has withheld a newer valid state it has never observed.
+* **Independent Offline Recovery**: When remote history (`commits/`, `heads/`), profiles, and local databases are lost or damaged, a user possessing the storage location and credentials (`KASUMI_PASSWORD` + `KASUMI_PASSWORD2` or `KASUMI_MASTER_KEY`) can decrypt and verify self-describing K2 content objects directly via `kasumi recovery` / `POST /v1/recovery` without trusting remote history pointers.
 
 ## Compromise Recovery
 

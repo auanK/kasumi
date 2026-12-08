@@ -39,8 +39,7 @@ stale checkpoints that regress phase or progress are rejected. The Coordinator's
 profile lock provides process ownership. `SaveMode::Rollback` explicitly permits
 a full reset to Started/Pending, or local-only recovery's return of restored local
 operations to Prepared/FilesStaged. Ordinary saves cannot request those reversions.
-All changed publication, Epoch,
-pending-path and progress fields are encoded explicitly.
+All changed publication, `history_root`, retention, pending-path and progress fields are encoded explicitly.
 
 An active snapshot is never replaced. A different operation ID or immutable
 plan, generation, publication requirement or observed identity is rejected.

@@ -37,7 +37,8 @@ Run `kasumi web` to open the embedded interface at `http://127.0.0.1:3137/` (dar
 
 ## Features
 
-- **End-to-end encrypted & deduplicated** — Client-side XChaCha20-Poly1305 encryption, Argon2id key derivation, Zstandard compression, small-file packing, and FastCDC chunking ([Security](docs/security.md)).
+- **End-to-end encrypted & deduplicated (Protocol K2)** — Client-side XChaCha20-Poly1305 encryption (`KASUMI\x02\x00`), Argon2id key derivation, BLAKE3 domain-separated keys/identifiers, Zstandard compression, `KPAK` v2 Micro-Packs, and `KANC` v2 FastCDC Anchors ([Security](docs/security.md)).
+- **Independent offline vault recovery** — Recover loose files, Micro-Packs, and FastCDC Anchors directly from encrypted vault objects using only your storage location and credentials (`kasumi recovery` or Web UI Offline Recovery), even if commits, HEADs, profiles, and local databases are gone.
 - **Bring your own storage** — Sync over local folders, external drives, SMB/NFS mounts, or 40+ cloud providers via [rclone](https://rclone.org/) (`v1.60.0+`).
 - **Multi-device sync & version history** — Reconciles concurrent edits across any number of machines, preserves conflicts safely (`kasumi conflicts`), and restores older file or folder revisions (`kasumi remote restore`).
 - **CLI, background daemon & Web UI** — Run on demand from the terminal or continuously with native directory watching, login autostart, and a built-in Vue 3 interface (`kasumi web`).
