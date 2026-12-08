@@ -121,18 +121,19 @@ resolve_download_destination(const InspectionRequest& request,
 }
 
 std::expected<std::filesystem::path, InspectionError>
-resolve_restore_destination(const InspectionRequest& request,
-                            const std::filesystem::path& local_dir,
-                            InspectionOperation operation) {
-    const auto requested = request.destination_path.value_or("");
-    if (requested.empty()) {
+resolve_empty_destination_path(
+    std::string_view requested_destination,
+    std::optional<std::filesystem::path> forbidden_overlap_root,
+    InspectionOperation operation) {
+    if (requested_destination.empty()) {
         return fail(operation,
                     InspectionErrorCode::InvalidRequest,
                     "requested destination is invalid");
     }
     std::error_code ec;
     auto destination =
-        std::filesystem::absolute(platform::path::from_utf8(requested), ec)
+        std::filesystem::absolute(
+            platform::path::from_utf8(requested_destination), ec)
             .lexically_normal();
     if (ec || destination.empty()) {
         return dest_fail(operation, "failed to resolve restore destination");
@@ -144,7 +145,8 @@ resolve_restore_destination(const InspectionRequest& request,
         !destination.has_filename()) {
         return dest_fail(operation, "restore destination cannot be root path");
     }
-    if (paths_overlap(destination, local_dir)) {
+    if (forbidden_overlap_root && !forbidden_overlap_root->empty() &&
+        paths_overlap(destination, *forbidden_overlap_root)) {
         return dest_fail(
             operation,
             "restore destination cannot overlap the profile synchronized "
@@ -178,6 +180,14 @@ resolve_restore_destination(const InspectionRequest& request,
                          "restore destination directory must be empty");
     }
     return destination;
+}
+
+std::expected<std::filesystem::path, InspectionError>
+resolve_restore_destination(const InspectionRequest& request,
+                            const std::filesystem::path& local_dir,
+                            InspectionOperation operation) {
+    return resolve_empty_destination_path(
+        request.destination_path.value_or(""), local_dir, operation);
 }
 
 } // namespace kasumi::application::inspection

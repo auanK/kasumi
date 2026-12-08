@@ -138,6 +138,7 @@ kasumi_add_test_suite(
         unit/application/test_plan_cache.cpp
         unit/application/test_concurrency.cpp
         unit/application/test_inspection.cpp
+        unit/application/test_offline_recovery.cpp
         unit/application/integrity/maintenance/test_maintenance.cpp
         unit/application/integrity/maintenance/test_garbage_collection.cpp
         unit/application/integrity/repack/test_planner.cpp

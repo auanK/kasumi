@@ -689,6 +689,7 @@ add_library(kasumi_application STATIC
     src/application/inspection/destination.cpp
     src/application/inspection/inspect.cpp
     src/application/inspection/inventory_reports.cpp
+    src/application/inspection/offline_recovery.cpp
     src/application/inspection/restore.cpp
     src/application/credentials.cpp
     src/application/concurrency.cpp

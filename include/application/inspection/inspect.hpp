@@ -96,6 +96,18 @@ std::expected<InventoryAuditReport, std::string>
 audit_remote_inventory(transport::Transport& storage,
                        std::span<const std::uint8_t, crypto::KEY_SIZE> key);
 
+// Validates an offline recovery destination directory without accessing the
+// source vault or requiring any configured profile.
+std::expected<void, InspectionError>
+validate_offline_recovery_destination(std::string_view destination_path,
+                                      std::string_view source_location = {});
+
+// Independently recovers encrypted K2 vault objects (LooseFile, Micro-Pack,
+// FastCDC Anchor + Chunks) without requiring commits, HEADs, profiles, or
+// local state databases.
+std::expected<OfflineRecoveryReport, InspectionError>
+recover_offline_vault(OfflineRecoveryInput input);
+
 } // namespace kasumi::application
 
 #endif

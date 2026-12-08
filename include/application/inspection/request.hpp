@@ -5,6 +5,7 @@
 #include "application/environment.hpp"
 #include "application/execute.hpp"
 
+#include <filesystem>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -79,6 +80,21 @@ struct InspectionInput {
     // When true, historical tree/pair inspections may be served directly from
     // an already authenticated commit in commit_cache.
     bool allow_cached_commit = false;
+};
+
+struct OfflineRecoveryRequest {
+    std::string source_location;
+    std::string destination_path;
+    std::optional<std::filesystem::path> rclone_config = std::nullopt;
+    std::optional<std::string> bandwidth_limit = std::nullopt;
+    bool dry_run = false;
+};
+
+struct OfflineRecoveryInput {
+    OfflineRecoveryRequest request;
+    Credentials credentials;
+    ProgressCallback on_progress{};
+    std::stop_token stop_token{};
 };
 
 } // namespace kasumi::application

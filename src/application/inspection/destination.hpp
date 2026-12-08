@@ -22,4 +22,9 @@ resolve_restore_destination(const InspectionRequest& request,
                             const std::filesystem::path& local_dir,
                             InspectionOperation operation);
 
+std::expected<std::filesystem::path, InspectionError>
+resolve_empty_destination_path(std::string_view requested_destination,
+                               std::optional<std::filesystem::path> forbidden_overlap_root,
+                               InspectionOperation operation);
+
 } // namespace kasumi::application::inspection

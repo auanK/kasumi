@@ -424,6 +424,44 @@ struct RemoteRestoreReport {
     std::uint64_t total_bytes = 0;
 };
 
+enum class OfflineRecoveryItemKind : std::uint8_t {
+    LooseFile,
+    PackMember,
+    ChunkedAnchor,
+};
+
+struct OfflineRecoveryFileInfo {
+    OfflineRecoveryItemKind kind = OfflineRecoveryItemKind::LooseFile;
+    std::string object_identifier;
+    std::string aux_filename;
+    std::string output_relative_path;
+    std::string logical_hash;
+    std::uint64_t size = 0;
+};
+
+struct OfflineRecoveryIssue {
+    std::string object_identifier;
+    std::string kind;
+    std::string detail;
+    std::size_t missing_chunks = 0;
+};
+
+struct OfflineRecoveryReport {
+    bool dry_run = false;
+    std::string source_location;
+    std::string destination_path;
+    std::size_t objects_scanned = 0;
+    std::size_t loose_files_recovered = 0;
+    std::size_t pack_members_recovered = 0;
+    std::size_t chunked_files_recovered = 0;
+    std::size_t skipped_history_objects = 0;
+    std::size_t skipped_non_vault_objects = 0;
+    std::size_t duplicate_contents_deduplicated = 0;
+    std::uint64_t total_recovered_bytes = 0;
+    std::vector<OfflineRecoveryFileInfo> recovered_files;
+    std::vector<OfflineRecoveryIssue> issues;
+};
+
 using InspectionPayload = std::variant<RemoteHeadsReport,
                                        RemoteTreeReport,
                                        RemoteCommitsReport,
