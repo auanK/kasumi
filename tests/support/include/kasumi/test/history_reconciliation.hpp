@@ -116,7 +116,7 @@ inline void reconcile_offline_criss_cross(
         const auto before = identifiers();
         std::vector<std::pair<std::string, std::filesystem::path>> frontier;
         for (const auto& id : before) {
-            if (!application::history_storage::parse_marker_object(layout, id))
+            if (!application::history_storage::parse_head_object(layout, id))
                 continue;
             const auto copy = scratch / ("frontier-" + std::to_string(wave) +
                                          "-" + std::to_string(frontier.size()));
@@ -130,7 +130,7 @@ inline void reconcile_offline_criss_cross(
         std::vector<std::string> added;
         for (const auto& id : after) {
             if (!std::ranges::binary_search(before, id) &&
-                application::history_storage::parse_marker_object(layout, id)) {
+                application::history_storage::parse_head_object(layout, id)) {
                 added.push_back(id);
             }
         }

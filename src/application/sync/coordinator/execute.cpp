@@ -13,7 +13,7 @@
 #include "download_execution.hpp"
 #include "materialization.hpp"
 #include "preparation.hpp"
-#include "epochs.hpp"
+#include "retention.hpp"
 #include "finalization.hpp"
 #include "publication.hpp"
 #include "state.hpp"
@@ -74,6 +74,7 @@ uploads_to_replay(const transaction::Record& record,
                   std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                   const platform::Workspace& workspace,
                   HashSet& invalid_chunks) {
+    const auto layout = history_storage::derive_remote_layout(key);
     std::vector<bool> replay(record.progress.size());
     struct CheckedObject {
         bool verified;
@@ -94,11 +95,17 @@ uploads_to_replay(const transaction::Record& record,
                                    i));
         }
         const auto verify = [&](const Hash& object_hash,
-                                std::optional<std::uint64_t> size)
+                                std::optional<std::uint64_t> size,
+                                history_storage::ContentObjectKind kind)
             -> std::expected<bool, Error> {
+            const auto raw_id =
+                kind == history_storage::ContentObjectKind::Pack
+                    ? crypto::pack_identifier(key, object_hash)
+                : kind == history_storage::ContentObjectKind::Anchor
+                    ? crypto::anchor_identifier(key, object_hash)
+                    : crypto::content_identifier(key, object_hash);
             const auto identifier =
-                size ? crypto::content_identifier(key, object_hash)
-                     : crypto::pack_identifier(key, object_hash);
+                history_storage::content_object(layout, raw_id);
             if (const auto prior = checked_objects.find(identifier);
                 prior != checked_objects.end()) {
                 return prior->second.verified && prior->second.size == size;
@@ -111,7 +118,7 @@ uploads_to_replay(const transaction::Record& record,
                                                 size,
                                                 workspace,
                                                 i,
-                                                !size);
+                                                kind);
             if (verified) {
                 checked_objects.emplace(identifier,
                                         CheckedObject{*verified, size});
@@ -120,8 +127,38 @@ uploads_to_replay(const transaction::Record& record,
         };
         if (const auto* chunked =
                 history::find_chunked_file(target_manifest, *hash)) {
-            for (const auto& chunk : chunked->chunks) {
-                auto verified = verify(chunk.hash, chunk.size);
+            std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+            descriptors.reserve(chunked->chunks.size());
+            for (const auto& c : chunked->chunks) {
+                descriptors.push_back({.hash = c.hash, .size = c.size});
+            }
+            const auto anchor_idx =
+                crypto::pack::select_anchor_chunk_index(descriptors);
+            if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                return std::unexpected(detail::make_error(
+                    ErrorCode::RecoveryConflict,
+                    "invalid FastCDC manifest entry during upload replay",
+                    i));
+            }
+            auto anchor_verified =
+                verify(*hash,
+                       op.size,
+                       history_storage::ContentObjectKind::Anchor);
+            if (!anchor_verified) {
+                return std::unexpected(anchor_verified.error());
+            }
+            if (!*anchor_verified) {
+                replay[i] = true;
+            }
+            for (std::size_t ci = 0; ci < chunked->chunks.size(); ++ci) {
+                if (ci == *anchor_idx) {
+                    continue;
+                }
+                const auto& chunk = chunked->chunks[ci];
+                auto verified =
+                    verify(chunk.hash,
+                           chunk.size,
+                           history_storage::ContentObjectKind::Chunk);
                 if (!verified) {
                     return std::unexpected(verified.error());
                 }
@@ -133,8 +170,13 @@ uploads_to_replay(const transaction::Record& record,
         } else {
             const auto* pack =
                 history::find_packed_blob(target_manifest, *hash);
-            auto verified = pack ? verify(pack->pack_hash, std::nullopt)
-                                 : verify(*hash, op.size);
+            auto verified =
+                pack ? verify(pack->pack_hash,
+                              std::nullopt,
+                              history_storage::ContentObjectKind::Pack)
+                     : verify(*hash,
+                              op.size,
+                              history_storage::ContentObjectKind::LooseFile);
             if (!verified) {
                 return std::unexpected(verified.error());
             }
@@ -198,7 +240,7 @@ execute(const runtime::RuntimeData& runtime_data,
         history::CommitAuthorship authorship,
         std::string* accepted_commit_id,
         bool enforce_empty_local_guard,
-        EpochAdvancementPolicy epoch_advancement) {
+        RetentionAdvancementPolicy retention_advancement) {
     auto* meter = session ? session->progress : nullptr;
     struct StagedHandoffGuard {
         StagedExecutionHandoff* handoff = nullptr;
@@ -624,6 +666,7 @@ execute(const runtime::RuntimeData& runtime_data,
             runtime_data.database_path,
             key,
             observed_input,
+            session,
             *found,
             reconciliation_result.pending_materializations,
             accepted_commit_id,
@@ -639,17 +682,23 @@ execute(const runtime::RuntimeData& runtime_data,
         notify_progress(*meter, SyncProgress{.stage = SyncStage::Publishing});
     }
     const auto layout = history_storage::derive_remote_layout(key);
-    if (auto finished = detail::finish_commit_publication(
-            *pending_publication,
-            storage,
-            layout,
-            key,
-            publication_workspace,
-            *paths,
-            *record,
-            journal_session);
-        !finished) {
-        auto failure = std::move(finished.error());
+    auto published_head = detail::finish_commit_publication(
+        *pending_publication,
+        storage,
+        layout,
+        key,
+        publication_workspace,
+        *paths,
+        *record,
+        journal_session,
+        observed_input.storage,
+        session ? session->observed_retention : std::nullopt,
+        {.min_history_depth = runtime_data.min_history_depth,
+         .min_history_age_hours = runtime_data.min_history_age_hours},
+        retention_advancement == RetentionAdvancementPolicy::ExclusivePublisher &&
+            pending_publication->pruning_time_safe);
+    if (!published_head) {
+        auto failure = std::move(published_head.error());
         if (failure.action == detail::CommitPublicationFailureAction::Rollback) {
             return fail_terminal(std::move(failure.error));
         }
@@ -657,22 +706,6 @@ execute(const runtime::RuntimeData& runtime_data,
     }
     const auto& prepared_commit = *pending_publication->prepared;
 
-    auto epoch_reference = detail::publish_transaction_epoch(
-        *paths,
-        *record,
-        journal_session,
-        storage,
-        key,
-        publication_workspace,
-        observed_input.storage,
-        prepared_commit,
-        {.min_history_depth = runtime_data.min_history_depth,
-         .min_history_age_hours = runtime_data.min_history_age_hours},
-        epoch_advancement == EpochAdvancementPolicy::ExclusivePublisher &&
-            pending_publication->pruning_time_safe);
-    if (!epoch_reference) {
-        return std::unexpected(epoch_reference.error());
-    }
     if (meter) {
         notify_progress(*meter, SyncProgress{.stage = SyncStage::Finalizing});
     }
@@ -685,10 +718,10 @@ execute(const runtime::RuntimeData& runtime_data,
                 .height = prepared_commit.commit.height,
                 .commit_id = prepared_commit.commit_id,
                 .ciphertext_id = record->ciphertext_id,
-                .epoch_id = *epoch_reference ? (**epoch_reference).epoch_id
-                                             : std::string{},
-                .epoch_sequence =
-                    *epoch_reference ? (**epoch_reference).sequence : 0,
+                .history_root = record->history_root,
+                .head_object_id = record->head_object_id,
+                .retention_id = record->retention_id,
+                .retention_sequence = record->retention_sequence,
                 .pending_materializations =
                     reconciliation_result.pending_materializations,
                 .storage_manifest = prepared_commit.commit.storage},
@@ -699,24 +732,62 @@ execute(const runtime::RuntimeData& runtime_data,
     if (accepted_commit_id != nullptr) {
         *accepted_commit_id = prepared_commit.commit_id;
     }
+    if (session != nullptr) {
+        session->observed_retention = published_head->retention;
+    }
     if (auto saved_phase = advance_phase(transaction::Phase::DatabaseCommitted);
         !saved_phase) {
         return std::unexpected(saved_phase.error());
     }
 
-    auto observed_cleanup_ids = prepared_commit.commit.parents;
-    observed_cleanup_ids.insert(
-        observed_cleanup_ids.end(),
-        observed_input.storage.ancestral_marked_heads.begin(),
-        observed_input.storage.ancestral_marked_heads.end());
-    auto post_prune = publication::prune_observed_parent_markers(
+    std::vector<history_storage::retention::VerifiedHead> all_heads;
+    std::vector<history::LoadedCommit> all_commits =
+        observed_input.storage.reachable_commits;
+    all_commits.push_back(history::LoadedCommit{
+        .id = prepared_commit.commit_id,
+        .commit = prepared_commit.commit,
+    });
+    if (observed_input.storage.history_present) {
+        if (session != nullptr && !session->observed_heads.empty()) {
+            all_heads = session->observed_heads;
+        } else {
+            auto loaded = history_storage::load_history_scoped(
+                storage, key, publication_workspace);
+            if (!loaded) {
+                return std::unexpected(detail::indeterminate_publication(
+                    loaded.error(), "HEAD cleanup"));
+            }
+            all_heads = std::move(loaded->verified_heads);
+            for (auto& commit : loaded->commits) {
+                const auto existing = std::ranges::find(
+                    all_commits, commit.id, &history::LoadedCommit::id);
+                if (existing == all_commits.end()) {
+                    all_commits.push_back(std::move(commit));
+                } else if (existing->commit.parents.empty() &&
+                           !commit.commit.parents.empty()) {
+                    *existing = std::move(commit);
+                }
+            }
+        }
+    }
+    if (std::ranges::find(all_heads,
+                          published_head->object_identifier,
+                          &history_storage::retention::VerifiedHead::object_identifier) ==
+        all_heads.end()) {
+        all_heads.push_back(*published_head);
+    }
+    const std::array<std::string, 1> surviving_active{
+        prepared_commit.commit_id};
+    auto post_prune = publication::prune_obsolete_heads(
         storage,
         layout,
-        observed_cleanup_ids,
-        observed_input.storage.marked_head_identifiers);
+        all_heads,
+        published_head->retention,
+        surviving_active,
+        all_commits);
     if (!post_prune) {
         return std::unexpected(detail::indeterminate_publication(
-            post_prune.error(), "marker pruning"));
+            post_prune.error(), "HEAD cleanup"));
     }
     if (auto saved_phase = advance_phase(transaction::Phase::CleanupCompleted);
         !saved_phase) {

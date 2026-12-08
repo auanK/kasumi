@@ -167,7 +167,7 @@ std::expected<void, MutationError> verify_uploaded_content_object(
     const platform::Workspace& workspace,
     std::size_t operation_index,
     const crypto::physical::Digest& ciphertext_digest,
-    bool is_pack = false,
+    crypto::FilePurpose purpose = crypto::FilePurpose::LooseFile,
     std::optional<std::size_t> scratch_slot = std::nullopt,
     std::optional<crypto::physical::Digest> readback_sha256 = std::nullopt);
 

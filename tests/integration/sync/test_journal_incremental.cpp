@@ -1,5 +1,6 @@
 #include "history_storage/publication.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/coordinator/detail.hpp"
 #include "application/sync/journal.hpp"
@@ -333,18 +334,22 @@ TEST_F(JournalCorrectionTest, CompleteConfirmedSuffixRemovalFailsClosed) {
 }
 
 TEST_F(JournalCorrectionTest, RollbackRoundTripsEveryField) {
-    record.phase = kasumi::transaction::Phase::EpochPrepared;
+    record.phase = kasumi::transaction::Phase::CommitVerified;
     record.commit_id = std::string(64, 'a');
     record.ciphertext_id = std::string(64, 'b');
-    record.marker_id = kasumi::application::history_storage::marker_identifier(
+    record.head_object_id = kasumi::application::history_storage::head_object(
         marker_layout,
-        {.commit_id = record.commit_id, .ciphertext_id = record.ciphertext_id});
+        {.head_id = record.commit_id,
+         .ciphertext_tag = std::string(
+             kasumi::application::history_storage::retention::
+                 ciphertext_tag_hex_size,
+             'f')});
     record.parent_ids = {std::string(64, 'c')};
-    record.epoch_vault_id = std::string(64, 'd');
-    record.epoch_id = std::string(64, 'e');
-    record.epoch_issued_at = 12;
-    record.epoch_min_history_depth = 2;
-    record.epoch_min_history_age_hours = 3;
+    record.history_root = std::string(64, 'd');
+    record.retention_id = std::string(64, 'e');
+    record.retention_sequence = 12;
+    record.retention_min_history_depth = 2;
+    record.retention_min_history_age_hours = 3;
     record.progress[0].state = kasumi::transaction::OperationState::Applied;
     record.progress[0].previous_hash = "previous";
     record.progress[0].had_original = true;
@@ -357,13 +362,13 @@ TEST_F(JournalCorrectionTest, RollbackRoundTripsEveryField) {
     record.phase = kasumi::transaction::Phase::Started;
     record.commit_id.clear();
     record.ciphertext_id.clear();
-    record.marker_id.clear();
+    record.head_object_id.clear();
     record.parent_ids.clear();
-    record.epoch_vault_id.clear();
-    record.epoch_id.clear();
-    record.epoch_issued_at = 0;
-    record.epoch_min_history_depth = 0;
-    record.epoch_min_history_age_hours = 0;
+    record.history_root.clear();
+    record.retention_id.clear();
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 0;
+    record.retention_min_history_age_hours = 0;
     record.progress[0].state = kasumi::transaction::OperationState::Pending;
     record.progress[0].previous_hash.clear();
     record.progress[0].had_original = false;
@@ -1155,25 +1160,41 @@ TEST_P(JournalInputValidationTest, ActiveAndColdRejectSameInvalidRequest) {
     else if (name == "RequiredCommitMissing")
         requested.phase = kasumi::transaction::Phase::CommitPrepared;
     else if (name == "PublicationMismatch" || name == "OversizedMarker") {
-        requested.phase = kasumi::transaction::Phase::CommitUploaded;
+        requested.phase = kasumi::transaction::Phase::HeadPublished;
         requested.commit_id.assign(64, 'a');
         requested.ciphertext_id.assign(64, 'b');
         requested.parent_ids = {std::string(64, 'c')};
-        requested.marker_id = name == "OversizedMarker"
-                                  ? std::string(4097, 'x') + "/" +
-                                        requested.commit_id + "-" +
-                                        requested.ciphertext_id
-                                  : "wrong";
+        requested.history_root.assign(64, 'd');
+        requested.retention_id.assign(64, 'e');
+        requested.retention_min_history_depth = 1;
+        requested.retention_min_history_age_hours = 1;
+        if (name == "OversizedMarker") {
+            requested.head_object_id = std::string(4097, 'x') + "/" +
+                                       requested.commit_id + "-" +
+                                       std::string(
+                                           kasumi::application::history_storage::
+                                               retention::ciphertext_tag_hex_size,
+                                           'f');
+        } else {
+            requested.phase = kasumi::transaction::Phase::CommitUploaded;
+            requested.head_object_id = "unexpected-before-verified";
+        }
     } else if (name == "DuplicateParents") {
         requested.phase = kasumi::transaction::Phase::CommitPrepared;
         requested.commit_id.assign(64, 'a');
+        requested.history_root.assign(64, 'd');
+        requested.retention_id.assign(64, 'e');
+        requested.retention_min_history_depth = 1;
+        requested.retention_min_history_age_hours = 1;
         requested.parent_ids = {std::string(64, 'b'), std::string(64, 'b')};
     } else if (name == "InvalidPendingPaths")
         requested.pending_paths = {"../escape"};
     else if (name == "UnsortedPendingPaths")
         requested.pending_paths = {"b", "a"};
-    else if (name == "InvalidEpoch")
-        requested.phase = kasumi::transaction::Phase::EpochPrepared;
+    else if (name == "InvalidEpoch") {
+        requested.phase = kasumi::transaction::Phase::CommitPrepared;
+        requested.commit_id.assign(64, 'a');
+    }
     else if (name == "PhaseRegression")
         requested.phase = kasumi::transaction::Phase::Started;
     else if (name == "ProgressRegression")
@@ -1406,20 +1427,24 @@ TEST_F(JournalSessionDurabilityTest,
        RollbackWithSessionRoundTripsEveryMutableField) {
     auto loaded = sync::journal::load(paths, key, &session);
     ASSERT_TRUE(loaded);
-    record.phase = kasumi::transaction::Phase::EpochPrepared;
+    record.phase = kasumi::transaction::Phase::CommitVerified;
     record.progress[0].state = record.progress[1].state =
         kasumi::transaction::OperationState::Applied;
     record.commit_id.assign(64, 'a');
     record.ciphertext_id.assign(64, 'b');
     record.parent_ids = {std::string(64, 'c')};
-    record.marker_id = kasumi::application::history_storage::marker_identifier(
+    record.head_object_id = kasumi::application::history_storage::head_object(
         marker_layout,
-        {.commit_id = record.commit_id, .ciphertext_id = record.ciphertext_id});
-    record.epoch_vault_id.assign(64, 'd');
-    record.epoch_id.assign(64, 'e');
-    record.epoch_issued_at = 1;
-    record.epoch_min_history_depth = 1;
-    record.epoch_min_history_age_hours = 1;
+        {.head_id = record.commit_id,
+         .ciphertext_tag = std::string(
+             kasumi::application::history_storage::retention::
+                 ciphertext_tag_hex_size,
+             'f')});
+    record.history_root.assign(64, 'd');
+    record.retention_id.assign(64, 'e');
+    record.retention_sequence = 1;
+    record.retention_min_history_depth = 1;
+    record.retention_min_history_age_hours = 1;
     record.observed_pending_paths = {"before"};
     record.pending_paths = {"after"};
     ASSERT_TRUE(sync::journal::save(
@@ -1427,13 +1452,13 @@ TEST_F(JournalSessionDurabilityTest,
     record.phase = kasumi::transaction::Phase::Started;
     record.commit_id.clear();
     record.ciphertext_id.clear();
-    record.marker_id.clear();
+    record.head_object_id.clear();
     record.parent_ids.clear();
-    record.epoch_vault_id.clear();
-    record.epoch_id.clear();
-    record.epoch_issued_at = 0;
-    record.epoch_min_history_depth = 0;
-    record.epoch_min_history_age_hours = 0;
+    record.history_root.clear();
+    record.retention_id.clear();
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 0;
+    record.retention_min_history_age_hours = 0;
     record.observed_pending_paths.clear();
     record.pending_paths.clear();
     record.progress[0].state = record.progress[1].state =

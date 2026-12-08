@@ -1,6 +1,7 @@
 #include "application/inspection/restore.hpp"
 
 #include "application/concurrency.hpp"
+#include "history_storage/remote_layout.hpp"
 #include "application/inspection/content.hpp"
 #include "application/inspection/destination.hpp"
 #include "application/inspection/error.hpp"
@@ -152,8 +153,10 @@ inspection::restore_remote_tree(
         enum class Kind {
             Loose,
             Chunk,
+            Anchor,
             Pack
         } kind;
+        std::uint32_t anchor_chunk_size = 0;
     };
     using Kind = RestoreObject::Kind;
     std::vector<RestoreObject> objects;
@@ -176,7 +179,30 @@ inspection::restore_remote_tree(
                 entry->second.push_back(item.row);
             } else if (const auto* chunked = history::find_chunked_file(
                            manifest, item.row->hash)) {
+                std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+                descriptors.reserve(chunked->chunks.size());
                 for (const auto& chunk : chunked->chunks) {
+                    descriptors.push_back(
+                        {.hash = chunk.hash, .size = chunk.size});
+                }
+                const auto anchor_idx =
+                    crypto::pack::select_anchor_chunk_index(descriptors);
+                if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                    return fail(operation,
+                                InspectionErrorCode::RemoteContentInvalid,
+                                "cannot select K2 anchor chunk for restore");
+                }
+                objects.push_back(RestoreObject{
+                    .hash = item.row->hash,
+                    .size = item.row->size,
+                    .kind = Kind::Anchor,
+                    .anchor_chunk_size = chunked->chunks[*anchor_idx].size,
+                });
+                for (std::size_t ci = 0; ci < chunked->chunks.size(); ++ci) {
+                    if (ci == *anchor_idx) {
+                        continue;
+                    }
+                    const auto& chunk = chunked->chunks[ci];
                     if (chunk_hashes.insert(chunk.hash).second) {
                         objects.push_back(
                             {chunk.hash, chunk.size, Kind::Chunk});
@@ -213,9 +239,12 @@ inspection::restore_remote_tree(
         const auto hex = hash_hex(object.hash);
         const bool is_pack = object.kind == Kind::Pack;
         const bool is_chunk = object.kind == Kind::Chunk;
-        const auto content_id =
-            is_pack ? crypto::pack_identifier(context.key, object.hash)
-                    : crypto::content_identifier(context.key, object.hash);
+        const bool is_anchor = object.kind == Kind::Anchor;
+        const auto content_id = history_storage::content_object(
+            context.layout,
+            is_pack     ? crypto::pack_identifier(context.key, object.hash)
+            : is_anchor ? crypto::anchor_identifier(context.key, object.hash)
+                        : crypto::content_identifier(context.key, object.hash));
         const auto encrypted =
             workspace / ("restore-" + std::to_string(index) + ".enc");
         if (auto downloaded =
@@ -227,10 +256,13 @@ inspection::restore_remote_tree(
                 operation,
                 not_found ? InspectionErrorCode::RemoteContentNotFound
                           : InspectionErrorCode::RemoteObservationFailure,
-                not_found ? (is_chunk ? "remote file chunk not found"
-                                      : "remote file content not found")
-                          : (is_chunk ? "failed to download remote chunk"
-                                      : "failed to download remote content"));
+                not_found
+                    ? (is_anchor ? "remote file anchor not found"
+                       : is_chunk ? "remote file chunk not found"
+                                  : "remote file content not found")
+                    : (is_anchor ? "failed to download remote anchor"
+                       : is_chunk ? "failed to download remote chunk"
+                                  : "failed to download remote content"));
         }
         if (is_pack) {
             const auto extract_dir = workspace / ("pack-" + hex);
@@ -281,11 +313,46 @@ inspection::restore_remote_tree(
                         "extracted member failed cryptographic authentication");
                 }
             }
+        } else if (is_anchor) {
+            auto verified = crypto::pack::load_verified_anchor(
+                encrypted, context.key, object.hash);
+            if (!verified || verified->metadata.file_size != object.size) {
+                return fail(operation,
+                            InspectionErrorCode::RemoteContentInvalid,
+                            "remote anchor failed cryptographic authentication");
+            }
+            struct AnchorWipeGuard {
+                crypto::pack::VerifiedAnchor& value;
+                ~AnchorWipeGuard() noexcept {
+                    crypto::pack::wipe_verified_anchor(value);
+                }
+            } wipe_anchor{*verified};
+            const auto payload = crypto::pack::anchor_payload(*verified);
+            if (!payload || payload->size() != object.anchor_chunk_size) {
+                return fail(operation,
+                            InspectionErrorCode::RemoteContentInvalid,
+                            "remote anchor payload size mismatch");
+            }
+            const auto anchor_plain =
+                workspace / ("anchor-" + hex + ".plain");
+            const std::string_view bytes{
+                reinterpret_cast<const char*>(payload->data()),
+                payload->size()};
+            if (auto written = platform::private_storage::write_atomically(
+                    anchor_plain, bytes);
+                !written) {
+                return dest_fail(operation,
+                                 "failed to stage anchor payload: " +
+                                     written.error());
+            }
         } else {
             const auto plaintext = is_chunk
                                        ? workspace / ("chunk-" + hex + ".plain")
                                        : workspace / ("plain-" + hex);
-            if (!crypto::decrypt_file(encrypted, plaintext, context.key) ||
+            const auto purpose = is_chunk ? crypto::FilePurpose::Chunk
+                                          : crypto::FilePurpose::LooseFile;
+            if (!crypto::decrypt_file(
+                    encrypted, plaintext, context.key, purpose) ||
                 !crypto::content::verify_file(plaintext, hex, object.size)) {
                 return fail(
                     operation,
@@ -360,7 +427,20 @@ inspection::restore_remote_tree(
                 return dest_fail(operation,
                                  "failed to open temporary download file");
             }
+            std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+            descriptors.reserve(chunked->chunks.size());
             for (const auto& chunk : chunked->chunks) {
+                descriptors.push_back({.hash = chunk.hash, .size = chunk.size});
+            }
+            const auto anchor_idx =
+                crypto::pack::select_anchor_chunk_index(descriptors);
+            if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                return fail(operation,
+                            InspectionErrorCode::RemoteContentInvalid,
+                            "cannot select K2 anchor chunk during restore");
+            }
+            for (std::size_t ci = 0; ci < chunked->chunks.size(); ++ci) {
+                const auto& chunk = chunked->chunks[ci];
                 if (platform::cancellation::requested()) {
                     static_cast<void>(
                         platform::private_storage::remove_private_file_if_owned(
@@ -368,7 +448,10 @@ inspection::restore_remote_tree(
                     return obs_fail(operation, "restore cancelled by user");
                 }
                 const auto chunk_plain =
-                    workspace / ("chunk-" + hash_hex(chunk.hash) + ".plain");
+                    (ci == *anchor_idx)
+                        ? (workspace / ("anchor-" + lhex + ".plain"))
+                        : (workspace /
+                           ("chunk-" + hash_hex(chunk.hash) + ".plain"));
                 bool write_failed = false;
                 auto streamed = platform::private_storage::stream_regular_file(
                     chunk_plain,

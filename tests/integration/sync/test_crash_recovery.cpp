@@ -207,8 +207,10 @@ struct CrashFixture {
     }
 
     std::string content_id(std::string_view contents) const {
-        return kasumi::crypto::content_identifier(
-            key_, kasumi::hasher::hash_string(contents));
+        return kasumi::application::history_storage::content_object(
+            kasumi::application::history_storage::derive_remote_layout(key_),
+            kasumi::crypto::content_identifier(
+                key_, kasumi::hasher::hash_string(contents)));
     }
 
     std::optional<std::string> add_orphan(std::string_view contents,
@@ -230,7 +232,11 @@ struct CrashFixture {
             return std::nullopt;
         }
         const auto identifier =
-            kasumi::crypto::content_identifier(key_, result->plaintext_hash);
+            kasumi::application::history_storage::content_object(
+                kasumi::application::history_storage::derive_remote_layout(
+                    key_),
+                kasumi::crypto::content_identifier(key_,
+                                                   result->plaintext_hash));
         if (!kasumi::transport::put(raw_storage_, encrypted, identifier)) {
             return std::nullopt;
         }
@@ -610,16 +616,18 @@ testing::AssertionResult expect_crash_point(const ChildRun& child,
 TEST(SyncGcCrashTest, KilledAfterRepairPutBeforeCheckpointRecoversSafely) {
     CrashFixture fixture;
     ASSERT_TRUE(fixture.valid());
-    fixture.write("repair.txt", "crash repair content");
+    const std::string repair_payload =
+        "crash repair content-" + std::string(260U * 1024U, 'r');
+    fixture.write("repair.txt", repair_payload);
     ASSERT_TRUE(fixture.sync().has_value());
     auto before = fixture.state();
     ASSERT_TRUE(before.has_value() && *before);
-    const auto content_id = fixture.content_id("crash repair content");
+    const auto content_id = fixture.content_id(repair_payload);
     auto removed = kasumi::transport::remove(fixture.storage(), content_id);
     ASSERT_TRUE(removed.has_value());
     ASSERT_EQ(*removed, kasumi::transport::Removal::Removed);
     ASSERT_TRUE(std::filesystem::exists(fixture.local() / "repair.txt"));
-    fixture.write("repair-copy.txt", "crash repair content");
+    fixture.write("repair-copy.txt", repair_payload);
     fixture.reset_content_puts();
 
     const auto signal = fixture.profile() / "crash-r01.signal";

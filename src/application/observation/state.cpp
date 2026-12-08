@@ -118,14 +118,17 @@ load_remote_ignore_list(transport::Transport& storage,
     }
     const auto encrypted = temporary->get()->workspace.root / "ignore.enc";
     const auto plaintext = temporary->get()->workspace.root / "ignore.txt";
-    const auto identifier = crypto::content_identifier(key, row.hash);
+    const auto layout = history_storage::derive_remote_layout(key);
+    const auto identifier = history_storage::content_object(
+        layout, crypto::content_identifier(key, row.hash));
     const auto downloaded = transport::get(storage, identifier, encrypted);
     if (!downloaded) {
         return std::unexpected("could not read authenticated remote "
                                ".kasumiignore: " +
                                downloaded.error().message);
     }
-    if (!crypto::decrypt_file(encrypted, plaintext, key) ||
+    if (!crypto::decrypt_file(
+            encrypted, plaintext, key, crypto::FilePurpose::LooseFile) ||
         !crypto::content::verify_file(
             plaintext, hash_hex(row.hash), row.size)) {
         return std::unexpected(
@@ -200,21 +203,23 @@ reconciliation::StorageState to_storage_state(history::StorageView& observed) {
         .logical_heads = std::move(observed.logical_heads),
         .ancestral_marked_heads = std::move(observed.ancestral_marked_heads),
         .storage_manifest = std::move(observed.storage_manifest),
+        .history_root = std::move(observed.history_root),
         .generation = observed.observed_height,
         .history_present = observed.history_present,
         .history_has_conflicts = observed.has_conflicts,
     };
-    if (observed.epoch) {
-        result.epoch_vault_id = observed.epoch->value.vault_id;
-        result.epoch_id = observed.epoch->reference.epoch_id;
-        result.epoch_sequence = observed.epoch->value.sequence;
-        result.epoch_policy = reconciliation::EpochRetentionPolicy{
-            .min_history_depth = observed.epoch->value.policy.min_history_depth,
+    if (observed.retention) {
+        const auto ref = observed.retention->reference();
+        result.retention_id = ref.retention_id;
+        result.retention_sequence = ref.sequence;
+        result.retention_policy = reconciliation::RetentionPolicy{
+            .min_history_depth = observed.retention->state.policy.min_history_depth,
             .min_history_age_hours =
-                observed.epoch->value.policy.min_history_age_hours};
-        result.epoch_anchors.reserve(observed.epoch->value.anchors.size());
-        for (const auto& anchor : observed.epoch->value.anchors) {
-            result.epoch_anchors.push_back(
+                observed.retention->state.policy.min_history_age_hours};
+        result.retention_anchors.reserve(
+            observed.retention->state.current_frontier.size());
+        for (const auto& anchor : observed.retention->state.current_frontier) {
+            result.retention_anchors.push_back(
                 {.commit_id = anchor.commit_id, .height = anchor.height});
         }
     }
@@ -388,7 +393,7 @@ collect_reconciliation_input(
     transport::Transport& storage,
     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
     bool audit_storage_objects,
-    std::span<const std::string> trusted_marker_identifiers,
+    std::span<const std::string> trusted_head_identifiers,
     LocalObservationSession* session,
     const std::function<void()>& on_proven_local_change) {
     std::expected<LocalTreeObservation, std::string> local_observation;
@@ -455,6 +460,7 @@ collect_reconciliation_input(
         !std::filesystem::exists(history_workspace, workspace_error)) {
         history_workspace = runtime_data.local_dir.parent_path();
     }
+    const auto layout = history_storage::derive_remote_layout(key);
     history::ObservationHints hints;
     if (input.base_state_present) {
         hints = history::make_observation_hints(
@@ -463,21 +469,22 @@ collect_reconciliation_input(
                 .height = input.local_generation,
                 .commit_id = input.base_commit_id,
                 .ciphertext_id = input.base_ciphertext_id,
-                .epoch_id = (*persisted)->epoch_id,
-                .epoch_sequence = (*persisted)->epoch_sequence,
+                .history_root = (*persisted)->history_root,
+                .head_object_id = (*persisted)->head_object_id,
+                .retention_id = (*persisted)->retention_id,
+                .retention_sequence = (*persisted)->retention_sequence,
                 .storage_manifest = (*persisted)->storage_manifest},
-            history_storage::derive_remote_layout(key));
+            layout);
     }
-    const auto& derived_trusted_markers = hints.trusted_marker_identifiers;
-    std::span<const std::string> effective_trusted_markers{};
+    const auto& derived_trusted_heads = hints.trusted_head_identifiers;
+    std::span<const std::string> effective_trusted_heads{};
     if (!audit_storage_objects) {
-        effective_trusted_markers =
-            derived_trusted_markers.empty()
-                ? trusted_marker_identifiers
-                : std::span<const std::string>{derived_trusted_markers};
+        effective_trusted_heads =
+            derived_trusted_heads.empty()
+                ? trusted_head_identifiers
+                : std::span<const std::string>{derived_trusted_heads};
     }
-    const auto history_namespace =
-        history_storage::derive_remote_layout(key).history_prefix;
+    const auto history_namespace = layout.history_prefix;
     if (session && !audit_storage_objects &&
         session->history_namespace == history_namespace) {
         if (!hints.frontier) {
@@ -485,9 +492,15 @@ collect_reconciliation_input(
         }
         hints.frontier->observed_variants =
             session->history_reads.observed_variants;
-        hints.frontier->observed_markers =
-            session->history_reads.observed_markers;
-        hints.frontier->observed_epoch = session->history_reads.observed_epoch;
+        hints.frontier->observed_head_identifiers =
+            session->history_reads.observed_head_identifiers;
+        if (hints.frontier->history_root.empty()) {
+            hints.frontier->history_root = session->history_reads.history_root;
+        }
+        if (!hints.frontier->accepted_retention) {
+            hints.frontier->accepted_retention =
+                session->history_reads.accepted_retention;
+        }
     }
     if (session && session->progress) {
         session->progress->observing_remote.store(true,
@@ -499,7 +512,7 @@ collect_reconciliation_input(
                          history_workspace,
                          audit_storage_objects,
                          hints.frontier ? &*hints.frontier : nullptr,
-                         effective_trusted_markers);
+                         effective_trusted_heads);
     if (session && session->progress) {
         session->progress->observing_remote.store(false,
                                                   std::memory_order_relaxed);
@@ -522,11 +535,14 @@ collect_reconciliation_input(
         session->history_namespace = history_namespace;
         session->history_reads.observed_variants =
             observed->authenticated_commit_variants;
-        session->history_reads.observed_markers =
+        session->history_reads.observed_head_identifiers =
             observed->marked_head_identifiers;
-        session->history_reads.observed_epoch =
-            observed->epoch ? std::optional{observed->epoch->reference}
-                            : std::nullopt;
+        session->history_reads.history_root = observed->history_root;
+        session->history_reads.accepted_retention =
+            observed->retention ? std::optional{observed->retention->reference()}
+                                : std::nullopt;
+        session->observed_retention = observed->retention;
+        session->observed_heads = observed->verified_heads;
     }
     input.storage = to_storage_state(*observed);
     if (input.base_state_present) {
@@ -535,22 +551,30 @@ collect_reconciliation_input(
                 reconciliation::ErrorCode::MissingStorageHistory,
                 "remote history is missing for the persisted local base"));
         }
+        if (!(*persisted)->history_root.empty() &&
+            input.storage.history_root != (*persisted)->history_root) {
+            return std::unexpected(state_error(
+                reconciliation::ErrorCode::StorageHistoryRegression,
+                "remote history identity does not match persisted vault history_root"));
+        }
         const auto found =
             std::ranges::find(input.storage.reachable_commits,
                               input.base_commit_id,
                               &kasumi::history::LoadedCommit::id);
         if (found == input.storage.reachable_commits.end()) {
-            const bool epoch_advanced =
-                observed->epoch && ((*persisted)->epoch_id.empty() ||
-                                    observed->epoch->value.sequence >
-                                        (*persisted)->epoch_sequence);
+            const bool retention_advanced =
+                observed->retention &&
+                ((*persisted)->retention_id.empty() ||
+                 observed->retention->sequence() >
+                     (*persisted)->retention_sequence);
             const bool height_could_be_pruned =
-                observed->epoch &&
+                observed->retention &&
                 std::ranges::any_of(
-                    observed->epoch->value.anchors, [&](const auto& anchor) {
+                    observed->retention->state.current_frontier,
+                    [&](const auto& anchor) {
                         return input.local_generation < anchor.height;
                     });
-            if (!epoch_advanced || !height_could_be_pruned) {
+            if (!retention_advanced || !height_could_be_pruned) {
                 return std::unexpected(state_error(
                     reconciliation::ErrorCode::StorageHistoryRegression,
                     "local base commit is not reachable from storage"));

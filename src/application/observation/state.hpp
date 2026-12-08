@@ -51,6 +51,9 @@ struct LocalObservationSession {
     bool cache_dirty = false;
     std::string history_namespace;
     history_storage::KnownHistoryFrontier history_reads;
+    std::optional<history_storage::retention::VerifiedRetention>
+        observed_retention;
+    std::vector<history_storage::retention::VerifiedHead> observed_heads;
     ProgressMeter* progress = nullptr;
     bool has_db_stamp = false;
     DatabaseMetadataStamp main_db_stamp{};
@@ -119,7 +122,7 @@ collect_reconciliation_input(
     transport::Transport& storage,
     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
     bool audit_storage_objects,
-    std::span<const std::string> trusted_marker_identifiers = {},
+    std::span<const std::string> trusted_head_identifiers = {},
     LocalObservationSession* session = nullptr,
     const std::function<void()>& on_proven_local_change = {});
 

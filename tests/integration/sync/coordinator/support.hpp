@@ -1,8 +1,8 @@
 #ifndef KASUMI_TEST_COORDINATOR_SUPPORT_HPP
 #define KASUMI_TEST_COORDINATOR_SUPPORT_HPP
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/journal.hpp"
@@ -72,7 +72,6 @@ struct AmbiguousPublicationState {
     std::size_t put_count = 0;
     std::vector<std::string> put_identifiers;
     std::size_t content_put_count = 0;
-    std::size_t epoch_put_count = 0;
     std::size_t remove_count = 0;
     std::size_t fail_list_at = 0;
     bool fail_marker_put = false;
@@ -80,19 +79,15 @@ struct AmbiguousPublicationState {
     bool fail_marker_get = false;
     bool fail_content_put_after_store = false;
     std::size_t fail_content_put_at = 0;
-    bool fail_epoch_put = false;
-    bool persist_epoch_on_put_failure = false;
-    bool fail_epoch_put_after_store = false;
-    bool fail_epoch_get = false;
-    std::vector<std::vector<std::string>> scripted_epoch_listings;
-    std::size_t scripted_epoch_listing_index = 0;
-    std::string epoch_listing_prefix;
+    std::vector<std::vector<std::string>> scripted_head_listings;
+    std::size_t scripted_head_listing_index = 0;
+    std::string head_listing_prefix;
     bool fail_content_get = false;
     std::function<kasumi::transport::Result()> on_content_get;
     UploadCorruption upload_corruption = UploadCorruption::None;
     bool claim_present_after_upload = false;
-    std::function<void()> on_epoch_verified;
-    bool epoch_verified_callback_fired = false;
+    std::function<void()> on_head_verified;
+    bool head_verified_callback_fired = false;
 };
 
 struct ReobserveTransportState {
@@ -145,7 +140,11 @@ kasumi::TimestampNs canonical_mtime(std::filesystem::file_time_type value);
 
 kasumi::TimestampNs canonical_mtime(const std::filesystem::path& path);
 
-kasumi::application::history_storage::epoch::SealedEpoch set_test_genesis_epoch(
+std::string test_history_root(
+    std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key);
+
+kasumi::application::history_storage::retention::VerifiedRetention
+set_test_genesis_retention(
     kasumi::transaction::Record& record,
     std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key);
 
@@ -161,7 +160,11 @@ std::string save_recovery_record(
     std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
     std::string commit_id = std::string(64, 'a'),
     std::string ciphertext_id = std::string(64, 'b'),
-    std::vector<std::string> parent_ids = {});
+    std::vector<std::string> parent_ids = {},
+    std::string head_object_id = {},
+    std::string history_root = {},
+    std::string retention_id = {},
+    std::uint64_t retention_sequence = 0);
 
 kasumi::runtime::RuntimeData make_runtime(const std::filesystem::path& profile,
                                           const std::filesystem::path& local,
@@ -188,6 +191,12 @@ kasumi::reconciliation::Input empty_publication_input();
 
 void add_reachable_head(kasumi::reconciliation::Input& input,
                         std::string head = std::string(64, 'a'));
+
+void seed_reachable_head(
+    kasumi::transport::Transport& storage,
+    std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+    const std::filesystem::path& workspace,
+    kasumi::reconciliation::Input& input);
 
 kasumi::NodeRow dir_row(std::string path, kasumi::TimestampNs mtime = 0);
 

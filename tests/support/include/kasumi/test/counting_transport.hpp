@@ -13,6 +13,22 @@
 namespace kasumi::test {
 
 inline bool is_content_identifier(std::string_view identifier) noexcept {
+    // K2 content objects have shape: k2/<8hex>/<64hex> (length 76)
+    if (identifier.starts_with("k2/")) {
+        if (identifier.size() != 76U || identifier[11] != '/') {
+            return false;
+        }
+        const auto is_hex = [](std::string_view s) noexcept {
+            for (char c : s) {
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return is_hex(identifier.substr(3, 8)) &&
+               is_hex(identifier.substr(12, 64));
+    }
     return !identifier.empty() &&
            identifier.find('/') == std::string_view::npos;
 }

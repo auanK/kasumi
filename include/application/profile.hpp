@@ -488,8 +488,9 @@ struct ProfileConnectionReport {
     bool ready = false;
     RemoteVaultState vault_state = RemoteVaultState::TransportFailure;
     std::size_t head_count = 0;
-    std::optional<std::uint64_t> epoch_sequence;
-    std::string epoch_id;
+    std::string history_root;
+    std::optional<std::uint64_t> retention_sequence;
+    std::string retention_id;
     std::string detail;
 };
 

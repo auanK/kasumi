@@ -1,4 +1,5 @@
 #include "application/concurrency.hpp"
+#include "history_storage/remote_layout.hpp"
 #include "application/progress.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/mutation/detail.hpp"
@@ -36,14 +37,23 @@ namespace {
 
 using detail::next_chunk_window;
 
+std::string_view trim_trailing_slash(std::string_view prefix) noexcept {
+    while (!prefix.empty() && prefix.back() == '/') {
+        prefix.remove_suffix(1);
+    }
+    return prefix;
+}
+
 bool batch_fetch_objects(transport::Transport& storage,
+                         const history_storage::RemoteLayout& layout,
                          const std::filesystem::path& dir,
-                         const std::vector<std::string>& ids,
+                         const std::vector<std::string>& raw_ids,
                          std::size_t transfers = 0) {
-    if (ids.size() >= 2 && storage.storage.get_batch != nullptr) {
+    if (raw_ids.size() >= 2 && storage.storage.get_batch != nullptr) {
         transport::GetBatch req;
         req.destination_root = dir;
-        req.identifiers = ids;
+        req.source_prefix = std::string{trim_trailing_slash(layout.objects_prefix)};
+        req.identifiers = raw_ids;
         req.max_parallel_transfers = transfers;
         if (transport::get_batch(storage, req)) {
             return true;
@@ -227,11 +237,26 @@ mutation::MutationResult detail::apply_chunked_download(
                 return true;
             };
 
+            std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+            descriptors.reserve(entry.chunks.size());
+            for (const auto& chunk : entry.chunks) {
+                descriptors.push_back(crypto::pack::AnchorChunkDescriptor{
+                    .hash = chunk.hash, .size = chunk.size});
+            }
+            const auto anchor_idx =
+                crypto::pack::select_anchor_chunk_index(descriptors);
+            if (!anchor_idx || *anchor_idx >= entry.chunks.size()) {
+                return fail(mutation::MutationErrorCode::IntegrityMismatch,
+                            "cannot select FastCDC anchor chunk for download");
+            }
+            const auto layout = history_storage::derive_remote_layout(key);
+
             std::unordered_map<Hash,
                                std::pair<std::uint64_t, std::uint32_t>,
                                ChunkHashKey>
                 current_file_slices;
             std::uint64_t offset = 0;
+            std::size_t window_base_index = 0;
             for (std::span<const history::ChunkSlice> pending{entry.chunks};
                  !pending.empty();) {
                 const auto window = next_chunk_window(pending);
@@ -242,9 +267,11 @@ mutation::MutationResult detail::apply_chunked_download(
                 }
 
                 HashSet scheduled{0, hash_key};
-                std::vector<const history::ChunkSlice*> fetch;
-                std::vector<std::string> ids;
-                for (const auto& chunk : window) {
+                bool anchor_scheduled = false;
+                std::size_t fetch_count = 0;
+                std::vector<std::string> raw_ids;
+                for (std::size_t wi = 0; wi < window.size(); ++wi) {
+                    const auto& chunk = window[wi];
                     if (current_file_slices.contains(chunk.hash)) {
                         continue;
                     }
@@ -264,9 +291,17 @@ mutation::MutationResult detail::apply_chunked_download(
                         }
                         session.downloaded_slices.erase(prior_it);
                     }
-                    if (scheduled.insert(chunk.hash).second) {
-                        fetch.push_back(&chunk);
-                        ids.push_back(
+                    const std::size_t global_idx = window_base_index + wi;
+                    if (global_idx == *anchor_idx) {
+                        if (!anchor_scheduled) {
+                            anchor_scheduled = true;
+                            ++fetch_count;
+                            raw_ids.push_back(
+                                crypto::anchor_identifier(key, entry.file_hash));
+                        }
+                    } else if (scheduled.insert(chunk.hash).second) {
+                        ++fetch_count;
+                        raw_ids.push_back(
                             crypto::content_identifier(key, chunk.hash));
                     }
                 }
@@ -280,20 +315,23 @@ mutation::MutationResult detail::apply_chunked_download(
                             std::filesystem::remove(dir / id, ignored);
                         }
                     }
-                } dl_cleanup{session.chunk_dl_dir, ids};
+                } dl_cleanup{session.chunk_dl_dir, raw_ids};
 
-                if (!fetch.empty()) {
+                if (fetch_count > 0) {
                     if (meter)
                         begin_progress_phase(*meter,
                                              Activity::Downloading,
-                                             fetch.size(),
+                                             fetch_count,
                                              0,
                                              window.size() ==
                                                      entry.chunks.size()
                                                  ? &operation.path
                                                  : nullptr);
-                    batch_fetch_objects(
-                        storage, session.chunk_dl_dir, ids, parallelism);
+                    batch_fetch_objects(storage,
+                                        layout,
+                                        session.chunk_dl_dir,
+                                        raw_ids,
+                                        parallelism);
                     if (platform::cancellation::requested()) {
                         return fail(
                             mutation::MutationErrorCode::TransportFailure,
@@ -301,10 +339,10 @@ mutation::MutationResult detail::apply_chunked_download(
                     }
 
                     std::vector<std::optional<mutation::MutationError>> errors(
-                        fetch.size());
+                        fetch_count);
                     application::parallel_for_indexed(
-                        fetch.size(), parallelism, [&](std::size_t i) {
-                            const auto enc = session.chunk_dl_dir / ids[i];
+                        fetch_count, parallelism, [&](std::size_t i) {
+                            const auto enc = session.chunk_dl_dir / raw_ids[i];
                             std::error_code status_error;
                             const auto status = std::filesystem::symlink_status(
                                 enc, status_error);
@@ -315,8 +353,11 @@ mutation::MutationResult detail::apply_chunked_download(
                                  status.type() ==
                                      std::filesystem::file_type::not_found);
                             if (absent) {
-                                auto fetched =
-                                    transport::get(storage, ids[i], enc);
+                                auto fetched = transport::get(
+                                    storage,
+                                    history_storage::content_object(
+                                        layout, raw_ids[i]),
+                                    enc);
                                 if (!fetched) {
                                     errors[i] = mutation::detail::make_error(
                                         fetched.error().code ==
@@ -358,7 +399,9 @@ mutation::MutationResult detail::apply_chunked_download(
                         *meter, Activity::Installing, window.size());
                 mutation_fault_test::hit("fastcdc_chunks_ready",
                                          session.chunk_dl_dir);
-                for (const auto& chunk : window) {
+                for (std::size_t wi = 0; wi < window.size(); ++wi) {
+                    const auto& chunk = window[wi];
+                    const std::size_t global_idx = window_base_index + wi;
                     if (const auto local_it =
                             session.local_seeds.find(chunk.hash);
                         local_it != session.local_seeds.end()) {
@@ -395,6 +438,57 @@ mutation::MutationResult detail::apply_chunked_download(
                                 mutation::MutationErrorCode::IntegrityMismatch,
                                 "previously staged FastCDC chunk changed");
                         }
+                    } else if (global_idx == *anchor_idx) {
+                        const auto enc =
+                            session.chunk_dl_dir /
+                            crypto::anchor_identifier(key, entry.file_hash);
+                        auto anchor = crypto::pack::load_verified_anchor(
+                            enc, key, entry.file_hash);
+                        std::error_code ec;
+                        std::filesystem::remove(enc, ec);
+                        if (!anchor) {
+                            return fail(
+                                mutation::MutationErrorCode::CryptoFailure,
+                                "FastCDC anchor failed authentication: " +
+                                    anchor.error());
+                        }
+                        struct AnchorWipeGuard {
+                            crypto::pack::VerifiedAnchor& value;
+                            ~AnchorWipeGuard() noexcept {
+                                crypto::pack::wipe_verified_anchor(value);
+                            }
+                        } wipe_anchor{*anchor};
+                        if (anchor->metadata.anchor_index != *anchor_idx ||
+                            anchor->metadata.file_size != entry.file_size ||
+                            anchor->metadata.chunks != descriptors) {
+                            return fail(
+                                mutation::MutationErrorCode::IntegrityMismatch,
+                                "FastCDC anchor recipe does not match commit "
+                                "storage manifest");
+                        }
+                        const auto payload =
+                            crypto::pack::anchor_payload(*anchor);
+                        if (!payload || payload->size() != chunk.size) {
+                            return fail(
+                                mutation::MutationErrorCode::IntegrityMismatch,
+                                "FastCDC anchor payload size mismatch");
+                        }
+                        write_failed = false;
+                        if (!append(*payload)) {
+                            return fail(
+                                write_failed
+                                    ? mutation::MutationErrorCode::LocalIo
+                                    : mutation::MutationErrorCode::
+                                          CryptoFailure,
+                                "failed to write FastCDC anchor to "
+                                "destination");
+                        }
+                        if (ec) {
+                            return fail(
+                                mutation::MutationErrorCode::LocalIo,
+                                "failed to remove encrypted FastCDC anchor: " +
+                                    ec.message());
+                        }
                     } else {
                         const auto enc =
                             session.chunk_dl_dir /
@@ -404,7 +498,7 @@ mutation::MutationResult detail::apply_chunked_download(
                             enc,
                             key,
                             append,
-                            crypto::FilePurpose::Content,
+                            crypto::FilePurpose::Chunk,
                             chunk.size,
                             &chunk.hash);
                         std::error_code ec;
@@ -438,6 +532,7 @@ mutation::MutationResult detail::apply_chunked_download(
                     if (meter)
                         progress_add(meter->work);
                 }
+                window_base_index += window.size();
             }
 
             ps::close_private_file(*private_out);
@@ -555,6 +650,7 @@ detail::apply_packed_downloads(
                                          pack_jobs.front().first_op_index)};
     }
 
+    const auto layout = history_storage::derive_remote_layout(key);
     const auto concurrency = std::max<std::size_t>(1, parallelism);
     for (std::span<const PackDownloadJob> pending{pack_jobs};
          !pending.empty();) {
@@ -579,7 +675,7 @@ detail::apply_packed_downloads(
             begin_progress_phase(*meter, Activity::Downloading, ids.size());
         }
         const bool batch_ok =
-            batch_fetch_objects(storage, dl_dir, ids, concurrency);
+            batch_fetch_objects(storage, layout, dl_dir, ids, concurrency);
         if (platform::cancellation::requested()) {
             const auto first_op = window.front().first_op_index;
             return std::optional<mutation::MutationError>{
@@ -610,8 +706,10 @@ detail::apply_packed_downloads(
                     (!status_error &&
                      status.type() == std::filesystem::file_type::not_found);
                 if (absent) {
-                    auto fetched =
-                        transport::get(storage, job.identifier, enc_path);
+                    auto fetched = transport::get(
+                        storage,
+                        history_storage::content_object(layout, job.identifier),
+                        enc_path);
                     if (!fetched) {
                         errors[i] = mutation::detail::make_error(
                             fetched.error().code ==

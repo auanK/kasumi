@@ -1,6 +1,6 @@
 #define KASUMI_TEST_HISTORY_STORAGE_NO_ERROR_CODE_ALIAS
 #include "application/execute.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/publication.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -537,8 +537,9 @@ TEST(RepackTest,
     const auto dry = repack::execute(runtime_a, *inner, key, {.dry_run = true});
     ASSERT_TRUE(dry.has_value());
     ASSERT_EQ(dry->plan.new_packs.size(), 1U);
-    const auto target_pack_id =
-        kasumi::crypto::pack_identifier(key, dry->plan.new_packs[0].pack_hash);
+    const auto target_pack_id = history_storage::content_object(
+        layout,
+        kasumi::crypto::pack_identifier(key, dry->plan.new_packs[0].pack_hash));
 
     std::string concurrent_commit_id;
     auto wrapped =
@@ -568,10 +569,10 @@ TEST(RepackTest,
         runtime_a.storage_location, runtime_a.local_dir);
     ASSERT_TRUE(check_storage.has_value());
     EXPECT_TRUE(protocol::active_writers(*check_storage, layout)->empty());
-    const auto heads =
-        history_storage::list_remote_head_commit_ids(*check_storage, layout);
-    ASSERT_TRUE(heads.has_value());
-    EXPECT_EQ(*heads, std::vector{concurrent_commit_id});
+    const auto loaded_heads = history_storage::load_history(
+        *check_storage, key, kasumi::test::workspace_root(ws));
+    ASSERT_TRUE(loaded_heads.has_value());
+    EXPECT_EQ(loaded_heads->marked_heads, std::vector{concurrent_commit_id});
 }
 
 TEST(RepackTest, DryRunRefusesPendingJournalWithoutMutatingFiles) {
@@ -617,12 +618,13 @@ TEST(RepackTest, DryRunRefusesPendingJournalWithoutMutatingFiles) {
               kasumi::application::sync::journal::InspectionResult::Active);
 }
 
-TEST(RepackTest, OldDirtyPackIsCollectedByGcAfterEpochAdvances) {
+TEST(RepackTest, OldDirtyPackIsCollectedByGcAfterRetentionAdvances) {
     const auto ws = kasumi::test::make_temp_workspace("repack-gc-collect");
     const auto remote = kasumi::test::workspace_path(ws, "remote");
     init_remote(remote);
     const auto machine = create_machine(ws, "a", remote);
     const auto key = test_key();
+    const auto layout = history_storage::derive_remote_layout(key);
 
     for (int i = 0; i < 18; ++i) {
         write_settled_file(machine.local_dir /
@@ -636,7 +638,8 @@ TEST(RepackTest, OldDirtyPackIsCollectedByGcAfterEpochAdvances) {
         kasumi::state_storage::load_state(runtime.database_path);
     ASSERT_TRUE(state_0.has_value() && state_0->has_value());
     const auto p_old = unique_pack_hashes((*state_0)->storage_manifest).front();
-    const auto p_old_id = kasumi::crypto::pack_identifier(key, p_old);
+    const auto p_old_id = history_storage::content_object(
+        layout, kasumi::crypto::pack_identifier(key, p_old));
 
     for (int i = 2; i < 18; ++i) {
         std::filesystem::remove(machine.local_dir /
@@ -651,33 +654,52 @@ TEST(RepackTest, OldDirtyPackIsCollectedByGcAfterEpochAdvances) {
     ASSERT_TRUE(repacked.has_value()) << repacked.error().detail;
     ASSERT_TRUE(repacked->published);
     ASSERT_EQ(repacked->plan.new_packs.size(), 1U);
-    const auto p_new_id = kasumi::crypto::pack_identifier(
-        key, repacked->plan.new_packs[0].pack_hash);
+    const auto p_new_id = history_storage::content_object(
+        layout,
+        kasumi::crypto::pack_identifier(key, repacked->plan.new_packs[0].pack_hash));
 
-    // Anchor an Epoch advancing from the vault's genesis Epoch at the repacked
-    // commit so commits referencing P_old fall outside reachable ancestry for
-    // GC.
-    const auto latest_epoch = history_storage::epoch::load_latest(
+    // Seal a new K2 HEAD advancing retention to anchor only at the repacked
+    // commit and remove prior HEADs so P_old is unreachable for GC.
+    const auto loaded_before_gc = history_storage::load_history(
         *storage, key, kasumi::test::workspace_root(ws));
-    ASSERT_TRUE(latest_epoch.has_value() && latest_epoch->has_value());
-    const auto now_sec = kasumi::platform::clock::unix_seconds();
-    ASSERT_TRUE(now_sec.has_value());
-    const auto issued_at = std::max(*now_sec, (*latest_epoch)->value.issued_at);
-    const history_storage::epoch::Epoch epoch{
-        .vault_id = (*latest_epoch)->value.vault_id,
-        .sequence = (*latest_epoch)->reference.sequence + 1U,
-        .issued_at = issued_at,
-        .policy = (*latest_epoch)->value.policy,
-        .anchors = {history_storage::epoch::Anchor{
-            .commit_id = repacked->published_commit_id,
-            .height = repacked->published_height,
-        }},
-        .previous_epoch_id = (*latest_epoch)->reference.epoch_id,
+    ASSERT_TRUE(loaded_before_gc.has_value() &&
+                loaded_before_gc->retention.has_value());
+    const auto head_it = std::ranges::find_if(
+        loaded_before_gc->verified_heads, [&](const auto& vh) {
+            return vh.certificate.commit_id == repacked->published_commit_id;
+        });
+    ASSERT_NE(head_it, loaded_before_gc->verified_heads.end());
+    const auto advanced =
+        history_storage::retention::advance_retention(
+            *loaded_before_gc->retention,
+            {history_storage::retention::Anchor{
+                .commit_id = repacked->published_commit_id,
+                .height = repacked->published_height,
+            }},
+            key);
+    ASSERT_TRUE(advanced.has_value()) << advanced.error().detail;
+    const history_storage::retention::HeadCertificate updated_cert{
+        .commit_id = head_it->certificate.commit_id,
+        .ciphertext_id = head_it->certificate.ciphertext_id,
+        .retention = advanced->state,
     };
-    const auto sealed = history_storage::epoch::seal(epoch, key);
-    ASSERT_TRUE(sealed.has_value());
-    ASSERT_TRUE(history_storage::epoch::publish(
-        *storage, key, *sealed, kasumi::test::workspace_root(ws)));
+    const auto sealed = history_storage::retention::seal_head(updated_cert, key);
+    ASSERT_TRUE(sealed.has_value()) << sealed.error().detail;
+    const auto sealed_path =
+        kasumi::test::workspace_path(ws, "advanced.head");
+    kasumi::test::write_binary(sealed_path, std::as_bytes(std::span{sealed->bytes}));
+    const auto new_head_obj =
+        history_storage::head_object(layout, sealed->reference);
+    ASSERT_TRUE(kasumi::transport::put(*storage, sealed_path, new_head_obj));
+    std::vector<std::string> obsolete_heads;
+    for (const auto& existing_id : loaded_before_gc->marked_head_identifiers) {
+        if (existing_id != new_head_obj) {
+            obsolete_heads.push_back(existing_id);
+        }
+    }
+    ASSERT_TRUE(history_storage::remove_exact_head_objects(
+                    *storage, layout, obsolete_heads)
+                    .has_value());
 
     const auto gc_res = integrity::garbage_collect(
         runtime,
@@ -731,16 +753,19 @@ TEST(RepackTest,
         {},
         [&](const std::filesystem::path& source, std::string_view identifier) {
             static_cast<void>(identifier);
-            if (source.parent_path().filename() != "packs") {
+            const auto packs_dir =
+                source.parent_path().parent_path().parent_path();
+            if (packs_dir.filename() != "packs") {
                 return;
             }
             ++pack_puts_seen;
             std::size_t staged_now = 0;
             std::error_code ec;
-            for (const auto& entry : std::filesystem::directory_iterator(
-                     source.parent_path(), ec)) {
-                static_cast<void>(entry);
-                ++staged_now;
+            for (const auto& entry :
+                 std::filesystem::recursive_directory_iterator(packs_dir, ec)) {
+                if (entry.is_regular_file()) {
+                    ++staged_now;
+                }
             }
             max_staged_files = std::max(max_staged_files, staged_now);
         });

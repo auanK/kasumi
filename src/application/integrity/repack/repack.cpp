@@ -336,6 +336,8 @@ resolve_pack_sources(const LocalRoots& local_roots,
                 .hash = member.hash,
                 .size = member.size,
                 .source_path = std::move(*physical),
+                .aux_filename = crypto::sanitize_aux_filename(
+                    found->second.path),
             });
         }
         resolved_packs.push_back(std::move(sources));
@@ -515,10 +517,21 @@ execute(const runtime::RuntimeData& runtime_data,
                 }
                 const std::size_t idx = offset + slot;
                 const auto& planned_pack = planned->new_packs[idx];
-                const auto pack_id =
-                    crypto::pack_identifier(key, planned_pack.pack_hash);
+                const auto pack_id = history_storage::content_object(
+                    layout,
+                    crypto::pack_identifier(key, planned_pack.pack_hash));
                 const auto dest =
                     batch.root / platform::path::from_utf8(pack_id);
+                std::error_code dir_error;
+                std::filesystem::create_directories(dest.parent_path(),
+                                                    dir_error);
+                if (dir_error) {
+                    stage_errors[slot] = make_error(
+                        integrity::ErrorCode::WorkspaceFailure,
+                        "failed to prepare pack staging directory: " +
+                            dir_error.message());
+                    return;
+                }
                 auto res = crypto::pack::write_encrypted_pack(
                     (*pack_sources)[idx], dest, key);
                 if (!res) {
@@ -548,7 +561,7 @@ execute(const runtime::RuntimeData& runtime_data,
                     .plaintext_size = res->pack_plaintext_size,
                     .ciphertext_digest = std::move(res->ciphertext_digest),
                     .operation_indices = {idx},
-                    .is_pack = true,
+                    .purpose = crypto::FilePurpose::Pack,
                 };
             });
 
@@ -616,16 +629,17 @@ execute(const runtime::RuntimeData& runtime_data,
         return std::unexpected(map_protocol_error(admission.error()));
     }
 
-    auto current_heads =
-        sync::publication::list_remote_head_commit_ids(storage, layout);
-    if (!current_heads) {
-        return std::unexpected(map_history_error(current_heads.error()));
+    auto loaded_history = history_storage::load_history(
+        storage, key, workspace_guard.workspace->root);
+    if (!loaded_history) {
+        return std::unexpected(map_history_error(loaded_history.error()));
     }
+    const auto resolved_history = history::resolve_authenticated(
+        loaded_history->commits, loaded_history->marked_heads);
     const auto& expected_head = collected->storage.logical_heads.front();
-    auto observed_marked = collected->storage.marked_heads;
-    std::ranges::sort(observed_marked);
-    if (!std::ranges::binary_search(*current_heads, expected_head) ||
-        !std::ranges::includes(observed_marked, *current_heads)) {
+    if (!loaded_history->retention || !resolved_history ||
+        resolved_history->heads.size() != 1U ||
+        resolved_history->heads.front() != expected_head) {
         return std::unexpected(
             make_error(integrity::ErrorCode::ConcurrentChange,
                        "remote history changed concurrently during repack; "
@@ -639,6 +653,7 @@ execute(const runtime::RuntimeData& runtime_data,
     auto prepared =
         sync::publication::prepare_commit(collected->storage.tree,
                                           true,
+                                          loaded_history->history_root,
                                           collected->storage.generation,
                                           collected->storage.logical_heads,
                                           *created_at,
@@ -665,21 +680,35 @@ execute(const runtime::RuntimeData& runtime_data,
         !verified_obj) {
         return std::unexpected(map_history_error(verified_obj.error()));
     }
-    auto published_head = sync::publication::publish_head_marker(
-        storage, layout, published_obj->head, workspace_guard.workspace->root);
+
+    const history_storage::retention::HeadCertificate cert{
+        .commit_id = prepared->commit_id,
+        .ciphertext_id = published_obj->head.ciphertext_id,
+        .retention = loaded_history->retention->state,
+    };
+    auto sealed = history_storage::retention::seal_head(cert, key);
+    if (!sealed) {
+        return std::unexpected(make_error(integrity::ErrorCode::CryptoFailure,
+                                          sealed.error().detail));
+    }
+    auto published_head = sync::publication::publish_head(
+        storage, layout, key, *sealed, workspace_guard.workspace->root);
     if (!published_head) {
         return std::unexpected(map_history_error(published_head.error()));
     }
-    if (auto verified_head = sync::publication::verify_head_marker(
+    if (auto verified_head = sync::publication::verify_head(
             storage,
             layout,
-            published_obj->head,
+            key,
+            cert,
+            sealed->reference,
             workspace_guard.workspace->root,
             published_head->physical_hash);
         !verified_head) {
         return std::unexpected(map_history_error(verified_head.error()));
     }
 
+    const auto retention_ref = loaded_history->retention->reference();
     if (!state_storage::save_state(
             runtime_data.database_path,
             state_storage::StoredState{
@@ -687,8 +716,10 @@ execute(const runtime::RuntimeData& runtime_data,
                 .height = prepared->commit.height,
                 .commit_id = prepared->commit_id,
                 .ciphertext_id = published_obj->head.ciphertext_id,
-                .epoch_id = collected->storage.epoch_id,
-                .epoch_sequence = collected->storage.epoch_sequence,
+                .history_root = loaded_history->history_root,
+                .head_object_id = published_head->head_object_id,
+                .retention_id = retention_ref.retention_id,
+                .retention_sequence = retention_ref.sequence,
                 .pending_materializations = {},
                 .storage_manifest = prepared->commit.storage,
             },
@@ -700,18 +731,29 @@ execute(const runtime::RuntimeData& runtime_data,
                        "local database"));
     }
 
-    auto cleanup_ids = prepared->commit.parents;
-    cleanup_ids.insert(cleanup_ids.end(),
-                       collected->storage.ancestral_marked_heads.begin(),
-                       collected->storage.ancestral_marked_heads.end());
+    auto all_heads = std::move(loaded_history->verified_heads);
+    all_heads.push_back(history_storage::retention::VerifiedHead{
+        .object_identifier = published_head->head_object_id,
+        .physical = sealed->reference,
+        .certificate = cert,
+        .retention = *loaded_history->retention,
+    });
+    auto all_commits = std::move(loaded_history->commits);
+    all_commits.push_back(history::LoadedCommit{
+        .id = prepared->commit_id,
+        .commit = prepared->commit,
+    });
+    const std::array<std::string, 1> surviving_active{prepared->commit_id};
     std::size_t pruned_markers = 0;
-    if (auto post_prune = sync::publication::prune_observed_parent_markers(
+    if (auto post_prune = sync::publication::prune_obsolete_heads(
             storage,
             layout,
-            cleanup_ids,
-            collected->storage.marked_head_identifiers);
+            all_heads,
+            *loaded_history->retention,
+            surviving_active,
+            all_commits);
         post_prune) {
-        pruned_markers = post_prune->removed_markers;
+        pruned_markers = post_prune->removed_heads;
     }
 
     if (auto released = protocol::release_registration(writer_guard.state);

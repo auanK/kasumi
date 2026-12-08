@@ -168,6 +168,8 @@ seal_test_head(const HeadReference& reference,
 struct LocalStorage {
     kasumi::transport::Transport transport;
     TempWorkspace workspace;
+    std::optional<kasumi::application::history_storage::retention::RetentionState>
+        retention_state = std::nullopt;
 };
 
 [[maybe_unused]] LocalStorage make_local_storage() {
@@ -184,13 +186,15 @@ struct LocalStorage {
     return storage;
 }
 
-[[maybe_unused]] HeadReference
-publish_object(kasumi::transport::Transport& transport,
-               TempWorkspace& workspace,
-               std::string_view commit_identifier,
-               std::span<const std::uint8_t> payload,
-               std::string_view suffix,
-               bool marker = true) {
+[[maybe_unused]] HeadReference publish_object(
+    kasumi::transport::Transport& transport,
+    TempWorkspace& workspace,
+    std::string_view commit_identifier,
+    std::span<const std::uint8_t> payload,
+    std::string_view suffix,
+    bool marker = true,
+    std::optional<kasumi::application::history_storage::retention::RetentionState>
+        retention_override = std::nullopt) {
     const auto key = test_key();
     const auto prefix = std::string{suffix};
     const auto plaintext =
@@ -206,8 +210,9 @@ publish_object(kasumi::transport::Transport& transport,
     EXPECT_TRUE(
         kasumi::transport::put(transport, ciphertext, object_path(reference)));
     if (marker) {
-        const auto ret = make_test_retention_state(
-            default_test_history_root(), std::string{commit_identifier}, 0);
+        const auto ret =
+            retention_override.value_or(make_test_retention_state(
+                default_test_history_root(), std::string{commit_identifier}, 0));
         const auto sealed = seal_test_head(reference, ret);
         const auto marker_file =
             kasumi::test::workspace_path(workspace, prefix + ".head");
@@ -222,19 +227,22 @@ publish_object(kasumi::transport::Transport& transport,
     return reference;
 }
 
-[[maybe_unused]] HeadReference
-publish_object(kasumi::transport::Transport& transport,
-               TempWorkspace& workspace,
-               std::span<const std::uint8_t> canonical,
-               std::string_view suffix,
-               bool marker = true) {
+[[maybe_unused]] HeadReference publish_object(
+    kasumi::transport::Transport& transport,
+    TempWorkspace& workspace,
+    std::span<const std::uint8_t> canonical,
+    std::string_view suffix,
+    bool marker = true,
+    std::optional<kasumi::application::history_storage::retention::RetentionState>
+        retention_override = std::nullopt) {
     return publish_object(
         transport,
         workspace,
         kasumi::crypto::commit_identifier(test_key(), canonical),
         canonical,
         suffix,
-        marker);
+        marker,
+        std::move(retention_override));
 }
 
 [[maybe_unused]] HeadReference
@@ -250,8 +258,12 @@ publish_object(kasumi::transport::Transport& transport,
 [[maybe_unused]] HeadReference
 add_variant_bytes(LocalStorage& storage,
                   std::span<const std::uint8_t> canonical) {
-    return publish_object(
-        storage.transport, storage.workspace, canonical, "variant", true);
+    return publish_object(storage.transport,
+                          storage.workspace,
+                          canonical,
+                          "variant",
+                          true,
+                          storage.retention_state);
 }
 
 [[maybe_unused]] HeadReference add_variant(LocalStorage& storage,
@@ -312,7 +324,24 @@ publish(kasumi::transport::Transport& transport,
 
 [[maybe_unused]] kasumi::application::history_storage::PublishedCommit
 publish(LocalStorage& storage, const Commit& commit) {
-    return publish(storage.transport, storage.workspace, commit);
+    auto key = test_key();
+    const auto cid = commit_id(commit);
+    const auto root = commit.history_root.empty() ? default_test_history_root()
+                                                  : commit.history_root;
+    if (!storage.retention_state ||
+        storage.retention_state->history_root != root) {
+        storage.retention_state =
+            make_test_retention_state(root, cid, commit.height);
+    }
+    auto result = kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        key,
+        commit,
+        *storage.retention_state,
+        kasumi::test::workspace_root(storage.workspace));
+    EXPECT_TRUE(result.has_value()) << (result ? "" : result.error().detail);
+    return result ? *result
+                  : kasumi::application::history_storage::PublishedCommit{};
 }
 
 [[maybe_unused]] kasumi::application::history_storage::PublishedCommit
@@ -513,8 +542,10 @@ bool target_matches(std::string_view target, std::string_view identifier) {
     }
     const auto layout =
         kasumi::application::history_storage::derive_remote_layout(test_key());
-    return target == layout.barriers_prefix &&
-           identifier.starts_with(layout.barriers_prefix);
+    return (target == layout.barriers_prefix &&
+            identifier.starts_with(layout.barriers_prefix)) ||
+           (target == layout.heads_prefix &&
+            identifier.starts_with(layout.heads_prefix));
 }
 
 std::optional<std::string> find_active_barrier(

@@ -1,7 +1,8 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -79,8 +80,9 @@ TEST(SyncCoordinatorTest, MismatchedHeadMarkerRejectedDuringRecovery) {
         make_coordinator_env("mismatched-head-marker-recovery");
 
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
 
     auto opened = open_initialized_storage(storage_path);
@@ -91,16 +93,24 @@ TEST(SyncCoordinatorTest, MismatchedHeadMarkerRejectedDuringRecovery) {
         *opened, key, *prepared, local);
     ASSERT_TRUE(object.has_value());
 
-    // Publish a head marker, but write mismatched / corrupted bytes into the
-    // marker file.
+    // Publish a head object, then overwrite it with corrupted bytes.
     const auto& layout = test_remote_layout();
-    auto marker = kasumi::application::sync::publication::publish_head_marker(
-        *opened, layout, object->head, local);
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
+        {.commit_id = object->head.commit_id,
+         .ciphertext_id = object->head.ciphertext_id,
+         .retention = g0->state},
+        key);
+    ASSERT_TRUE(sealed.has_value());
+    auto marker = kasumi::application::sync::publication::publish_head(
+        *opened, layout, key, *sealed, local);
     ASSERT_TRUE(marker.has_value());
 
-    // Corrupt the marker contents so it fails validation against object->head.
+    // Corrupt the head contents so it fails validation against object->head.
     const auto marker_file =
-        storage_path / std::filesystem::path{marker->marker_id};
+        storage_path / std::filesystem::path{marker->head_object_id};
     kasumi::test::write_text(marker_file, "corrupted-or-wrong-marker-data");
 
     // Save recovery record claiming HeadPublished.
@@ -138,7 +148,7 @@ TEST(SyncCoordinatorTest, AmbiguousPublicationWithReachableCommitRollsForward) {
         kasumi::state_storage::load_state(runtime_data.database_path);
     ASSERT_TRUE(state_db.has_value() && *state_db);
     EXPECT_TRUE(kasumi::history::valid_commit_id((*state_db)->commit_id));
-    EXPECT_EQ(state->objects.size(), 3U);
+    EXPECT_EQ(state->objects.size(), 2U);
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
     EXPECT_TRUE(std::filesystem::is_empty(profile / ".transactions"));
 }
@@ -172,7 +182,7 @@ TEST(SyncCoordinatorTest,
     EXPECT_TRUE(std::filesystem::exists(profile / ".transactions" /
                                         (*pending)->operation_id));
     const auto marker =
-        kasumi::transport::presence(storage, (*pending)->marker_id);
+        kasumi::transport::presence(storage, (*pending)->head_object_id);
     ASSERT_TRUE(marker.has_value());
     EXPECT_EQ(*marker, kasumi::transport::Presence::Present);
     state->fail_marker_put = false;
@@ -184,7 +194,7 @@ TEST(SyncCoordinatorTest,
     ASSERT_TRUE(stored.has_value() && *stored);
     EXPECT_EQ((*stored)->commit_id, (*pending)->commit_id);
     const auto visible_after_recovery =
-        kasumi::transport::presence(storage, (*pending)->marker_id);
+        kasumi::transport::presence(storage, (*pending)->head_object_id);
     ASSERT_TRUE(visible_after_recovery.has_value());
     EXPECT_EQ(*visible_after_recovery, kasumi::transport::Presence::Present);
     EXPECT_FALSE(std::filesystem::exists(paths->final_path));
@@ -500,13 +510,10 @@ TEST(SyncCoordinatorTest, FailedRepairRemainsDurableAcrossRecoveryAttempts) {
     auto input = empty_publication_input();
     input.local_tree = tree;
     input.base_tree = tree;
-    input.storage.history_present = true;
     input.storage.tree = tree;
-    input.storage.logical_heads = {head_id};
-    input.storage.reachable_commits = {kasumi::history::LoadedCommit{
-        .id = head_id,
-        .commit =
-            kasumi::history::Commit{.height = 0, .parents = {}, .tree = tree}}};
+    add_reachable_head(input, head_id);
+    input.storage.generation = 0;
+    input.storage.retention_anchors = {{.commit_id = head_id, .height = 0}};
     input.audit_storage_objects = true;
 
     ASSERT_TRUE(
@@ -519,16 +526,18 @@ TEST(SyncCoordinatorTest, FailedRepairRemainsDurableAcrossRecoveryAttempts) {
 
     AmbiguousPublicationState* state = nullptr;
     auto storage = make_initialized_ambiguous_storage(state);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     const auto count_commits = [&] {
         return std::ranges::count_if(state->objects, [&](const auto& entry) {
-            return entry.first.find('/') != std::string::npos &&
-                   entry.first.find('-') == std::string::npos;
+            return kasumi::application::history_storage::parse_commit_object(
+                       layout, entry.first)
+                .has_value();
         });
     };
     const auto count_markers = [&] {
         return std::ranges::count_if(state->objects, [&](const auto& entry) {
-            return entry.first.find('-') != std::string::npos &&
-                   entry.first.substr(entry.first.rfind('/') + 1).size() == 129;
+            return entry.first.find("/heads/") != std::string::npos;
         });
     };
     const auto commits_before = count_commits();
@@ -578,8 +587,11 @@ TEST(SyncCoordinatorTest, FailedRepairRemainsDurableAcrossRecoveryAttempts) {
         runtime_data, storage, key, RecoveryResult::RolledForward));
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
     EXPECT_FALSE(std::filesystem::exists(transaction_root));
-    EXPECT_TRUE(std::ranges::none_of(state->objects, [](const auto& entry) {
-        return entry.first.find('/') != std::string_view::npos;
+    const auto k2_layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    EXPECT_TRUE(std::ranges::none_of(state->objects, [&](const auto& entry) {
+        return kasumi::application::history_storage::is_history_object(
+            k2_layout, entry.first);
     }));
     EXPECT_EQ(count_commits(), commits_before);
     EXPECT_EQ(count_markers(), markers_before);
@@ -617,11 +629,15 @@ TEST(SyncCoordinatorTest, DurableRepairKeepsARealHistoryHead) {
         kasumi::crypto::encrypt_file(local / "alpha.txt", encrypted, key));
     ASSERT_TRUE(kasumi::transport::put(
         *real_storage, encrypted, remote_content_id(key, content_id)));
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        *real_storage, key, *prepared, local);
+        *real_storage, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value());
 
     AmbiguousPublicationState* state = nullptr;
@@ -676,17 +692,29 @@ TEST(SyncCoordinatorTest, DurableRepairKeepsARealHistoryHead) {
     input.storage.reachable_commit_ids = {prepared->commit_id};
     input.storage.marked_heads = {prepared->commit_id};
     input.storage.logical_heads = {prepared->commit_id};
+    input.storage.history_root = hroot;
+    input.storage.retention_id = g0->reference().retention_id;
+    input.storage.retention_sequence = 0;
+    input.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
+        .min_history_depth = g0->state.policy.min_history_depth,
+        .min_history_age_hours = g0->state.policy.min_history_age_hours};
+    input.storage.retention_anchors = {
+        {.commit_id = prepared->commit_id, .height = 0}};
     input.storage.generation = 0;
     input.storage.history_present = true;
     input.audit_storage_objects = true;
     ASSERT_TRUE(kasumi::state_storage::initialize(profile / "state.db"));
     ASSERT_TRUE(kasumi::state_storage::save_state(
         profile / "state.db",
-        kasumi::state_storage::StoredState{.tree = tree,
-                                           .height = 0,
-                                           .commit_id = prepared->commit_id,
-                                           .ciphertext_id =
-                                               std::string(64, 'c')}));
+        kasumi::state_storage::StoredState{
+            .tree = tree,
+            .height = 0,
+            .commit_id = prepared->commit_id,
+            .ciphertext_id = std::string(64, 'c'),
+            .history_root = hroot,
+            .head_object_id = published->head_object_id,
+            .retention_id = g0->reference().retention_id,
+            .retention_sequence = 0}));
 
     state->upload_corruption =
         AmbiguousPublicationState::UploadCorruption::Truncated;
@@ -714,16 +742,20 @@ TEST(SyncCoordinatorTest, DurableRepairKeepsARealHistoryHead) {
 
     auto after = kasumi::transport::list(storage);
     ASSERT_TRUE(after.has_value());
-    const auto count_commits = [](const auto& values) {
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    const auto count_commits = [&](const auto& values) {
         return std::ranges::count_if(values, [&](const auto& value) {
-            return value.find('/') != std::string::npos &&
-                   value.find('-') == std::string::npos;
+            return kasumi::application::history_storage::parse_commit_object(
+                       layout, value)
+                .has_value();
         });
     };
-    const auto count_markers = [](const auto& values) {
+    const auto count_markers = [&](const auto& values) {
         return std::ranges::count_if(values, [&](const auto& value) {
-            return value.find('-') != std::string::npos &&
-                   value.substr(value.rfind('/') + 1).size() == 129;
+            return kasumi::application::history_storage::parse_head_object(
+                       layout, value)
+                .has_value();
         });
     };
     EXPECT_EQ(count_commits(*before), count_commits(*after));
@@ -1067,20 +1099,29 @@ TEST(SyncCoordinatorTest, CommitPreparedReachabilityPersistsPublishedPhase) {
     auto [workspace, profile, local, storage_path, runtime_data, key] =
         make_coordinator_env("transaction-prepared-published", false);
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto opened = open_initialized_storage(storage_path);
     ASSERT_TRUE(opened.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        *opened, key, *prepared, local);
+        *opened, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value());
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::CommitUploaded,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::CommitVerified,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     std::filesystem::create_directory(profile / "state.db");
 
@@ -1090,7 +1131,7 @@ TEST(SyncCoordinatorTest, CommitPreparedReachabilityPersistsPublishedPhase) {
     ASSERT_TRUE(paths.has_value());
     const auto loaded = sync_journal::load(*paths, key);
     ASSERT_TRUE(loaded.has_value() && *loaded);
-    EXPECT_EQ((*loaded)->phase, kasumi::transaction::Phase::EpochVerified);
+    EXPECT_EQ((*loaded)->phase, kasumi::transaction::Phase::HeadVerified);
     EXPECT_TRUE(std::filesystem::exists(profile / ".transactions" / id));
 }
 
@@ -1099,30 +1140,43 @@ TEST(SyncCoordinatorTest, DatabaseCommittedRecoveryKeepsStateDatabaseBytes) {
         make_coordinator_env("transaction-database-no-rewrite", false);
     auto tree = make_snapshot(
         {file_row("missing.txt", kasumi::hasher::hash_string("remote"), 6)});
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto opened = open_initialized_storage(storage_path);
     ASSERT_TRUE(opened.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        *opened, key, *prepared, local);
+        *opened, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value());
     ASSERT_TRUE(std::filesystem::create_directories(profile));
-    ASSERT_TRUE(
-        init_and_save_state(runtime_data.database_path,
-                            {.tree = tree,
-                             .height = prepared->commit.height,
-                             .commit_id = prepared->commit_id,
-                             .ciphertext_id = std::string(64, 'c'),
-                             .pending_materializations = {
-                                 *kasumi::find_row(tree, "missing.txt")}}));
+    ASSERT_TRUE(init_and_save_state(
+        runtime_data.database_path,
+        {.tree = tree,
+         .height = prepared->commit.height,
+         .commit_id = prepared->commit_id,
+         .ciphertext_id = std::string(64, 'c'),
+         .history_root = hroot,
+         .head_object_id = published->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0,
+         .pending_materializations = {
+             *kasumi::find_row(tree, "missing.txt")}}));
     const auto before = kasumi::test::read_binary(runtime_data.database_path);
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::DatabaseCommitted,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::DatabaseCommitted,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
@@ -1142,23 +1196,32 @@ TEST(SyncCoordinatorTest,
         make_coordinator_env("published-pending-rollforward");
     auto tree = make_snapshot(
         {file_row("missing.txt", kasumi::hasher::hash_string("remote"), 6)});
+    const auto hroot = test_history_root(key);
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 100, key);
+            tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared, local);
+            *storage, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
 
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::HeadVerified,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::HeadVerified,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
@@ -1181,30 +1244,43 @@ TEST(SyncCoordinatorTest, DatabaseCommittedRecoveryRejectsDifferentPendingSet) {
         make_coordinator_env("committed-pending-conflict");
     auto tree = make_snapshot(
         {file_row("missing.txt", kasumi::hasher::hash_string("remote"), 6)});
+    const auto hroot = test_history_root(key);
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 100, key);
+            tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared, local);
+            *storage, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
-    ASSERT_TRUE(
-        init_and_save_state(runtime_data.database_path,
-                            {.tree = tree,
-                             .height = prepared->commit.height,
-                             .commit_id = prepared->commit_id,
-                             .ciphertext_id = published->head.ciphertext_id}));
+    ASSERT_TRUE(init_and_save_state(
+        runtime_data.database_path,
+        {.tree = tree,
+         .height = prepared->commit.height,
+         .commit_id = prepared->commit_id,
+         .ciphertext_id = published->head.ciphertext_id,
+         .history_root = hroot,
+         .head_object_id = published->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
     const auto before = kasumi::test::read_binary(runtime_data.database_path);
 
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::DatabaseCommitted,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::DatabaseCommitted,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
@@ -1227,29 +1303,33 @@ TEST(SyncCoordinatorTest,
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
+    const auto hroot = test_history_root(key);
     auto parent = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(parent.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, parent->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto parent_published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *parent, local);
+            *storage, key, *parent, g0->state, local);
     ASSERT_TRUE(parent_published.has_value());
 
     auto candidate = kasumi::application::sync::publication::prepare_commit(
-        tree, true, 0, std::vector<std::string>{parent->commit_id}, 200, key);
+        tree,
+        true,
+        hroot,
+        0,
+        std::vector<std::string>{parent->commit_id},
+        200,
+        key);
     ASSERT_TRUE(candidate.has_value());
     auto candidate_published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *candidate, local);
+            *storage, key, *candidate, g0->state, local);
     ASSERT_TRUE(candidate_published.has_value());
-    const auto parent_marker =
-        kasumi::application::history_storage::marker_identifier(
-            kasumi::application::history_storage::derive_remote_layout(key),
-            parent_published->head);
-    const auto candidate_marker =
-        kasumi::application::history_storage::marker_identifier(
-            kasumi::application::history_storage::derive_remote_layout(key),
-            candidate_published->head);
+    const auto parent_marker = parent_published->head_object_id;
+    const auto candidate_marker = candidate_published->head_object_id;
     const auto parent_visible =
         kasumi::transport::presence(*storage, parent_marker);
     ASSERT_TRUE(parent_visible.has_value());
@@ -1267,13 +1347,17 @@ TEST(SyncCoordinatorTest,
     const auto third_before =
         kasumi::test::read_binary(runtime_data.database_path);
 
-    const auto transaction_id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::CommitVerified,
-                             key,
-                             candidate->commit_id,
-                             candidate_published->head.ciphertext_id,
-                             {parent->commit_id});
+    const auto transaction_id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::CommitVerified,
+        key,
+        candidate->commit_id,
+        candidate_published->head.ciphertext_id,
+        {parent->commit_id},
+        candidate_marker,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(transaction_id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
@@ -1356,8 +1440,9 @@ TEST(SyncCoordinatorTest,
         kasumi::test::read_binary(runtime.database_path);
 
     kasumi::test::write_text(local / "after.txt", "after");
-    const auto observed =
-        app_obs::collect_reconciliation_input(runtime, *storage, key, true);
+    app_obs::LocalObservationSession session;
+    const auto observed = app_obs::collect_reconciliation_input(
+        runtime, *storage, key, false, {}, &session);
     ASSERT_TRUE(observed.has_value()) << observed.error().detail;
     const auto next = kasumi::reconciliation::reconcile(*observed);
     ASSERT_TRUE(next.has_value()) << next.error().detail;
@@ -1368,8 +1453,8 @@ TEST(SyncCoordinatorTest,
     transport_state.storage_root = storage_path;
     transport_state.fail_head_verification_unknown = true;
     auto recovering_storage = make_reobserve_transport(transport_state);
-    const auto interrupted =
-        coord::execute(runtime, recovering_storage, key, *observed, *next);
+    const auto interrupted = coord::execute(
+        runtime, recovering_storage, key, *observed, *next, &session);
     ASSERT_FALSE(interrupted.has_value());
     EXPECT_EQ(interrupted.error().code, CoordErrorCode::RecoveryIndeterminate);
     EXPECT_EQ(kasumi::test::read_binary(runtime.database_path), previous_bytes);
@@ -1403,13 +1488,13 @@ TEST(SyncCoordinatorTest,
         kasumi::transaction::Phase::CommitVerified,
         kasumi::transaction::Phase::HeadPublished,
         kasumi::transaction::Phase::HeadVerified,
-        kasumi::transaction::Phase::EpochPrepared,
-        kasumi::transaction::Phase::EpochUploaded,
-        kasumi::transaction::Phase::EpochVerified,
         kasumi::transaction::Phase::DatabaseCommitted,
         kasumi::transaction::Phase::CleanupCompleted,
     };
     const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+    const auto hroot = test_history_root(key);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
 
     for (const auto phase : phases) {
         auto workspace =
@@ -1422,12 +1507,16 @@ TEST(SyncCoordinatorTest,
             profile, local, kasumi::test::workspace_path(workspace, "storage"));
         const kasumi::Snapshot tree{.rows = {dir_row("")}};
         auto prepared = kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 100, key);
+            tree, false, hroot, 0, {}, 100, key);
         ASSERT_TRUE(prepared.has_value());
+        const auto g0 = kasumi::application::history_storage::retention::
+            make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+        ASSERT_TRUE(g0.has_value());
 
         AmbiguousPublicationState* remote = nullptr;
         auto storage = make_initialized_ambiguous_storage(remote);
         std::string ciphertext_id;
+        std::string head_object_id;
         if (phase >= kasumi::transaction::Phase::CommitUploaded) {
             auto object =
                 kasumi::application::sync::publication::publish_commit_object(
@@ -1441,40 +1530,24 @@ TEST(SyncCoordinatorTest,
                             storage, key, *prepared, object->head, local));
             }
             if (phase >= kasumi::transaction::Phase::HeadPublished) {
-                const auto current_layout =
-                    kasumi::application::history_storage::derive_remote_layout(
-                        key);
-                auto marker =
-                    kasumi::application::sync::publication::publish_head_marker(
-                        storage, current_layout, object->head, local);
+                const kasumi::application::history_storage::retention::
+                    HeadCertificate cert{.commit_id = object->head.commit_id,
+                                         .ciphertext_id =
+                                             object->head.ciphertext_id,
+                                         .retention = g0->state};
+                auto sealed = kasumi::application::history_storage::retention::
+                    seal_head(cert, key);
+                ASSERT_TRUE(sealed.has_value());
+                head_object_id = kasumi::application::history_storage::
+                    head_object(layout, sealed->reference);
+                auto marker = kasumi::application::sync::publication::publish_head(
+                    storage, layout, key, *sealed, local);
                 ASSERT_TRUE(marker.has_value()) << marker.error().detail;
                 if (phase >= kasumi::transaction::Phase::HeadVerified) {
-                    ASSERT_TRUE(
-                        kasumi::application::sync::publication::
-                            verify_head_marker(
-                                storage, current_layout, object->head, local));
+                    ASSERT_TRUE(kasumi::application::sync::publication::verify_head(
+                        storage, layout, key, cert, sealed->reference, local));
                 }
             }
-        }
-        kasumi::transaction::Record epoch_record;
-        epoch_record.commit_id = prepared->commit_id;
-        const auto genesis_epoch = set_test_genesis_epoch(epoch_record, key);
-        if (phase >= kasumi::transaction::Phase::EpochUploaded) {
-            ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-                storage, key, genesis_epoch, local));
-        }
-        if (phase >= kasumi::transaction::Phase::EpochVerified) {
-            const auto expected =
-                kasumi::application::history_storage::epoch::Epoch{
-                    .vault_id = epoch_record.epoch_vault_id,
-                    .sequence = 0,
-                    .issued_at = epoch_record.epoch_issued_at,
-                    .policy = {},
-                    .anchors = {{.commit_id = prepared->commit_id,
-                                 .height = 0}},
-                    .previous_epoch_id = {}};
-            ASSERT_TRUE(kasumi::application::history_storage::epoch::verify(
-                storage, expected, genesis_epoch.reference, key, local));
         }
         if (phase >= kasumi::transaction::Phase::DatabaseCommitted) {
             ASSERT_TRUE(
@@ -1485,10 +1558,22 @@ TEST(SyncCoordinatorTest,
                  .height = prepared->commit.height,
                  .commit_id = prepared->commit_id,
                  .ciphertext_id = ciphertext_id,
-                 .epoch_id = genesis_epoch.reference.epoch_id}));
+                 .history_root = hroot,
+                 .head_object_id = head_object_id,
+                 .retention_id = g0->reference().retention_id,
+                 .retention_sequence = 0}));
         }
         const auto transaction_id = save_recovery_record(
-            profile, phase, key, prepared->commit_id, ciphertext_id);
+            profile,
+            phase,
+            key,
+            prepared->commit_id,
+            ciphertext_id,
+            {},
+            head_object_id,
+            hroot,
+            g0->reference().retention_id,
+            0);
         ASSERT_FALSE(transaction_id.empty());
 
         const auto recovered =
@@ -1508,28 +1593,17 @@ TEST(SyncCoordinatorTest,
         ASSERT_TRUE(listing.has_value());
         EXPECT_EQ(std::ranges::count_if(
                       *listing,
-                      [](const auto& id) {
-                          return id.find('-') != std::string::npos &&
-                                 id.substr(id.rfind('/') + 1).size() == 129;
+                      [&](const auto& id) {
+                          return id.starts_with(layout.heads_prefix);
                       }),
                   visible ? 1 : 0)
-            << static_cast<int>(phase);
-        EXPECT_EQ(std::ranges::count_if(*listing,
-                                        [](const auto& id) {
-                                            return id.find('/') !=
-                                                       std::string::npos &&
-                                                   id.find('-') ==
-                                                       std::string::npos;
-                                        }),
-                  phase >= kasumi::transaction::Phase::CommitUploaded ? 1 : 0)
             << static_cast<int>(phase);
         EXPECT_EQ(std::ranges::count_if(
                       *listing,
-                      [](const auto& id) {
-                          return id.find('-') != std::string::npos &&
-                                 id.substr(id.rfind('/') + 1).size() == 85;
+                      [&](const auto& id) {
+                          return id.starts_with(layout.commits_prefix);
                       }),
-                  visible ? 1 : 0)
+                  phase >= kasumi::transaction::Phase::CommitUploaded ? 1 : 0)
             << static_cast<int>(phase);
         EXPECT_EQ(std::filesystem::exists(runtime_data.database_path), visible)
             << static_cast<int>(phase);
@@ -1542,9 +1616,13 @@ TEST(SyncCoordinatorTest,
         make_coordinator_env("commit-verified-visible-head");
     const auto runtime = make_runtime(profile, local, storage_path);
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
 
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
@@ -1552,15 +1630,26 @@ TEST(SyncCoordinatorTest,
         *storage, key, *prepared, local);
     ASSERT_TRUE(object.has_value());
     const auto& layout = test_remote_layout();
-    auto marker = kasumi::application::sync::publication::publish_head_marker(
-        *storage, layout, object->head, local);
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
+        {.commit_id = object->head.commit_id,
+         .ciphertext_id = object->head.ciphertext_id,
+         .retention = g0->state},
+        key);
+    ASSERT_TRUE(sealed.has_value());
+    auto marker = kasumi::application::sync::publication::publish_head(
+        *storage, layout, key, *sealed, local);
     ASSERT_TRUE(marker.has_value());
-    const auto transaction_id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::CommitVerified,
-                             key,
-                             prepared->commit_id,
-                             object->head.ciphertext_id);
+    const auto transaction_id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::CommitVerified,
+        key,
+        prepared->commit_id,
+        object->head.ciphertext_id,
+        {},
+        marker->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(transaction_id.empty());
 
     ASSERT_TRUE(
@@ -1569,7 +1658,7 @@ TEST(SyncCoordinatorTest,
     ASSERT_TRUE(state.has_value() && *state);
     EXPECT_EQ((*state)->commit_id, prepared->commit_id);
     const auto visible =
-        kasumi::transport::presence(*storage, marker->marker_id);
+        kasumi::transport::presence(*storage, marker->head_object_id);
     ASSERT_TRUE(visible.has_value());
     EXPECT_EQ(*visible, kasumi::transport::Presence::Present);
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
@@ -1585,51 +1674,72 @@ TEST(SyncCoordinatorTest,
     auto runtime = make_runtime(
         profile, local, kasumi::test::workspace_path(workspace, "storage"));
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 100, key);
+            tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(
+            hroot,
+            {.min_history_depth = kasumi::application::history_storage::
+                 retention::default_min_history_depth,
+             .min_history_age_hours = kasumi::application::history_storage::
+                 retention::default_min_history_age_hours},
+            prepared->commit_id,
+            0,
+            key);
+    ASSERT_TRUE(g0.has_value());
 
     AmbiguousPublicationState* remote = nullptr;
     auto storage = make_initialized_ambiguous_storage(remote);
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *prepared, local);
+            storage, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
-    const auto transaction_id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::EpochPrepared,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto transaction_id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::HeadPublished,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(transaction_id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
     const auto journal = sync_journal::load(*paths, key);
     ASSERT_TRUE(journal.has_value() && *journal);
-    const auto prepared_epoch_id = (*journal)->epoch_id;
+    const auto prepared_retention_id = (*journal)->retention_id;
 
     runtime.min_history_depth =
-        kasumi::application::history_storage::epoch::default_min_history_depth +
+        kasumi::application::history_storage::retention::
+            default_min_history_depth +
         1;
-    runtime.min_history_age_hours = kasumi::application::history_storage::
-                                        epoch::default_min_history_age_hours +
-                                    1;
+    runtime.min_history_age_hours =
+        kasumi::application::history_storage::retention::
+            default_min_history_age_hours +
+        1;
     ASSERT_TRUE(
         recover_expect(runtime, storage, key, RecoveryResult::RolledForward));
     const auto state = kasumi::state_storage::load_state(runtime.database_path);
     ASSERT_TRUE(state.has_value() && *state);
-    EXPECT_EQ((*state)->epoch_id, prepared_epoch_id);
-    const auto latest =
-        kasumi::application::history_storage::epoch::load_latest(
+    EXPECT_EQ((*state)->retention_id, prepared_retention_id);
+    const auto loaded_history =
+        kasumi::application::history_storage::load_history(
             storage, key, profile);
-    ASSERT_TRUE(latest.has_value() && *latest);
-    EXPECT_EQ((**latest).reference.epoch_id, prepared_epoch_id);
-    EXPECT_EQ(
-        (**latest).value.policy.min_history_depth,
-        kasumi::application::history_storage::epoch::default_min_history_depth);
-    EXPECT_EQ((**latest).value.policy.min_history_age_hours,
-              kasumi::application::history_storage::epoch::
+    ASSERT_TRUE(loaded_history.has_value());
+    ASSERT_TRUE(loaded_history->retention.has_value());
+    EXPECT_EQ(loaded_history->retention->reference().retention_id,
+              prepared_retention_id);
+    EXPECT_EQ(loaded_history->retention->state.policy.min_history_depth,
+              kasumi::application::history_storage::retention::
+                  default_min_history_depth);
+    EXPECT_EQ(loaded_history->retention->state.policy.min_history_age_hours,
+              kasumi::application::history_storage::retention::
                   default_min_history_age_hours);
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
 }
@@ -1638,7 +1748,6 @@ TEST(SyncCoordinatorTest,
      LateRecoveryNeverReuploadsAnApplied975MiBContentObject) {
     constexpr std::uint64_t logical_size = 975ULL * 1024ULL * 1024ULL;
     const std::array phases{
-        kasumi::transaction::Phase::CommitUploaded,
         kasumi::transaction::Phase::CommitVerified,
         kasumi::transaction::Phase::HeadPublished,
         kasumi::transaction::Phase::HeadVerified,
@@ -1672,11 +1781,15 @@ TEST(SyncCoordinatorTest,
         ASSERT_TRUE(kasumi::transport::put(
             storage, seeded, remote_content_id(key, content_id)));
 
+        const auto hroot = test_history_root(key);
         auto prepared = kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 100, key);
+            tree, false, hroot, 0, {}, 100, key);
         ASSERT_TRUE(prepared.has_value());
+        const auto g0 = kasumi::application::history_storage::retention::
+            make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+        ASSERT_TRUE(g0.has_value());
         auto published = kasumi::application::sync::publication::publish_commit(
-            storage, key, *prepared, local);
+            storage, key, *prepared, g0->state, local);
         ASSERT_TRUE(published.has_value()) << published.error().detail;
 
         const auto plan = kasumi::make_sync_plan(
@@ -1693,13 +1806,11 @@ TEST(SyncCoordinatorTest,
         record->commit_id = prepared->commit_id;
         record->ciphertext_id = published->head.ciphertext_id;
         record->parent_ids = prepared->commit.parents;
-        record->marker_id =
-            kasumi::application::history_storage::marker_identifier(
-                kasumi::application::history_storage::derive_remote_layout(key),
-                published->head);
-        if (phase >= kasumi::transaction::Phase::EpochPrepared) {
-            static_cast<void>(set_test_genesis_epoch(*record, key));
+        const auto ret = set_test_genesis_retention(*record, key);
+        if (phase >= kasumi::transaction::Phase::CommitVerified) {
+            record->head_object_id = published->head_object_id;
         }
+        (void)ret;
         const auto paths = sync_journal::make_paths(profile);
         ASSERT_TRUE(paths.has_value());
         auto transaction_workspace =
@@ -1716,7 +1827,11 @@ TEST(SyncCoordinatorTest,
                 {.tree = tree,
                  .height = prepared->commit.height,
                  .commit_id = prepared->commit_id,
-                 .ciphertext_id = published->head.ciphertext_id}));
+                 .ciphertext_id = published->head.ciphertext_id,
+                 .history_root = hroot,
+                 .head_object_id = published->head_object_id,
+                 .retention_id = g0->reference().retention_id,
+                 .retention_sequence = 0}));
         }
         state->content_put_count = 0;
 
@@ -1755,23 +1870,31 @@ TEST(SyncCoordinatorTest, PublishedTransactionRollsForwardAfterRecovery) {
         << transaction_workspace.error().detail;
     const auto transaction_root = transaction_workspace->root;
     kasumi::Snapshot history_tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        history_tree, false, 0, {}, 100, key);
+        history_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        storage, key, *prepared, runtime_data.local_dir);
+        storage, key, *prepared, g0->state, runtime_data.local_dir);
     ASSERT_TRUE(published.has_value());
     auto record =
         sync_journal::create_record(0, 0, kasumi::make_sync_plan({}, 0));
     ASSERT_TRUE(record.has_value());
     record->operation_id = transaction_id;
-    record->phase = kasumi::transaction::Phase::CommitUploaded;
+    record->phase = kasumi::transaction::Phase::HeadPublished;
     record->commit_id = prepared->commit_id;
     record->ciphertext_id = published->head.ciphertext_id;
     record->parent_ids = prepared->commit.parents;
-    record->marker_id = kasumi::application::history_storage::marker_identifier(
-        kasumi::application::history_storage::derive_remote_layout(key),
-        published->head);
+    record->head_object_id = published->head_object_id;
+    record->history_root = hroot;
+    record->retention_id = g0->reference().retention_id;
+    record->retention_sequence = 0;
+    record->retention_min_history_depth = g0->state.policy.min_history_depth;
+    record->retention_min_history_age_hours =
+        g0->state.policy.min_history_age_hours;
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
     ASSERT_TRUE(sync_journal::save(*paths, *record, key));
@@ -1793,20 +1916,29 @@ TEST(SyncCoordinatorTest, PublishedRecoveryRollsForwardWithoutWorkspace) {
     auto [workspace, profile, local, storage_path, runtime_data, key] =
         make_coordinator_env("transaction-published-no-workspace", false);
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto opened = open_initialized_storage(storage_path);
     ASSERT_TRUE(opened.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        *opened, key, *prepared, local);
+        *opened, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value());
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::CommitUploaded,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::HeadPublished,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     ASSERT_GT(std::filesystem::remove_all(profile / ".transactions" / id), 0U);
 
@@ -1826,24 +1958,38 @@ TEST(SyncCoordinatorTest, PruningFailurePreservesDatabaseCommittedPhase) {
     AmbiguousPublicationState* state = nullptr;
     auto storage = make_initialized_ambiguous_storage(state);
     const kasumi::Snapshot tree{.rows = {dir_row("")}};
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 100, key);
+        tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto published = kasumi::application::sync::publication::publish_commit(
-        storage, key, *prepared, local);
+        storage, key, *prepared, g0->state, local);
     ASSERT_TRUE(published.has_value());
     ASSERT_TRUE(std::filesystem::create_directories(profile));
-    ASSERT_TRUE(init_and_save_state(runtime_data.database_path,
-                                    {.tree = prepared->commit.tree,
-                                     .height = prepared->commit.height,
-                                     .commit_id = prepared->commit_id,
-                                     .ciphertext_id = std::string(64, 'c')}));
-    const auto id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::DatabaseCommitted,
-                             key,
-                             prepared->commit_id,
-                             published->head.ciphertext_id);
+    ASSERT_TRUE(init_and_save_state(
+        runtime_data.database_path,
+        {.tree = prepared->commit.tree,
+         .height = prepared->commit.height,
+         .commit_id = prepared->commit_id,
+         .ciphertext_id = std::string(64, 'c'),
+         .history_root = hroot,
+         .head_object_id = published->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
+    const auto id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::DatabaseCommitted,
+        key,
+        prepared->commit_id,
+        published->head.ciphertext_id,
+        {},
+        published->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(id.empty());
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
@@ -1901,23 +2047,38 @@ TEST(SyncCoordinatorTest,
         .machine_id = author_id,
         .machine_name = "RecoverPC",
     };
+    const auto hroot = test_history_root(key);
     auto prepared = kasumi::application::sync::publication::prepare_commit(
-        tree, false, 0, {}, 1700000444, key, {}, authorship);
+        tree, false, hroot, 0, {}, 1700000444, key, {}, authorship);
     ASSERT_TRUE(prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto object = kasumi::application::sync::publication::publish_commit_object(
         storage, key, *prepared, local);
     ASSERT_TRUE(object.has_value());
     const auto& layout = test_remote_layout();
-    auto marker = kasumi::application::sync::publication::publish_head_marker(
-        storage, layout, object->head, local);
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
+        {.commit_id = object->head.commit_id,
+         .ciphertext_id = object->head.ciphertext_id,
+         .retention = g0->state},
+        key);
+    ASSERT_TRUE(sealed.has_value());
+    auto marker = kasumi::application::sync::publication::publish_head(
+        storage, layout, key, *sealed, local);
     ASSERT_TRUE(marker.has_value());
 
-    const auto transaction_id =
-        save_recovery_record(profile,
-                             kasumi::transaction::Phase::CommitVerified,
-                             key,
-                             prepared->commit_id,
-                             object->head.ciphertext_id);
+    const auto transaction_id = save_recovery_record(
+        profile,
+        kasumi::transaction::Phase::CommitVerified,
+        key,
+        prepared->commit_id,
+        object->head.ciphertext_id,
+        {},
+        marker->head_object_id,
+        hroot,
+        g0->reference().retention_id,
+        0);
     ASSERT_FALSE(transaction_id.empty());
 
     ASSERT_TRUE(recover_expect(
@@ -2008,17 +2169,15 @@ TEST(SyncCoordinatorTest,
         ASSERT_TRUE(paths_a.has_value());
         auto record_a = sync_journal::load(*paths_a, key);
         ASSERT_TRUE(record_a.has_value() && *record_a);
-        auto latest_epoch_a =
-            kasumi::application::history_storage::epoch::load_latest(
-                *storage, key, profile_a);
-        ASSERT_TRUE(latest_epoch_a.has_value() && *latest_epoch_a);
-        (*record_a)->epoch_vault_id = (*latest_epoch_a)->value.vault_id;
-        (*record_a)->epoch_id = (*state_a_after_c)->epoch_id;
+        (*record_a)->history_root = (*state_a_after_c)->history_root;
+        (*record_a)->head_object_id = (*state_a_after_c)->head_object_id;
+        (*record_a)->retention_id = (*state_a_after_c)->retention_id;
+        (*record_a)->retention_sequence = (*state_a_after_c)->retention_sequence;
         (*record_a)->pending_paths = pending_paths;
         ASSERT_TRUE(sync_journal::save(*paths_a, **record_a, key));
 
         // Device B observes C, downloads it, then publishes child D which
-        // prunes C's head marker.
+        // prunes C's head object.
         auto obs_b1 =
             kasumi::application::observation::collect_reconciliation_input(
                 runtime_b, *storage, key, false);
@@ -2037,15 +2196,12 @@ TEST(SyncCoordinatorTest,
         ASSERT_TRUE(rec_b2.has_value());
         ASSERT_TRUE(coord::execute(runtime_b, *storage, key, *obs_b2, *rec_b2));
 
-        // Verify B pruned C's head marker while C remains reachable as parent
+        // Verify B pruned C's head object while C remains reachable as parent
         // of D.
-        auto marker_state =
-            kasumi::application::sync::publication::inspect_head_marker(
-                *storage, layout, commit_c_ref, profile_a);
-        ASSERT_TRUE(marker_state.has_value());
-        ASSERT_EQ(
-            *marker_state,
-            kasumi::application::sync::publication::HeadMarkerState::Absent);
+        auto marker_presence = kasumi::transport::presence(
+            *storage, (*state_a_after_c)->head_object_id);
+        ASSERT_TRUE(marker_presence.has_value());
+        ASSERT_EQ(*marker_presence, kasumi::transport::Presence::Absent);
 
         // Device A recovers cleanly without blocking.
         ASSERT_TRUE(recover_expect(
@@ -2121,10 +2277,8 @@ TEST(
             EXPECT_TRUE(
                 coord::execute(runtime_b, *storage, key, *obs_b2, *rec_b2));
         } else {
-            const auto marker_id =
-                kasumi::application::history_storage::marker_identifier(
-                    layout, commit_c_ref);
-            EXPECT_TRUE(kasumi::transport::remove(*storage, marker_id));
+            EXPECT_TRUE(kasumi::transport::remove(
+                *storage, (*state_a)->head_object_id));
         }
 
         const auto tx_id =
@@ -2135,12 +2289,10 @@ TEST(
                                  (*state_a)->ciphertext_id);
         const auto paths_a = sync_journal::make_paths(profile_a);
         auto record_a = sync_journal::load(*paths_a, key);
-        auto latest_epoch_a =
-            kasumi::application::history_storage::epoch::load_latest(
-                *storage, key, profile_a);
-        EXPECT_TRUE(latest_epoch_a.has_value() && *latest_epoch_a);
-        (*record_a)->epoch_vault_id = (*latest_epoch_a)->value.vault_id;
-        (*record_a)->epoch_id = (*state_a)->epoch_id;
+        (*record_a)->history_root = (*state_a)->history_root;
+        (*record_a)->head_object_id = (*state_a)->head_object_id;
+        (*record_a)->retention_id = (*state_a)->retention_id;
+        (*record_a)->retention_sequence = (*state_a)->retention_sequence;
         EXPECT_TRUE(sync_journal::save(*paths_a, **record_a, key));
 
         return std::tuple{std::move(workspace),
@@ -2149,30 +2301,21 @@ TEST(
                           runtime_a,
                           key,
                           layout,
-                          commit_c_ref};
+                          commit_c_ref,
+                          (*state_a)->head_object_id};
     };
 
-    // Subcase 1: Corrupt marker bytes (HeadMarkerState::Invalid) ->
-    // RecoveryConflict even with child D.
+    // Subcase 1: Corrupt head bytes -> RecoveryConflict even with child D.
     {
-        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref] =
+        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref,
+              c_head_id] =
             make_two_commit_env("pruned-ancestor-tampered-marker", true);
         auto storage = open_initialized_storage(storage_path);
         ASSERT_TRUE(storage.has_value());
         const auto bad_file =
             kasumi::test::workspace_path(ws, "corrupt-marker.bin");
         kasumi::test::write_text(bad_file, "tampered-marker-bytes");
-        const auto marker_id =
-            kasumi::application::history_storage::marker_identifier(layout,
-                                                                    c_ref);
-        ASSERT_TRUE(kasumi::transport::put(*storage, bad_file, marker_id));
-        auto inspected =
-            kasumi::application::sync::publication::inspect_head_marker(
-                *storage, layout, c_ref, profile_a);
-        ASSERT_TRUE(inspected.has_value());
-        ASSERT_EQ(
-            *inspected,
-            kasumi::application::sync::publication::HeadMarkerState::Invalid);
+        ASSERT_TRUE(kasumi::transport::put(*storage, bad_file, c_head_id));
 
         ASSERT_TRUE(recover_error_expect(
             runtime_a, *storage, key, CoordErrorCode::RecoveryConflict));
@@ -2184,7 +2327,8 @@ TEST(
     // Subcase 2: Marker absent and child D exists, but state.db diverges ->
     // RecoveryConflict and state.db untouched.
     {
-        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref] =
+        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref,
+              c_head_id] =
             make_two_commit_env("pruned-ancestor-divergent-db", true);
         auto storage = open_initialized_storage(storage_path);
         ASSERT_TRUE(storage.has_value());
@@ -2212,7 +2356,8 @@ TEST(
     // Subcase 3: Marker absent, state.db matches C, commit object exists, but
     // NO descendant D exists -> RecoveryConflict.
     {
-        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref] =
+        auto [ws, storage_path, profile_a, runtime_a, key, layout, c_ref,
+              c_head_id] =
             make_two_commit_env("pruned-ancestor-no-descendant", false);
         auto storage = open_initialized_storage(storage_path);
         ASSERT_TRUE(storage.has_value());

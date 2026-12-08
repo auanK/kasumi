@@ -67,10 +67,14 @@ probe_connection(std::string_view profile_name,
     // Probe authenticated history via scoped prefix reads first so large
     // authenticated vaults do not trigger a full object listing.
     history_storage::KnownHistoryFrontier frontier;
-    if (accepted && !accepted->epoch_id.empty()) {
-        frontier.accepted_epoch = history_storage::epoch::Reference{
-            .sequence = accepted->epoch_sequence,
-            .epoch_id = accepted->epoch_id};
+    if (accepted) {
+        frontier.history_root = accepted->history_root;
+        if (!accepted->retention_id.empty()) {
+            frontier.accepted_retention =
+                history_storage::retention::RetentionReference{
+                    .sequence = accepted->retention_sequence,
+                    .retention_id = accepted->retention_id};
+        }
     }
     const auto observed = observation::history::observe(
         *opened, key, workspace->root, false, accepted ? &frontier : nullptr);
@@ -91,7 +95,15 @@ probe_connection(std::string_view profile_name,
     }
 
     if (observed->history_present) {
-        if (accepted && !frontier.accepted_epoch &&
+        if (accepted && !accepted->history_root.empty() &&
+            observed->history_root != accepted->history_root) {
+            report.transport_ok = true;
+            report.vault_state = RemoteVaultState::KeyMismatchOrInvalidHistory;
+            report.detail =
+                "remote vault history identity does not match local vault";
+            return report;
+        }
+        if (accepted && !frontier.accepted_retention &&
             !std::ranges::contains(observed->reachable_commit_ids,
                                    accepted->commit_id)) {
             report.transport_ok = true;
@@ -104,9 +116,11 @@ probe_connection(std::string_view profile_name,
         report.ready = true;
         report.vault_state = RemoteVaultState::AuthenticatedVault;
         report.head_count = observed->logical_heads.size();
-        if (observed->epoch && !observed->epoch->reference.epoch_id.empty()) {
-            report.epoch_sequence = observed->epoch->reference.sequence;
-            report.epoch_id = observed->epoch->reference.epoch_id;
+        report.history_root = observed->history_root;
+        if (observed->retention) {
+            const auto ref = observed->retention->reference();
+            report.retention_sequence = ref.sequence;
+            report.retention_id = ref.retention_id;
         }
         report.detail = "authenticated existing remote vault";
         return report;

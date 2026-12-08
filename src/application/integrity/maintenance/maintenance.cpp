@@ -114,7 +114,9 @@ struct PhysicalAuditUnit {
     std::string remote_id;
     std::string plaintext_hash_hex;
     std::optional<std::uint64_t> expected_size;
-    bool is_pack = false;
+    history_storage::ContentObjectKind expected_kind =
+        history_storage::ContentObjectKind::Any;
+    std::optional<std::uint32_t> expected_chunk_size;
     std::filesystem::path retained_chunk;
     std::atomic<std::size_t> remaining_uses{0};
     std::once_flag once;
@@ -136,7 +138,7 @@ audit_physical_unit(transport::Transport& storage,
         unit.expected_size,
         workspace.root,
         sequence,
-        unit.is_pack,
+        unit.expected_kind,
         unit.retained_chunk.empty() ? nullptr : &unit.retained_chunk);
     if (!audited) {
         const auto code =
@@ -155,6 +157,20 @@ audit_physical_unit(transport::Transport& storage,
     }
     if (audited->state == history_storage::ContentObjectState::Corrupt) {
         return AuditState::Corrupt;
+    }
+    if (unit.expected_chunk_size) {
+        if (unit.expected_kind == history_storage::ContentObjectKind::Anchor) {
+            if (!unit.retained_chunk.empty()) {
+                std::error_code size_error;
+                const auto retained_size =
+                    std::filesystem::file_size(unit.retained_chunk, size_error);
+                if (size_error || retained_size != *unit.expected_chunk_size) {
+                    return AuditState::Corrupt;
+                }
+            }
+        } else if (audited->size != *unit.expected_chunk_size) {
+            return AuditState::Corrupt;
+        }
     }
     return AuditState::Healthy;
 }
@@ -374,7 +390,7 @@ fsck_impl(const runtime::RuntimeData& runtime_data,
              history_storage::activity::parse_object_identifier(layout,
                                                                 identifier)
                  .has_value()) ||
-            kasumi::hash_from_hex(identifier).has_value()) {
+            history_storage::is_content_object(layout, identifier)) {
             continue;
         }
         unknown_storage_identifiers.push_back(identifier);
@@ -444,6 +460,8 @@ fsck_impl(const runtime::RuntimeData& runtime_data,
             std::vector<const history::ChunkedFileEntry*> ref_chunks(
                 total_objects);
 
+            const auto remote_layout =
+                history_storage::derive_remote_layout(key);
             for (std::size_t i = 0; i < total_objects; ++i) {
                 const auto& ref = inventory->referenced_objects[i];
                 const auto logical_hash = hash_from_hex(ref.identifier);
@@ -452,51 +470,90 @@ fsck_impl(const runtime::RuntimeData& runtime_data,
                         make_error(ErrorCode::IntegrityFailure,
                                    "invalid content identifier"));
                 }
-                const auto add_unit = [&](std::string remote_id,
-                                          std::string plaintext_hex,
-                                          std::optional<std::uint64_t> exp_size,
-                                          bool is_pack,
-                                          bool retain_chunk = false) {
-                    auto [it, inserted] = unit_index_by_id.try_emplace(
-                        remote_id, physical_units.size());
-                    if (inserted) {
-                        auto& added = physical_units.emplace_back();
-                        added.remote_id = std::move(remote_id);
-                        added.plaintext_hash_hex = std::move(plaintext_hex);
-                        added.expected_size = exp_size;
-                        added.is_pack = is_pack;
-                    }
-                    auto& unit = physical_units[it->second];
-                    ++unit.remaining_uses;
-                    if (retain_chunk && unit.retained_chunk.empty()) {
-                        unit.retained_chunk =
-                            workspace->root /
-                            ("fsck-chunk-" + std::to_string(it->second) +
-                             ".plain");
-                    }
-                    ref_unit_indices[i].push_back(it->second);
-                };
+                const auto add_unit =
+                    [&](std::string remote_id,
+                        std::string plaintext_hex,
+                        std::optional<std::uint64_t> exp_size,
+                        history_storage::ContentObjectKind expected_kind,
+                        bool retain_chunk = false,
+                        std::optional<std::uint32_t> exp_chunk_size =
+                            std::nullopt) {
+                        auto [it, inserted] = unit_index_by_id.try_emplace(
+                            remote_id, physical_units.size());
+                        if (inserted) {
+                            auto& added = physical_units.emplace_back();
+                            added.remote_id = std::move(remote_id);
+                            added.plaintext_hash_hex = std::move(plaintext_hex);
+                            added.expected_size = exp_size;
+                            added.expected_chunk_size = exp_chunk_size;
+                            added.expected_kind = expected_kind;
+                        }
+                        auto& unit = physical_units[it->second];
+                        ++unit.remaining_uses;
+                        if (retain_chunk && unit.retained_chunk.empty()) {
+                            unit.retained_chunk =
+                                workspace->root /
+                                ("fsck-chunk-" + std::to_string(it->second) +
+                                 ".plain");
+                        }
+                        ref_unit_indices[i].push_back(it->second);
+                    };
                 if (const auto* packed = history::find_packed_blob(
                         storage_state.storage_manifest, *logical_hash)) {
-                    add_unit(crypto::pack_identifier(key, packed->pack_hash),
+                    add_unit(history_storage::content_object(
+                                 remote_layout,
+                                 crypto::pack_identifier(key, packed->pack_hash)),
                              hash_hex(packed->pack_hash),
                              std::nullopt,
-                             true);
+                             history_storage::ContentObjectKind::Pack);
                 } else if (const auto* chunked = history::find_chunked_file(
                                storage_state.storage_manifest, *logical_hash)) {
-                    ref_chunks[i] = chunked;
+                    std::vector<crypto::pack::AnchorChunkDescriptor>
+                        descriptors;
+                    descriptors.reserve(chunked->chunks.size());
                     for (const auto& chunk : chunked->chunks) {
-                        add_unit(crypto::content_identifier(key, chunk.hash),
-                                 hash_hex(chunk.hash),
-                                 chunk.size,
-                                 false,
-                                 true);
+                        descriptors.push_back({.hash = chunk.hash,
+                                               .size = chunk.size});
+                    }
+                    const auto anchor_idx =
+                        crypto::pack::select_anchor_chunk_index(descriptors);
+                    if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                        return std::unexpected(
+                            make_error(ErrorCode::IntegrityFailure,
+                                       "cannot select K2 anchor chunk"));
+                    }
+                    ref_chunks[i] = chunked;
+                    for (std::size_t ci = 0; ci < chunked->chunks.size();
+                         ++ci) {
+                        const auto& chunk = chunked->chunks[ci];
+                        if (ci == *anchor_idx) {
+                            add_unit(history_storage::content_object(
+                                         remote_layout,
+                                         crypto::anchor_identifier(
+                                             key, *logical_hash)),
+                                     ref.identifier,
+                                     ref.size,
+                                     history_storage::ContentObjectKind::Anchor,
+                                     true,
+                                     chunk.size);
+                        } else {
+                            add_unit(history_storage::content_object(
+                                         remote_layout,
+                                         crypto::content_identifier(
+                                             key, chunk.hash)),
+                                     hash_hex(chunk.hash),
+                                     chunk.size,
+                                     history_storage::ContentObjectKind::Chunk,
+                                     true);
+                        }
                     }
                 } else {
-                    add_unit(crypto::content_identifier(key, *logical_hash),
+                    add_unit(history_storage::content_object(
+                                 remote_layout,
+                                 crypto::content_identifier(key, *logical_hash)),
                              ref.identifier,
                              ref.size,
-                             false);
+                             history_storage::ContentObjectKind::LooseFile);
                 }
             }
 

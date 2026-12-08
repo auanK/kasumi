@@ -138,10 +138,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(GarbageCollectCompleted,
                                                   removed_objects,
                                                   removed_bytes,
                                                   min_age_hours,
-                                                  epoch_advanced,
-                                                  epoch_advancement_planned,
-                                                  target_epoch_sequence,
-                                                  target_epoch_id,
+                                                  retention_advanced,
+                                                  retention_advancement_planned,
+                                                  target_retention_sequence,
+                                                  target_retention_id,
                                                   planned_pruned_commits)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(

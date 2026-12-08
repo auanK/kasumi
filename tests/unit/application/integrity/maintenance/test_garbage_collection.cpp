@@ -1,6 +1,6 @@
 #include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -42,8 +42,11 @@ using kasumi::application::GarbageCollectStage;
 using kasumi::application::GarbageCollectSubStage;
 using kasumi::application::history_storage::HeadReference;
 using kasumi::application::history_storage::RemoteLayout;
-using kasumi::application::history_storage::epoch::Anchor;
-using kasumi::application::history_storage::epoch::Epoch;
+using Anchor = kasumi::application::history_storage::retention::Anchor;
+using RetentionState =
+    kasumi::application::history_storage::retention::RetentionState;
+using VerifiedRetention =
+    kasumi::application::history_storage::retention::VerifiedRetention;
 using kasumi::runtime::RuntimeData;
 using kasumi::test::TempWorkspace;
 
@@ -60,8 +63,11 @@ struct ResetCancellation {
     }
 };
 
-kasumi::history::Commit commit_with_file(std::string_view contents) {
-    return kasumi::history::make_commit(0, {}, make_tree("live.txt", contents))
+kasumi::history::Commit
+commit_with_file(std::string_view contents,
+                 std::string history_root = default_test_history_root()) {
+    return kasumi::history::make_commit(
+               std::move(history_root), 0, {}, make_tree("live.txt", contents))
         .value();
 }
 
@@ -98,10 +104,20 @@ HeadReference put_corrupt_variant(kasumi::transport::Transport& transport,
     return reference;
 }
 
-std::vector<std::uint8_t> marker_bytes(const HeadReference& reference) {
-    const auto encoded =
-        kasumi::application::history_storage::encode_marker(reference).value();
-    return {encoded.begin(), encoded.end()};
+std::string put_sealed_head(kasumi::transport::Transport& transport,
+                            TempWorkspace& workspace,
+                            const HeadReference& reference,
+                            const RetentionState& retention_state,
+                            std::string_view suffix) {
+    const auto sealed = seal_test_head(reference, retention_state);
+    const auto path = kasumi::test::workspace_path(
+        workspace, std::string{suffix} + ".head.bin");
+    kasumi::test::write_binary(path, std::as_bytes(std::span{sealed.bytes}));
+    const auto head_id =
+        kasumi::application::history_storage::head_object(layout(),
+                                                          sealed.reference);
+    EXPECT_TRUE(kasumi::transport::put(transport, path, head_id));
+    return head_id;
 }
 
 bool object_present(kasumi::transport::Transport& transport,
@@ -146,6 +162,8 @@ void after_full_list(FakeState* state,
 struct LocalFixture {
     LocalStorage storage = make_local_storage();
     RuntimeData runtime = runtime_data(storage.workspace);
+    std::optional<RetentionState> retention_state;
+    std::map<std::string, std::string> head_objects;
 
     std::expected<kasumi::application::integrity::GarbageCollectResult,
                   kasumi::application::integrity::Error>
@@ -173,8 +191,25 @@ struct LocalFixture {
     HeadReference publish(const kasumi::history::Commit& commit,
                           std::string_view suffix,
                           bool create_head = true) {
-        return publish_object(
-            storage.transport, storage.workspace, commit, suffix, create_head);
+        const auto ref = publish_object(
+            storage.transport, storage.workspace, commit, suffix, false);
+        if (create_head) {
+            const auto root = commit.history_root.empty()
+                                  ? default_test_history_root()
+                                  : commit.history_root;
+            if (!retention_state || retention_state->history_root != root) {
+                retention_state = make_test_retention_state(
+                    root, ref.commit_id, commit.height);
+            }
+            head_objects[ref.commit_id] = put_sealed_head(
+                storage.transport, storage.workspace, ref, *retention_state, suffix);
+        }
+        return ref;
+    }
+
+    std::string head_object_id(std::string_view cid) const {
+        const auto it = head_objects.find(std::string{cid});
+        return it == head_objects.end() ? std::string{} : it->second;
     }
 
     std::string put_content(std::string_view contents,
@@ -193,6 +228,8 @@ struct FakeFixture {
     FakeState* state = nullptr;
     kasumi::transport::Transport transport;
     RuntimeData runtime;
+    std::optional<RetentionState> retention_state;
+    std::map<std::string, std::string> head_objects;
 
     explicit FakeFixture(std::string_view name)
         : workspace(kasumi::test::make_temp_workspace(name)),
@@ -224,8 +261,25 @@ struct FakeFixture {
     HeadReference publish(const kasumi::history::Commit& commit,
                           std::string_view suffix,
                           bool create_head = true) {
-        return publish_object(
-            transport, workspace, commit, suffix, create_head);
+        const auto ref =
+            publish_object(transport, workspace, commit, suffix, false);
+        if (create_head) {
+            const auto root = commit.history_root.empty()
+                                  ? default_test_history_root()
+                                  : commit.history_root;
+            if (!retention_state || retention_state->history_root != root) {
+                retention_state = make_test_retention_state(
+                    root, ref.commit_id, commit.height);
+            }
+            head_objects[ref.commit_id] = put_sealed_head(
+                transport, workspace, ref, *retention_state, suffix);
+        }
+        return ref;
+    }
+
+    std::string head_object_id(std::string_view cid) const {
+        const auto it = head_objects.find(std::string{cid});
+        return it == head_objects.end() ? std::string{} : it->second;
     }
 
     std::string put_content(std::string_view contents,
@@ -275,6 +329,7 @@ expect_collect_error(Fixture& fixture, GcErrorCode expected) {
 
 struct Repository {
     HeadReference head;
+    std::string head_object_id;
     std::string live_content;
     std::string orphan_content;
     HeadReference redundant_variant;
@@ -283,8 +338,10 @@ struct Repository {
 Repository seed_repository(kasumi::transport::Transport& transport,
                            TempWorkspace& workspace) {
     const auto commit = commit_with_file("live");
+    const auto published = publish(transport, workspace, commit);
     return Repository{
-        .head = publish_object(transport, workspace, commit, "head"),
+        .head = published.head,
+        .head_object_id = published.head_object_id,
         .live_content = put_content(transport, workspace, "live", "live"),
         .orphan_content = put_content(transport, workspace, "orphan", "orphan"),
         .redundant_variant =
@@ -669,7 +726,7 @@ TEST(GarbageCollectionTest, PreservesReachableContentAndRequiredHistory) {
     ASSERT_TRUE(result.has_value()) << result.error().detail;
     EXPECT_TRUE(fixture.present(repository.live_content));
     EXPECT_TRUE(fixture.present(object_path(repository.head)));
-    EXPECT_TRUE(fixture.present(marker_path(repository.head)));
+    EXPECT_TRUE(fixture.present(repository.head_object_id));
 }
 
 // CONTENT-R02: under the cooperative contract, reachability is established by
@@ -684,8 +741,10 @@ TEST(GarbageCollectionTest,
         fixture.publish(deferred, "deferred", false);
     const auto content = fixture.put_content("protected", "protected");
     ASSERT_EQ(content, content_identifier("protected"));
-    fixture.state->objects[marker_path(deferred_reference)] =
-        marker_bytes(deferred_reference);
+    const auto deferred_sealed =
+        seal_test_head(deferred_reference, *fixture.retention_state);
+    fixture.state->objects[kasumi::application::history_storage::head_object(
+        layout(), deferred_sealed.reference)] = deferred_sealed.bytes;
 
     const auto result = fixture.collect();
     ASSERT_TRUE(result.has_value()) << result.error().detail;
@@ -786,10 +845,13 @@ TEST(GarbageCollectionTest, FreshUnreachableCommitIsDeferredByGracePeriod) {
     fixture.publish(reachable, "head");
     fixture.put_content("live", "live");
     const auto now_unix = *kasumi::platform::clock::unix_seconds();
-    const auto orphan_commit =
-        kasumi::history::make_commit(
-            0, {}, make_tree("unreachable.txt", "unreachable"), now_unix)
-            .value();
+    const auto orphan_commit = kasumi::history::make_commit(
+                                   default_test_history_root(),
+                                   0,
+                                   {},
+                                   make_tree("unreachable.txt", "unreachable"),
+                                   now_unix)
+                                   .value();
     const auto orphan_head =
         fixture.publish(orphan_commit, "orphan-commit", false);
     const auto orphan_variant = add_variant_object(fixture.storage.transport,
@@ -808,32 +870,40 @@ TEST(GarbageCollectionTest, FreshUnreachableCommitIsDeferredByGracePeriod) {
     EXPECT_TRUE(fixture.present(object_path(orphan_variant)));
 }
 
-TEST(GarbageCollectionTest, ExpiredCommitsBehindEpochArePrunedSafely) {
+TEST(GarbageCollectionTest, ExpiredCommitsBehindRetentionArePrunedSafely) {
     FakeFixture fixture("gc-expired-commits");
     fixture.state->list_metadata_supported = true;
     const auto now_unix = *kasumi::platform::clock::unix_seconds();
     fixture.state->default_object_mtime = now_unix - 60LL;
 
     const auto old_commit =
-        kasumi::history::make_commit(
-            0, {}, make_tree("old.txt", "old"), now_unix - 10LL * 3600LL)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     0,
+                                     {},
+                                     make_tree("old.txt", "old"),
+                                     now_unix - 10LL * 3600LL)
             .value();
     const auto mid_commit =
-        kasumi::history::make_commit(1,
+        kasumi::history::make_commit(default_test_history_root(),
+                                     1,
                                      {commit_id(old_commit)},
                                      make_tree("mid.txt", "mid"),
                                      now_unix - 2LL * 3600LL)
             .value();
     const auto head_commit =
-        kasumi::history::make_commit(2,
+        kasumi::history::make_commit(default_test_history_root(),
+                                     2,
                                      {commit_id(mid_commit)},
                                      make_tree("live.txt", "live"),
                                      now_unix - 60LL)
             .value();
 
+    fixture.retention_state = make_test_retention_state(
+        default_test_history_root(), commit_id(mid_commit), 1);
     const auto old_ref = fixture.publish(old_commit, "old", false);
     const auto mid_ref = fixture.publish(mid_commit, "mid", false);
-    fixture.publish(head_commit, "head", true);
+    const auto head_ref = fixture.publish(head_commit, "head", true);
+    const auto head_obj = fixture.head_object_id(head_ref.commit_id);
     const auto old_content = fixture.put_content("old", "old");
     const auto mid_content = fixture.put_content("mid", "mid");
     const auto live_content = fixture.put_content("live", "live");
@@ -843,26 +913,6 @@ TEST(GarbageCollectionTest, ExpiredCommitsBehindEpochArePrunedSafely) {
     fixture.state->object_mtimes[object_path(old_ref)] =
         now_unix - 10LL * 3600LL;
     fixture.state->object_mtimes[old_content] = now_unix - 10LL * 3600LL;
-
-    const Epoch epoch{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = now_unix - 3600LL,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = commit_id(mid_commit), .height = 1}},
-    };
-    const auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, test_key());
-    ASSERT_TRUE(sealed.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        fixture.transport,
-        test_key(),
-        *sealed,
-        kasumi::test::workspace_root(fixture.workspace)));
-    const auto epoch_object =
-        kasumi::application::history_storage::epoch::object_identifier(
-            layout(), sealed->reference);
-    ASSERT_TRUE(epoch_object.has_value());
 
     const auto result =
         fixture.collect_with_options(gc_int::GarbageCollectOptions{});
@@ -878,7 +928,7 @@ TEST(GarbageCollectionTest, ExpiredCommitsBehindEpochArePrunedSafely) {
     EXPECT_TRUE(fixture.present(object_path(mid_ref)));
     EXPECT_TRUE(fixture.present(mid_content));
     EXPECT_TRUE(fixture.present(live_content));
-    EXPECT_TRUE(fixture.present(*epoch_object));
+    EXPECT_TRUE(fixture.present(head_obj));
 
     const auto audited =
         gc_int::fsck(fixture.runtime, fixture.transport, test_key());
@@ -894,15 +944,18 @@ TEST(GarbageCollectionTest, UnmarkedReachableCommitKeepsOneRequiredVariant) {
     LocalFixture fixture;
     const auto parent = commit_with_file("parent");
     const auto child_tree = commit_with_file("child").tree;
-    const auto child =
-        kasumi::history::make_commit(1, {commit_id(parent)}, child_tree)
-            .value();
+    const auto child = kasumi::history::make_commit(default_test_history_root(),
+                                                    1,
+                                                    {commit_id(parent)},
+                                                    child_tree)
+                           .value();
     const auto parent_head = fixture.publish(parent, "parent");
     fixture.publish(child, "child");
     fixture.put_content("child", "child");
     fixture.put_content("parent", "parent");
-    ASSERT_TRUE(kasumi::transport::remove(fixture.storage.transport,
-                                          marker_path(parent_head)));
+    ASSERT_TRUE(kasumi::transport::remove(
+        fixture.storage.transport,
+        fixture.head_object_id(parent_head.commit_id)));
     const auto extra = add_variant_object(fixture.storage.transport,
                                           fixture.storage.workspace,
                                           parent,
@@ -1304,6 +1357,7 @@ TEST(GarbageCollectionTest,
      ExceptionDuringAnalysisAndCleanupFailurePreservesBothErrors) {
     FakeFixture fixture("gc-analysis-cleanup-exception");
     seed_repository(fixture.transport, fixture.workspace);
+    reset_fake_traffic(*fixture.state);
     fixture.state->on_operation =
         [](FakeState& state, std::string_view operation, std::string_view) {
             if (operation == "after_list" && state.full_list_count == 1) {
@@ -1341,6 +1395,7 @@ TEST(GarbageCollectionTest,
 TEST(GarbageCollectionTest, ExceptionDuringAnalysisReleasesBarrierOnce) {
     FakeFixture fixture("gc-barrier-exception");
     seed_repository(fixture.transport, fixture.workspace);
+    reset_fake_traffic(*fixture.state);
     fixture.state->on_operation =
         [](FakeState& state, std::string_view operation, std::string_view) {
             if (operation == "after_list" && state.full_list_count == 1) {
@@ -1393,6 +1448,7 @@ TEST(GarbageCollectionTest, ObjectsAppearingAfterObservationAreNotPlanned) {
     const auto bytes = fixture.state->objects.at(hidden);
     fixture.state->objects.erase(hidden);
     fixture.state->hidden_objects[hidden] = bytes;
+    reset_fake_traffic(*fixture.state);
     fixture.state->on_operation =
         [](FakeState& state, std::string_view operation, std::string_view) {
             if (operation == "after_list" && state.full_list_count == 1 &&
@@ -1535,27 +1591,6 @@ TEST(GarbageCollectionTest, GarbageCollectFsckGarbageCollectRoundTrip) {
     LocalFixture fixture;
     const auto repository =
         seed_repository(fixture.storage.transport, fixture.storage.workspace);
-    const Epoch epoch{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 1,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = repository.head.commit_id,
-                           .height = 0}},
-    };
-    const auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, test_key());
-    ASSERT_TRUE(sealed.has_value()) << sealed.error().detail;
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        fixture.storage.transport,
-        test_key(),
-        *sealed,
-        kasumi::test::workspace_root(fixture.storage.workspace)));
-    const auto epoch_object =
-        kasumi::application::history_storage::epoch::object_identifier(
-            layout(), sealed->reference);
-    ASSERT_TRUE(epoch_object.has_value());
-
     const auto first = fixture.collect();
     ASSERT_TRUE(first.has_value()) << first.error().detail;
     EXPECT_EQ(first->candidate_objects, 2U);
@@ -1564,7 +1599,7 @@ TEST(GarbageCollectionTest, GarbageCollectFsckGarbageCollectRoundTrip) {
     EXPECT_FALSE(fixture.present(object_path(repository.redundant_variant)));
     EXPECT_TRUE(fixture.present(repository.live_content));
     EXPECT_TRUE(fixture.present(object_path(repository.head)));
-    EXPECT_TRUE(fixture.present(*epoch_object));
+    EXPECT_TRUE(fixture.present(repository.head_object_id));
 
     const auto audit =
         gc_int::fsck(fixture.runtime, fixture.storage.transport, test_key(), 1);
@@ -1666,12 +1701,17 @@ class PostApplyMutationTest : public testing::TestWithParam<std::string> {};
 TEST_P(PostApplyMutationTest, MutationAfterFirstRemovalDoesNotChangeThePlan) {
     FakeFixture fixture("gc-variant-concurrent-change");
     const auto parent = commit_with_file("parent");
+    fixture.retention_state = make_test_retention_state(
+        default_test_history_root(), commit_id(parent), 0);
     const auto parent_reference = fixture.publish(parent, "parent", false);
     const auto child =
-        kasumi::history::make_commit(
-            1, {commit_id(parent)}, commit_with_file("live").tree)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     1,
+                                     {commit_id(parent)},
+                                     commit_with_file("live").tree)
             .value();
     const auto head = fixture.publish(child, "head");
+    const auto head_obj = fixture.head_object_id(head.commit_id);
     fixture.put_content("parent", "parent-content");
     fixture.put_content("live", "live-content");
     const auto a = fixture.add_variant(child, "a");
@@ -1679,23 +1719,11 @@ TEST_P(PostApplyMutationTest, MutationAfterFirstRemovalDoesNotChangeThePlan) {
     const auto first = std::min(object_path(a), object_path(b));
     const auto second = std::max(object_path(a), object_path(b));
     const auto second_reference = object_path(a) == second ? a : b;
-    const Epoch epoch{.vault_id = std::string(64, 'a'),
-                      .sequence = 0,
-                      .issued_at = 1,
-                      .policy = {},
-                      .anchors = {Anchor{commit_id(parent), 0}}};
-    const auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, test_key());
-    ASSERT_TRUE(sealed.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        fixture.transport,
-        test_key(),
-        *sealed,
-        kasumi::test::workspace_root(fixture.workspace)));
-    const auto epoch_id =
-        kasumi::application::history_storage::epoch::object_identifier(
-            layout(), sealed->reference)
-            .value();
+    const auto extra_sealed =
+        seal_test_head(second_reference, *fixture.retention_state);
+    const auto extra_head_obj =
+        kasumi::application::history_storage::head_object(
+            layout(), extra_sealed.reference);
     const auto change = GetParam();
     fixture.state->on_operation = [=](FakeState& state,
                                       std::string_view operation,
@@ -1704,8 +1732,7 @@ TEST_P(PostApplyMutationTest, MutationAfterFirstRemovalDoesNotChangeThePlan) {
             return;
         }
         if (change == "head") {
-            state.objects[marker_path(second_reference)] =
-                marker_bytes(second_reference);
+            state.objects[extra_head_obj] = extra_sealed.bytes;
         } else if (change == "alternative_missing") {
             state.objects.erase(object_path(head));
         } else if (change == "alternative_replaced") {
@@ -1715,9 +1742,7 @@ TEST_P(PostApplyMutationTest, MutationAfterFirstRemovalDoesNotChangeThePlan) {
         } else if (change == "unmarked_parent_replaced") {
             state.objects[object_path(parent_reference)] = {0xde, 0xad};
         } else if (change == "marker_replaced") {
-            state.objects[marker_path(head)] = {0xde, 0xad};
-        } else if (change == "epoch_replaced") {
-            state.objects[epoch_id] = {0xde, 0xad};
+            state.objects[head_obj] = {0xde, 0xad};
         } else if (change == "writer") {
             state.objects[layout().writers_prefix + std::string(32, 'a')] = {
                 'w'};
@@ -1765,7 +1790,6 @@ INSTANTIATE_TEST_SUITE_P(
                     "candidate_replaced",
                     "unmarked_parent_replaced",
                     "marker_replaced",
-                    "epoch_replaced",
                     "writer",
                     "barrier",
                     "namespace",
@@ -1975,60 +1999,66 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(GarbageCollectionTest,
      RequiresLocallyAcceptedHistoryBeforePlanningDeletions) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     FakeFixture fixture("gc-local-checkpoint");
     const auto root = commit_with_file("root");
+    fixture.retention_state = make_test_retention_state(
+        default_test_history_root(), commit_id(root), 0);
     fixture.publish(root, "root");
     fixture.put_content("root", "root-content");
-    const auto child = kasumi::history::make_commit(
-                           1, {commit_id(root)}, make_tree("live.txt", "child"))
+    const auto child = kasumi::history::make_commit(default_test_history_root(),
+                                                    1,
+                                                    {commit_id(root)},
+                                                    make_tree("live.txt", "child"))
                            .value();
     const auto accepted = fixture.publish(child, "child", false);
     const auto child_content = fixture.put_content("child", "child-content");
     const auto orphan = fixture.put_content("orphan", "orphan-content");
-    Epoch genesis{.vault_id = std::string(64, 'a'),
-                  .sequence = 0,
-                  .issued_at = 1,
-                  .policy = {},
-                  .anchors = {{.commit_id = commit_id(root), .height = 0}}};
-    const auto checkpoint = epoch::seal(genesis, test_key()).value();
+    const auto verified_genesis =
+        retention::verify_retention(*fixture.retention_state, test_key())
+            .value();
+    const auto child_sealed =
+        seal_test_head(accepted, *fixture.retention_state);
+    const auto child_head_obj = kasumi::application::history_storage::head_object(
+        layout(), child_sealed.reference);
     ASSERT_TRUE(db::initialize(fixture.runtime.database_path));
-    ASSERT_TRUE(db::save_state(fixture.runtime.database_path,
-                               {.tree = child.tree,
-                                .height = 1,
-                                .commit_id = accepted.commit_id,
-                                .ciphertext_id = accepted.ciphertext_id,
-                                .epoch_id = checkpoint.reference.epoch_id}));
+    ASSERT_TRUE(db::save_state(
+        fixture.runtime.database_path,
+        {.tree = child.tree,
+         .height = 1,
+         .commit_id = accepted.commit_id,
+         .ciphertext_id = accepted.ciphertext_id,
+         .history_root = default_test_history_root(),
+         .head_object_id = child_head_obj,
+         .retention_id = verified_genesis.reference().retention_id,
+         .retention_sequence = verified_genesis.reference().sequence}));
 
-    const auto expect_blocked = [&](std::string_view missing) {
+    // Accepted commit has no remote HEAD yet -> fails closed.
+    {
         for (const bool dry_run : {true, false}) {
             const auto result = fixture.collect_with_options(
                 {.dry_run = dry_run,
                  .min_orphan_age = std::chrono::seconds{0}});
             ASSERT_FALSE(result.has_value());
             EXPECT_EQ(result.error().code, GcErrorCode::IntegrityFailure);
-            EXPECT_EQ(result.error().object_identifier, missing);
+            EXPECT_EQ(result.error().object_identifier, accepted.commit_id);
             EXPECT_EQ(candidate_remove_attempts(*fixture.state), 0U);
             EXPECT_TRUE(fixture.present(child_content));
             EXPECT_TRUE(fixture.present(orphan));
         }
-    };
-    expect_blocked(accepted.commit_id);
-    const auto marker =
-        kasumi::application::history_storage::marker_object(layout(), accepted);
-    fixture.state->objects[marker] = marker_bytes(accepted);
-    expect_blocked(
-        epoch::object_identifier(layout(), checkpoint.reference).value());
+    }
 
-    const auto workspace = kasumi::test::workspace_root(fixture.workspace);
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport, test_key(), checkpoint, workspace));
-    auto successor = genesis;
-    successor.sequence = 1;
-    successor.previous_epoch_id = checkpoint.reference.epoch_id;
-    const auto next = epoch::seal(successor, test_key()).value();
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), next, workspace));
+    // Install child HEAD with advanced retention, leaving local at sequence 0 ->
+    // sequence 1 satisfies checkpoint >= 0 and safely cleans orphans.
+    const auto advanced =
+        retention::advance_retention(verified_genesis,
+                                     {Anchor{.commit_id = commit_id(root),
+                                             .height = 0}},
+                                     test_key())
+            .value();
+    put_sealed_head(
+        fixture.transport, fixture.workspace, accepted, advanced.state, "adv");
     const auto result = fixture.collect();
     ASSERT_TRUE(result.has_value()) << result.error().detail;
     EXPECT_FALSE(fixture.present(orphan));
@@ -2038,10 +2068,11 @@ TEST(GarbageCollectionTest,
 TEST(GarbageCollectionTest, GlobalPlanPreservesAnchoredCommitVariant) {
     LocalFixture fixture;
     const auto parent = commit_with_file("parent");
-    const auto child =
-        kasumi::history::make_commit(
-            1, {commit_id(parent)}, commit_with_file("child").tree)
-            .value();
+    const auto child = kasumi::history::make_commit(default_test_history_root(),
+                                                    1,
+                                                    {commit_id(parent)},
+                                                    commit_with_file("child").tree)
+                           .value();
     fixture.publish(parent, "anchor-parent");
     fixture.publish(child, "anchor-child");
     fixture.put_content("parent", "anchor-parent-content");
@@ -2054,25 +2085,7 @@ TEST(GarbageCollectionTest, GlobalPlanPreservesAnchoredCommitVariant) {
                                                   fixture.storage.workspace,
                                                   child,
                                                   "anchor-child-variant");
-    const Epoch epoch{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 1,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = commit_id(parent), .height = 0}},
-    };
-    const auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, test_key());
-    ASSERT_TRUE(sealed.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        fixture.storage.transport,
-        test_key(),
-        *sealed,
-        kasumi::test::workspace_root(fixture.storage.workspace)));
-    const auto epoch_object =
-        kasumi::application::history_storage::epoch::object_identifier(
-            layout(), sealed->reference);
-    ASSERT_TRUE(epoch_object.has_value());
+    const auto head_obj = fixture.head_object_id(commit_id(child));
 
     const auto result = fixture.collect();
     ASSERT_TRUE(result.has_value()) << result.error().detail;
@@ -2080,7 +2093,7 @@ TEST(GarbageCollectionTest, GlobalPlanPreservesAnchoredCommitVariant) {
     EXPECT_EQ(result->removed_objects, 2U);
     EXPECT_FALSE(fixture.present(object_path(parent_variant)));
     EXPECT_FALSE(fixture.present(object_path(child_variant)));
-    EXPECT_TRUE(fixture.present(*epoch_object));
+    EXPECT_TRUE(fixture.present(head_obj));
 
     const auto inventory =
         kasumi::application::history_storage::inventory_reachability(
@@ -2588,8 +2601,12 @@ TEST(GarbageCollectionTest,
     EXPECT_TRUE(fixture.present(repo.live_content));
     EXPECT_TRUE(fixture.present(object_path(repo.head)));
 
-    // Verify no batch contained any protected object
+    // Verify no batch removal contained any protected object
     for (const auto& event : fixture.state->gc_events) {
+        if (!event.starts_with("remove:") &&
+            !event.starts_with("remove_batch:")) {
+            continue;
+        }
         for (const auto& protected_id :
              {repo.live_content, object_path(repo.head)}) {
             EXPECT_EQ(event.find(protected_id), std::string::npos);
@@ -2673,8 +2690,11 @@ TEST(GarbageCollectionTest,
     fixture.state->object_mtimes[orphan] =
         now_unix - 60LL; // keep orphan deferred
     const auto fresh_created_commit =
-        kasumi::history::make_commit(
-            0, {}, make_tree("fresh-c.txt", "fresh-c"), now_unix - 60LL)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     0,
+                                     {},
+                                     make_tree("fresh-c.txt", "fresh-c"),
+                                     now_unix - 60LL)
             .value();
     const auto fresh_created_ref =
         fixture.publish(fresh_created_commit, "fresh-c", false);
@@ -2682,8 +2702,11 @@ TEST(GarbageCollectionTest,
         now_unix - 10LL * 3600LL;
 
     const auto old_created_commit =
-        kasumi::history::make_commit(
-            0, {}, make_tree("old-c.txt", "old-c"), now_unix - 10LL * 3600LL)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     0,
+                                     {},
+                                     make_tree("old-c.txt", "old-c"),
+                                     now_unix - 10LL * 3600LL)
             .value();
     const auto old_created_ref =
         fixture.publish(old_created_commit, "old-c", false);
@@ -3123,9 +3146,13 @@ TEST(GarbageCollectionTest,
 TEST(GarbageCollectionTest, GcReusesCommitCacheToSkipRemoteCommitDownloads) {
     FakeFixture fixture("gc-reuses-commit-cache");
     const auto c0 = commit_with_file("v1");
-    const auto c1 = kasumi::history::make_commit(
-                        1, {commit_id(c0)}, make_tree("f.txt", "v2"))
+    const auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                                 1,
+                                                 {commit_id(c0)},
+                                                 make_tree("f.txt", "v2"))
                         .value();
+    fixture.retention_state = make_test_retention_state(
+        default_test_history_root(), commit_id(c0), 0);
     fixture.publish(c0, "c0", false);
     fixture.publish(c1, "c1", true);
     fixture.put_content("v1", "v1");
@@ -3156,64 +3183,44 @@ TEST(GarbageCollectionTest, GcReusesCommitCacheToSkipRemoteCommitDownloads) {
 }
 
 TEST(GarbageCollectionTest,
-     BifurcatedLegacyEpochChainFailsClosedAndPreservesAllBranches) {
-    namespace epoch = kasumi::application::history_storage::epoch;
-    FakeFixture fixture("gc-bifurcated-epochs");
+     BifurcatedRetentionChainFailsClosedAndPreservesAllBranches) {
+    namespace retention = kasumi::application::history_storage::retention;
+    FakeFixture fixture("gc-bifurcated-retention");
     const auto c0 = commit_with_file("base");
-    const auto ca = kasumi::history::make_commit(
-                        1, {commit_id(c0)}, make_tree("a.txt", "va"))
+    const auto ca = kasumi::history::make_commit(default_test_history_root(),
+                                                 1,
+                                                 {commit_id(c0)},
+                                                 make_tree("a.txt", "va"))
                         .value();
-    const auto cb = kasumi::history::make_commit(
-                        1, {commit_id(c0)}, make_tree("b.txt", "vb"))
+    const auto cb = kasumi::history::make_commit(default_test_history_root(),
+                                                 1,
+                                                 {commit_id(c0)},
+                                                 make_tree("b.txt", "vb"))
                         .value();
+    const auto r0 =
+        retention::make_genesis_retention(
+            default_test_history_root(), {}, commit_id(c0), 0, test_key())
+            .value();
+    const auto r1a =
+        retention::advance_retention(
+            r0, {Anchor{.commit_id = commit_id(ca), .height = 1}}, test_key())
+            .value();
+    const auto r1b =
+        retention::advance_retention(
+            r0, {Anchor{.commit_id = commit_id(cb), .height = 1}}, test_key())
+            .value();
+
     const auto c0_variant = fixture.publish(c0, "c0", false);
-    const auto ca_variant = fixture.publish(ca, "ca", true);
-    const auto cb_variant = fixture.publish(cb, "cb", true);
+    const auto ca_variant = fixture.publish(ca, "ca", false);
+    const auto cb_variant = fixture.publish(cb, "cb", false);
+    const auto ca_head = put_sealed_head(
+        fixture.transport, fixture.workspace, ca_variant, r1a.state, "ca");
+    const auto cb_head = put_sealed_head(
+        fixture.transport, fixture.workspace, cb_variant, r1b.state, "cb");
     const auto base_content = fixture.put_content("base", "base");
     const auto a_content = fixture.put_content("va", "va");
     const auto b_content = fixture.put_content("vb", "vb");
     const auto orphan = fixture.put_content("orphan", "orphan");
-
-    const auto root = kasumi::test::workspace_root(fixture.workspace);
-    const Epoch e0_val{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 100,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = commit_id(c0), .height = 0}},
-    };
-    const auto e0 = epoch::seal(e0_val, test_key());
-    ASSERT_TRUE(e0.has_value());
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), *e0, root));
-
-    const Epoch e1a_val{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 1,
-        .issued_at = 200,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = commit_id(ca), .height = 1}},
-        .previous_epoch_id = e0->reference.epoch_id,
-    };
-    const Epoch e1b_val{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 1,
-        .issued_at = 205,
-        .policy = {},
-        .anchors = {Anchor{.commit_id = commit_id(cb), .height = 1}},
-        .previous_epoch_id = e0->reference.epoch_id,
-    };
-    const auto e1a = epoch::seal(e1a_val, test_key());
-    const auto e1b = epoch::seal(e1b_val, test_key());
-    ASSERT_TRUE(e1a.has_value() && e1b.has_value());
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), *e1a, root));
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), *e1b, root));
-
-    const auto e0_obj =
-        epoch::object_identifier(layout(), e0->reference).value();
-    const auto e1a_obj =
-        epoch::object_identifier(layout(), e1a->reference).value();
-    const auto e1b_obj =
-        epoch::object_identifier(layout(), e1b->reference).value();
 
     const auto gc = fixture.collect_with_options(gc_int::GarbageCollectOptions{
         .min_orphan_age = std::chrono::seconds{0}});
@@ -3223,9 +3230,8 @@ TEST(GarbageCollectionTest,
     EXPECT_EQ(fixture.state->remove_batch_count, 0U);
     EXPECT_EQ(barrier_remove_attempts(*fixture.state), 1U);
     EXPECT_EQ(fixture.state->remove_count, 1U);
-    EXPECT_TRUE(fixture.present(e0_obj));
-    EXPECT_TRUE(fixture.present(e1a_obj));
-    EXPECT_TRUE(fixture.present(e1b_obj));
+    EXPECT_TRUE(fixture.present(ca_head));
+    EXPECT_TRUE(fixture.present(cb_head));
     EXPECT_TRUE(fixture.present(object_path(c0_variant)));
     EXPECT_TRUE(fixture.present(object_path(ca_variant)));
     EXPECT_TRUE(fixture.present(object_path(cb_variant)));
@@ -3347,12 +3353,12 @@ TEST(
 
 TEST(GarbageCollectionTest,
      RetentionPolicyRespectsDepthAgeRecentReplacementAndFileMtime) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     const std::int64_t t0 = 1'700'000'000;
 
-    // Helper builds a FakeFixture with default 5-gen / 6h Epoch 0 policy,
-    // linear commits, and matching local checkpoint at HEAD.
+    // Helper builds a FakeFixture with default 5-gen / 6h sequence-0 retention
+    // policy embedded in K2 HEADs, linear commits, and matching local checkpoint.
     const auto run_case = [&](const std::vector<std::int64_t>& commit_times,
                               std::int64_t now_unix,
                               std::uint32_t min_orphan_hours,
@@ -3366,6 +3372,7 @@ TEST(GarbageCollectionTest,
         std::vector<kasumi::history::Commit> commits;
         std::vector<HeadReference> refs;
         std::vector<std::string> contents;
+        std::optional<VerifiedRetention> genesis_ret;
         for (std::size_t i = 0; i < commit_times.size(); ++i) {
             const std::string payload = "payload-v" + std::to_string(i);
             auto tree = make_tree("doc.txt", payload);
@@ -3375,9 +3382,23 @@ TEST(GarbageCollectionTest,
                 commits.empty()
                     ? std::vector<std::string>{}
                     : std::vector<std::string>{commit_id(commits.back())};
-            auto c = kasumi::history::make_commit(
-                         i, parents, std::move(tree), commit_times[i])
+            auto c = kasumi::history::make_commit(default_test_history_root(),
+                                                  i,
+                                                  parents,
+                                                  std::move(tree),
+                                                  commit_times[i])
                          .value();
+            if (!genesis_ret) {
+                genesis_ret =
+                    retention::make_genesis_retention(
+                        default_test_history_root(),
+                        {.min_history_depth = 5, .min_history_age_hours = 6},
+                        commit_id(c),
+                        0,
+                        test_key())
+                        .value();
+                fixture.retention_state = genesis_ret->state;
+            }
             const bool is_head = (i + 1 == commit_times.size());
             refs.push_back(
                 fixture.publish(c, "c" + std::to_string(i), is_head));
@@ -3386,38 +3407,27 @@ TEST(GarbageCollectionTest,
             commits.push_back(std::move(c));
         }
 
-        const auto ws = kasumi::test::workspace_root(fixture.workspace);
-        Epoch e0{
-            .vault_id = std::string(64, 'a'),
-            .sequence = 0,
-            .issued_at = t0,
-            .policy = {.min_history_depth = 5, .min_history_age_hours = 6},
-            .anchors = {{.commit_id = refs.front().commit_id, .height = 0}}};
-        const auto sealed0 = epoch::seal(e0, test_key()).value();
-        EXPECT_TRUE(epoch::publish(fixture.transport, test_key(), sealed0, ws));
         for (const auto& [id, unused] : fixture.state->objects) {
             static_cast<void>(unused);
             fixture.state->object_mtimes[id] = obj_mtime;
         }
         fixture.state->default_object_mtime = now_unix;
         EXPECT_TRUE(db::initialize(fixture.runtime.database_path));
-        EXPECT_TRUE(db::save_state(fixture.runtime.database_path,
-                                   {.tree = commits.back().tree,
-                                    .height = commits.back().height,
-                                    .commit_id = refs.back().commit_id,
-                                    .ciphertext_id = refs.back().ciphertext_id,
-                                    .epoch_id = sealed0.reference.epoch_id,
-                                    .epoch_sequence = 0}));
+        EXPECT_TRUE(db::save_state(
+            fixture.runtime.database_path,
+            {.tree = commits.back().tree,
+             .height = commits.back().height,
+             .commit_id = refs.back().commit_id,
+             .ciphertext_id = refs.back().ciphertext_id,
+             .history_root = default_test_history_root(),
+             .head_object_id = fixture.head_object_id(refs.back().commit_id),
+             .retention_id = genesis_ret->reference().retention_id,
+             .retention_sequence = 0}));
 
         kasumi::platform::clock::testing::ScopedUnixSecondsOverride clock(
             now_unix);
         auto res = fixture.collect_with_options(
             {.min_orphan_age = std::chrono::hours{min_orphan_hours}});
-        struct Outcome {
-            std::expected<gc_int::GarbageCollectResult, gc_int::Error> gc;
-            bool oldest_content_present = false;
-            FakeFixture fixture_keep; // unused
-        };
         return std::tuple{std::move(res),
                           fixture.present(contents.front()),
                           std::move(commits),
@@ -3435,7 +3445,7 @@ TEST(GarbageCollectionTest,
         auto [gc, oldest_ok, c, ids, n] =
             run_case(times, t0 + 3600, 0, t0 - 10 * 3600, 100LL);
         ASSERT_TRUE(gc.has_value()) << gc.error().detail;
-        EXPECT_FALSE(gc->epoch_advanced);
+        EXPECT_FALSE(gc->retention_advanced);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_TRUE(oldest_ok);
     }
@@ -3447,7 +3457,7 @@ TEST(GarbageCollectionTest,
         auto [gc, oldest_ok, c, ids, n] =
             run_case(times, t0 + 72 * 3600, 0, t0, t0 * 1'000'000'000LL);
         ASSERT_TRUE(gc.has_value()) << gc.error().detail;
-        EXPECT_FALSE(gc->epoch_advanced);
+        EXPECT_FALSE(gc->retention_advanced);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_TRUE(oldest_ok);
     }
@@ -3460,15 +3470,15 @@ TEST(GarbageCollectionTest,
             t0, now - 300, now - 240, now - 180, now - 120, now - 60, now - 10};
         auto [gc, oldest_ok, c, ids, n] = run_case(times, now, 0, t0, 100LL);
         ASSERT_TRUE(gc.has_value()) << gc.error().detail;
-        EXPECT_FALSE(gc->epoch_advanced);
+        EXPECT_FALSE(gc->retention_advanced);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_TRUE(oldest_ok);
     }
 
     // 4. Separate physical deletion grace (--min-age 6h) vs version retention:
-    // After 7 commits with superseded_at > 6h, Epoch advances (0 -> 1) even if
-    // physical object mtime is recent, deferring physical deletion until grace
-    // elapses.
+    // After 7 commits with superseded_at > 6h, Retention advances (0 -> 1) even
+    // if physical object mtime is recent, deferring physical deletion until
+    // grace elapses.
     {
         const std::int64_t now = t0 + 12 * 3600;
         const std::vector<std::int64_t> times{t0,
@@ -3481,8 +3491,9 @@ TEST(GarbageCollectionTest,
         auto [gc, oldest_ok, c, ids, n] =
             run_case(times, now, 6, now - 60, now * 1'000'000'000LL);
         ASSERT_TRUE(gc.has_value()) << gc.error().detail;
-        EXPECT_TRUE(gc->epoch_advanced);
-        EXPECT_EQ(gc->target_epoch_sequence, std::optional<std::uint64_t>{1U});
+        EXPECT_TRUE(gc->retention_advanced);
+        EXPECT_EQ(gc->target_retention_sequence,
+                  std::optional<std::uint64_t>{1U});
         EXPECT_GT(gc->deferred_recent_objects, 0U);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_TRUE(oldest_ok);
@@ -3492,7 +3503,7 @@ TEST(GarbageCollectionTest,
 TEST(
     GarbageCollectionTest,
     ConcurrentCollectorsAndWriterRaceCannotPublishIncompatibleEpochOrDropBranch) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     const std::int64_t t0 = 1'700'000'000;
     const std::int64_t now = t0 + 12 * 3600;
@@ -3504,6 +3515,7 @@ TEST(
         fixture.runtime.min_history_depth = 2;
         fixture.runtime.min_history_age_hours = 1;
         fixture.state->list_metadata_supported = true;
+        std::optional<VerifiedRetention> genesis_ret;
         for (int i = 0; i < 4; ++i) {
             const std::int64_t ts =
                 (i < 2) ? (t0 + i * 60) : (now - (4 - i) * 60);
@@ -3512,73 +3524,76 @@ TEST(
                     ? std::vector<std::string>{}
                     : std::vector<std::string>{commit_id(commits.back())};
             auto c = kasumi::history::make_commit(
+                         default_test_history_root(),
                          static_cast<std::uint64_t>(i),
                          parents,
                          make_tree("f.txt", "v" + std::to_string(i)),
                          ts)
                          .value();
+            if (!genesis_ret) {
+                genesis_ret = retention::make_genesis_retention(
+                                  default_test_history_root(),
+                                  {.min_history_depth = 2,
+                                   .min_history_age_hours = 1},
+                                  commit_id(c),
+                                  0,
+                                  test_key())
+                                  .value();
+                fixture.retention_state = genesis_ret->state;
+            }
             refs.push_back(fixture.publish(c, "c" + std::to_string(i), i == 3));
             fixture.put_content("v" + std::to_string(i),
                                 "cv" + std::to_string(i));
             commits.push_back(std::move(c));
         }
-        const auto ws = kasumi::test::workspace_root(fixture.workspace);
-        Epoch e0{
-            .vault_id = std::string(64, 'c'),
-            .sequence = 0,
-            .issued_at = t0,
-            .policy = {.min_history_depth = 2, .min_history_age_hours = 1},
-            .anchors = {{.commit_id = refs.front().commit_id, .height = 0}}};
-        const auto s0 = epoch::seal(e0, test_key()).value();
-        ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), s0, ws));
         for (const auto& [id, unused] : fixture.state->objects) {
             static_cast<void>(unused);
             fixture.state->object_mtimes[id] = t0;
         }
         fixture.state->default_object_mtime = now;
         ASSERT_TRUE(db::initialize(fixture.runtime.database_path));
-        ASSERT_TRUE(db::save_state(fixture.runtime.database_path,
-                                   {.tree = commits.back().tree,
-                                    .height = commits.back().height,
-                                    .commit_id = refs.back().commit_id,
-                                    .ciphertext_id = refs.back().ciphertext_id,
-                                    .epoch_id = s0.reference.epoch_id,
-                                    .epoch_sequence = 0}));
+        ASSERT_TRUE(db::save_state(
+            fixture.runtime.database_path,
+            {.tree = commits.back().tree,
+             .height = commits.back().height,
+             .commit_id = refs.back().commit_id,
+             .ciphertext_id = refs.back().ciphertext_id,
+             .history_root = default_test_history_root(),
+             .head_object_id = fixture.head_object_id(refs.back().commit_id),
+             .retention_id = genesis_ret->reference().retention_id,
+             .retention_sequence = 0}));
     };
 
-    // 1. Two collectors starting from Epoch 0: competing collector publishes an
-    // incompatible Epoch 1 right before this collector publishes -> aborts fail
-    // closed with zero deletions.
+    // 1. Two collectors starting from sequence 0: competing collector publishes
+    // a conflicting sequence-1 HEAD right before this collector publishes ->
+    // aborts fail closed with zero deletions.
     {
         FakeFixture fixture("gc-competing-collectors");
         std::vector<HeadReference> refs;
         std::vector<kasumi::history::Commit> commits;
         ASSERT_NO_FATAL_FAILURE(setup_prunable(fixture, refs, commits));
 
-        const auto latest0 =
-            epoch::load_latest(fixture.transport,
-                               test_key(),
-                               kasumi::test::workspace_root(fixture.workspace))
+        const auto verified0 =
+            retention::verify_retention(*fixture.retention_state, test_key())
                 .value();
-        Epoch competing_e1{
-            .vault_id = latest0->value.vault_id,
-            .sequence = 1,
-            .issued_at = now,
-            .policy = latest0->value.policy,
-            .anchors = {{.commit_id = refs[2].commit_id, .height = 2}},
-            .previous_epoch_id = latest0->reference.epoch_id};
-        const auto sealed_competing =
-            epoch::seal(competing_e1, test_key()).value();
+        const auto advanced =
+            retention::advance_retention(
+                verified0,
+                {Anchor{.commit_id = refs[2].commit_id, .height = 2}},
+                test_key())
+                .value();
+        const auto competing_sealed =
+            seal_test_head(refs[3], advanced.state);
         const auto competing_id =
-            epoch::object_identifier(layout(), sealed_competing.reference)
-                .value();
+            kasumi::application::history_storage::head_object(
+                layout(), competing_sealed.reference);
         bool injected = false;
         fixture.state->on_operation =
             [&](FakeState& st, std::string_view op, std::string_view) {
                 if (!injected && op == "after_prefix_list" &&
                     st.full_list_count >= 1 && st.probe_list_count >= 1) {
                     injected = true;
-                    st.objects[competing_id] = sealed_competing.bytes;
+                    st.objects[competing_id] = competing_sealed.bytes;
                     st.object_mtimes[competing_id] = now;
                 }
             };
@@ -3592,7 +3607,7 @@ TEST(
     }
 
     // 2. Concurrent writer publishes a new head during maintenance -> GC
-    // detects the new head before Epoch publication, fails closed, and
+    // detects the new head before retention advancement, fails closed, and
     // preserves branch.
     {
         FakeFixture fixture("gc-concurrent-writer-head");
@@ -3601,7 +3616,8 @@ TEST(
         ASSERT_NO_FATAL_FAILURE(setup_prunable(fixture, refs, commits));
 
         const auto writer_commit =
-            kasumi::history::make_commit(2,
+            kasumi::history::make_commit(default_test_history_root(),
+                                         2,
                                          {refs[1].commit_id},
                                          make_tree("branch.txt", "branch-new"),
                                          now - 10)
@@ -3610,10 +3626,6 @@ TEST(
                                                 fixture.workspace,
                                                 "branch-new",
                                                 "branch-new-obj");
-        const auto writer_canon =
-            kasumi::history::serialize(writer_commit).value();
-        const auto writer_cid =
-            kasumi::crypto::commit_identifier(test_key(), writer_canon);
         bool writer_injected = false;
         HeadReference writer_ref;
         fixture.state->on_operation =
@@ -3621,11 +3633,8 @@ TEST(
                 if (!writer_injected && op == "after_prefix_list" &&
                     st.full_list_count >= 1 && st.probe_list_count >= 1) {
                     writer_injected = true;
-                    writer_ref = publish_object(fixture.transport,
-                                                fixture.workspace,
-                                                writer_commit,
-                                                "writer-branch",
-                                                true);
+                    writer_ref =
+                        fixture.publish(writer_commit, "writer-branch", true);
                 }
             };
 
@@ -3636,7 +3645,6 @@ TEST(
         EXPECT_EQ(candidate_remove_attempts(*fixture.state), 0U);
         EXPECT_TRUE(fixture.present(writer_content));
         EXPECT_TRUE(fixture.present(object_path(writer_ref)));
-        (void)writer_cid;
     }
 
     // 3. Two unreconciled heads protect both tips and their merge base even
@@ -3647,59 +3655,75 @@ TEST(
         fixture.runtime.min_history_age_hours = 1;
         fixture.state->list_metadata_supported = true;
 
-        auto c_pre = kasumi::history::make_commit(
-                         0, {}, make_tree("f.txt", "pre-base"), t0)
+        auto c_pre = kasumi::history::make_commit(default_test_history_root(),
+                                                  0,
+                                                  {},
+                                                  make_tree("f.txt", "pre-base"),
+                                                  t0)
                          .value();
+        const auto g0 =
+            retention::make_genesis_retention(
+                default_test_history_root(),
+                {.min_history_depth = 1, .min_history_age_hours = 1},
+                commit_id(c_pre),
+                0,
+                test_key())
+                .value();
+        fixture.retention_state = g0.state;
         const auto pre_ref = fixture.publish(c_pre, "pre", false);
         const auto pre_content = fixture.put_content("pre-base", "pre-c");
 
         auto c_base =
-            kasumi::history::make_commit(
-                1, {pre_ref.commit_id}, make_tree("f.txt", "base"), t0 + 60)
+            kasumi::history::make_commit(default_test_history_root(),
+                                         1,
+                                         {pre_ref.commit_id},
+                                         make_tree("f.txt", "base"),
+                                         t0 + 60)
                 .value();
         const auto base_ref = fixture.publish(c_base, "base", false);
         const auto base_content = fixture.put_content("base", "base-c");
 
         auto c_h1 =
-            kasumi::history::make_commit(
-                2, {base_ref.commit_id}, make_tree("f.txt", "h1"), now - 10)
+            kasumi::history::make_commit(default_test_history_root(),
+                                         2,
+                                         {base_ref.commit_id},
+                                         make_tree("f.txt", "h1"),
+                                         now - 10)
                 .value();
         const auto h1_ref = fixture.publish(c_h1, "h1", true);
         const auto h1_content = fixture.put_content("h1", "h1-c");
 
         auto c_h2 =
-            kasumi::history::make_commit(
-                2, {base_ref.commit_id}, make_tree("f.txt", "h2"), now - 5)
+            kasumi::history::make_commit(default_test_history_root(),
+                                         2,
+                                         {base_ref.commit_id},
+                                         make_tree("f.txt", "h2"),
+                                         now - 5)
                 .value();
         const auto h2_ref = fixture.publish(c_h2, "h2", true);
         const auto h2_content = fixture.put_content("h2", "h2-c");
 
-        const auto ws = kasumi::test::workspace_root(fixture.workspace);
-        Epoch e0{.vault_id = std::string(64, 'f'),
-                 .sequence = 0,
-                 .issued_at = t0,
-                 .policy = {.min_history_depth = 1, .min_history_age_hours = 1},
-                 .anchors = {{.commit_id = pre_ref.commit_id, .height = 0}}};
-        const auto s0 = epoch::seal(e0, test_key()).value();
-        ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), s0, ws));
         for (const auto& [id, unused] : fixture.state->objects) {
             static_cast<void>(unused);
             fixture.state->object_mtimes[id] = t0;
         }
         fixture.state->default_object_mtime = now;
         ASSERT_TRUE(db::initialize(fixture.runtime.database_path));
-        ASSERT_TRUE(db::save_state(fixture.runtime.database_path,
-                                   {.tree = c_h1.tree,
-                                    .height = 2,
-                                    .commit_id = h1_ref.commit_id,
-                                    .ciphertext_id = h1_ref.ciphertext_id,
-                                    .epoch_id = s0.reference.epoch_id,
-                                    .epoch_sequence = 0}));
+        ASSERT_TRUE(db::save_state(
+            fixture.runtime.database_path,
+            {.tree = c_h1.tree,
+             .height = 2,
+             .commit_id = h1_ref.commit_id,
+             .ciphertext_id = h1_ref.ciphertext_id,
+             .history_root = default_test_history_root(),
+             .head_object_id = fixture.head_object_id(h1_ref.commit_id),
+             .retention_id = g0.reference().retention_id,
+             .retention_sequence = 0}));
 
         kasumi::platform::clock::testing::ScopedUnixSecondsOverride clock(now);
         const auto res = fixture.collect();
         ASSERT_TRUE(res.has_value()) << res.error().detail;
-        EXPECT_TRUE(res->epoch_advanced);
+        EXPECT_TRUE(res->retention_advanced);
         EXPECT_FALSE(fixture.present(pre_content));
         EXPECT_TRUE(fixture.present(base_content));
         EXPECT_TRUE(fixture.present(h1_content));
@@ -3709,7 +3733,7 @@ TEST(
 
 TEST(GarbageCollectionTest,
      ListFailureLostResponsePublishAndApplyInterruptionRecoverCleanly) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     const std::int64_t t0 = 1'700'000'000;
     const std::int64_t now = t0 + 12 * 3600;
@@ -3724,8 +3748,8 @@ TEST(GarbageCollectionTest,
         EXPECT_EQ(candidate_remove_attempts(*fixture.state), 0U);
     }
 
-    // 2. Lost-response Epoch 1 publish + 3. Interruption mid-Apply.
-    FakeFixture fixture("gc-epoch-lost-response-and-apply-crash");
+    // 2. Lost-response K2 HEAD advance publish + 3. Interruption mid-Apply.
+    FakeFixture fixture("gc-retention-lost-response-and-apply-crash");
     fixture.runtime.min_history_depth = 2;
     fixture.runtime.min_history_age_hours = 1;
     fixture.state->list_metadata_supported = true;
@@ -3733,6 +3757,7 @@ TEST(GarbageCollectionTest,
     std::vector<HeadReference> refs;
     std::vector<kasumi::history::Commit> commits;
     std::vector<std::string> contents;
+    std::optional<VerifiedRetention> g0;
     for (int i = 0; i < 5; ++i) {
         const std::int64_t ts = (i < 3) ? (t0 + i * 60) : (now - (5 - i) * 60);
         const std::vector<std::string> parents =
@@ -3740,91 +3765,76 @@ TEST(GarbageCollectionTest,
                 ? std::vector<std::string>{}
                 : std::vector<std::string>{commit_id(commits.back())};
         auto c = kasumi::history::make_commit(
+                     default_test_history_root(),
                      static_cast<std::uint64_t>(i),
                      parents,
                      make_tree("f.txt", "item-" + std::to_string(i)),
                      ts)
                      .value();
+        if (!g0) {
+            g0 = retention::make_genesis_retention(
+                     default_test_history_root(),
+                     {.min_history_depth = 2, .min_history_age_hours = 1},
+                     commit_id(c),
+                     0,
+                     test_key())
+                     .value();
+            fixture.retention_state = g0->state;
+        }
         refs.push_back(fixture.publish(c, "c" + std::to_string(i), i == 4));
         contents.push_back(fixture.put_content("item-" + std::to_string(i),
                                                "p" + std::to_string(i)));
         commits.push_back(std::move(c));
     }
-    const auto ws = kasumi::test::workspace_root(fixture.workspace);
-    Epoch e0{.vault_id = std::string(64, 'd'),
-             .sequence = 0,
-             .issued_at = t0,
-             .policy = {.min_history_depth = 2, .min_history_age_hours = 1},
-             .anchors = {{.commit_id = refs.front().commit_id, .height = 0}}};
-    const auto s0 = epoch::seal(e0, test_key()).value();
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), s0, ws));
     for (const auto& [id, unused] : fixture.state->objects) {
         static_cast<void>(unused);
         fixture.state->object_mtimes[id] = t0;
     }
     fixture.state->default_object_mtime = now;
     ASSERT_TRUE(db::initialize(fixture.runtime.database_path));
-    ASSERT_TRUE(db::save_state(fixture.runtime.database_path,
-                               {.tree = commits.back().tree,
-                                .height = commits.back().height,
-                                .commit_id = refs.back().commit_id,
-                                .ciphertext_id = refs.back().ciphertext_id,
-                                .epoch_id = s0.reference.epoch_id,
-                                .epoch_sequence = 0}));
+    ASSERT_TRUE(db::save_state(
+        fixture.runtime.database_path,
+        {.tree = commits.back().tree,
+         .height = commits.back().height,
+         .commit_id = refs.back().commit_id,
+         .ciphertext_id = refs.back().ciphertext_id,
+         .history_root = default_test_history_root(),
+         .head_object_id = fixture.head_object_id(refs.back().commit_id),
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
 
-    // Precompute the exact Epoch 1 object ID GC will publish and inject a
-    // lost-response PUT failure on it (bytes ARE stored remotely, PUT fails).
-    const std::vector<LoadedCommit> loaded_for_plan{
-        {.id = refs[0].commit_id, .commit = commits[0]},
-        {.id = refs[1].commit_id, .commit = commits[1]},
-        {.id = refs[2].commit_id, .commit = commits[2]},
-        {.id = refs[3].commit_id, .commit = commits[3]},
-        {.id = refs[4].commit_id, .commit = commits[4]}};
-    const std::vector<std::string> tip_ids{refs[4].commit_id};
-    const auto expected_plan =
-        epoch::plan_pruning(loaded_for_plan,
-                            e0.policy,
-                            {.reference_now_unix = now,
-                             .marked_commit_ids = tip_ids,
-                             .current_anchors = e0.anchors,
-                             .protected_commit_ids = tip_ids})
-            .value();
-    Epoch expected_e1{.vault_id = e0.vault_id,
-                      .sequence = 1,
-                      .issued_at = now,
-                      .policy = e0.policy,
-                      .anchors = expected_plan.anchors,
-                      .previous_epoch_id = s0.reference.epoch_id};
-    const auto expected_s1 = epoch::seal(expected_e1, test_key()).value();
-    const auto expected_e1_id =
-        epoch::object_identifier(layout(), expected_s1.reference).value();
-
-    fixture.state->put_then_fail_identifier = expected_e1_id;
+    // Inject lost-response failure when GC writes the new sequence-1 K2 HEAD
+    // and fail readback verification so GC aborts after persisting sequence-1.
+    fixture.state->physical_hash_supported = true;
+    fixture.state->put_then_fail_identifier = layout().heads_prefix;
+    fixture.state->physical_hash_failure_identifier = layout().heads_prefix;
+    fixture.state->physical_hash_failure =
+        kasumi::transport::ErrorCode::Timeout;
     kasumi::platform::clock::testing::ScopedUnixSecondsOverride clock(now);
     const auto lost_res = fixture.collect();
     ASSERT_FALSE(lost_res.has_value());
     EXPECT_EQ(candidate_remove_attempts(*fixture.state), 0U);
-    EXPECT_TRUE(std::filesystem::exists(
+    EXPECT_FALSE(std::filesystem::exists(
         fixture.runtime.database_path.parent_path() / ".pending-gc-epoch"));
 
-    // Next live GC reconciles .pending-gc-epoch with remote Epoch 1, does not
-    // publish a second conflicting Epoch, and if interrupted mid-Apply (fail on
-    // 2nd deletion), keeps Epoch 1 confirmed and finishes on the following GC.
+    // Next live GC observes the already-published sequence-1 HEAD via
+    // consensus, prunes obsolete HEAD + expired objects, and if interrupted
+    // mid-Apply (fail on 2nd deletion), keeps sequence 1 and finishes on resume.
+    fixture.state->physical_hash_failure.reset();
+    fixture.state->physical_hash_failure_identifier.clear();
     fixture.state->fail_candidate_remove_at = 2;
     const auto mid_apply = fixture.collect();
     ASSERT_FALSE(mid_apply.has_value());
-    EXPECT_FALSE(std::filesystem::exists(
-        fixture.runtime.database_path.parent_path() / ".pending-gc-epoch"));
 
     const auto local_after_crash =
         db::load_state(fixture.runtime.database_path).value();
     ASSERT_TRUE(local_after_crash.has_value());
-    EXPECT_EQ(local_after_crash->epoch_sequence, 1U);
+    EXPECT_EQ(local_after_crash->retention_sequence, 1U);
 
     fixture.state->fail_candidate_remove_at = 0;
     const auto resumed = fixture.collect();
     ASSERT_TRUE(resumed.has_value()) << resumed.error().detail;
-    EXPECT_FALSE(resumed->epoch_advanced);
+    EXPECT_FALSE(resumed->retention_advanced);
     EXPECT_FALSE(fixture.present(contents[0]));
     EXPECT_FALSE(fixture.present(contents[1]));
     EXPECT_TRUE(fixture.present(contents[2]));
@@ -3836,27 +3846,26 @@ TEST(GarbageCollectionTest,
 }
 
 TEST(GarbageCollectionTest,
-     LegacyPreEpochVaultAndMixed031WriterFailClosedSafely) {
-    // 1. Legacy vault with no epochs/ objects cleans only unreferenced orphans
-    // and never synthesizes Epoch 0.
+     SingleCommitAndBifurcatedRetentionWritersFailClosedSafely) {
+    // 1. Single-commit genesis vault cleans only unreferenced orphans.
     {
-        FakeFixture fixture("gc-legacy-pre-epoch");
+        FakeFixture fixture("gc-single-commit-genesis");
         const auto c = commit_with_file("live");
-        fixture.publish(c, "legacy-head");
+        fixture.publish(c, "genesis-head");
         const auto live = fixture.put_content("live", "live-obj");
         const auto orphan = fixture.put_content("orphan", "orphan-obj");
 
         const auto res = fixture.collect();
         ASSERT_TRUE(res.has_value()) << res.error().detail;
-        EXPECT_FALSE(res->epoch_advanced);
-        EXPECT_FALSE(res->epoch_advancement_planned);
+        EXPECT_FALSE(res->retention_advanced);
+        EXPECT_FALSE(res->retention_advancement_planned);
         EXPECT_TRUE(fixture.present(live));
         EXPECT_FALSE(fixture.present(orphan));
     }
 
-    // 2. Concurrent writer publishes conflicting Epoch 1 concurrently: fails
-    // closed cleanly without deleting objects.
-    namespace epoch = kasumi::application::history_storage::epoch;
+    // 2. Concurrent writer publishes conflicting sequence-1 HEAD concurrently:
+    // fails closed cleanly without deleting objects.
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     const std::int64_t t0 = 1'700'000'000;
     const std::int64_t now = t0 + 12 * 3600;
@@ -3865,24 +3874,41 @@ TEST(GarbageCollectionTest,
     fixture.runtime.min_history_age_hours = 1;
     fixture.state->list_metadata_supported = true;
 
-    auto c0 = kasumi::history::make_commit(0, {}, make_tree("f.txt", "v0"), t0)
+    auto c0 = kasumi::history::make_commit(
+                  default_test_history_root(), 0, {}, make_tree("f.txt", "v0"), t0)
                   .value();
+    const auto g0 =
+        retention::make_genesis_retention(
+            default_test_history_root(),
+            {.min_history_depth = 1, .min_history_age_hours = 1},
+            commit_id(c0),
+            0,
+            test_key())
+            .value();
+    fixture.retention_state = g0.state;
     const auto r0 = fixture.publish(c0, "c0", false);
     const auto k0 = fixture.put_content("v0", "k0");
-    auto c1 = kasumi::history::make_commit(
-                  1, {r0.commit_id}, make_tree("f.txt", "v1"), now - 60)
+    auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                           1,
+                                           {r0.commit_id},
+                                           make_tree("f.txt", "v1"),
+                                           now - 60)
                   .value();
-    const auto r1 = fixture.publish(c1, "c1", true);
+    const auto r1 = fixture.publish(c1, "c1", false);
     const auto k1 = fixture.put_content("v1", "k1");
 
-    const auto ws = kasumi::test::workspace_root(fixture.workspace);
-    Epoch e0{.vault_id = std::string(64, 'e'),
-             .sequence = 0,
-             .issued_at = t0,
-             .policy = {.min_history_depth = 1, .min_history_age_hours = 1},
-             .anchors = {{.commit_id = r0.commit_id, .height = 0}}};
-    const auto s0 = epoch::seal(e0, test_key()).value();
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), s0, ws));
+    const auto r1a =
+        retention::advance_retention(
+            g0, {Anchor{.commit_id = r1.commit_id, .height = 1}}, test_key())
+            .value();
+    const auto r1b =
+        retention::advance_retention(
+            g0, {Anchor{.commit_id = r0.commit_id, .height = 0}}, test_key())
+            .value();
+    const auto h1a = put_sealed_head(
+        fixture.transport, fixture.workspace, r1, r1a.state, "r1a");
+    put_sealed_head(fixture.transport, fixture.workspace, r0, r1b.state, "r1b");
+
     for (const auto& [id, unused] : fixture.state->objects) {
         static_cast<void>(unused);
         fixture.state->object_mtimes[id] = t0;
@@ -3894,30 +3920,17 @@ TEST(GarbageCollectionTest,
                                 .height = 1,
                                 .commit_id = r1.commit_id,
                                 .ciphertext_id = r1.ciphertext_id,
-                                .epoch_id = s0.reference.epoch_id,
-                                .epoch_sequence = 0}));
-
-    // Seed two conflicting sequence-1 epochs simulating legacy race.
-    Epoch e1a = e0;
-    e1a.sequence = 1;
-    e1a.issued_at = now;
-    e1a.anchors = {{.commit_id = r1.commit_id, .height = 1}};
-    e1a.previous_epoch_id = s0.reference.epoch_id;
-    Epoch e1b = e1a;
-    e1b.issued_at = now + 1;
-    ASSERT_TRUE(epoch::publish(fixture.transport,
-                               test_key(),
-                               epoch::seal(e1a, test_key()).value(),
-                               ws));
-    ASSERT_TRUE(epoch::publish(fixture.transport,
-                               test_key(),
-                               epoch::seal(e1b, test_key()).value(),
-                               ws));
+                                .history_root = default_test_history_root(),
+                                .head_object_id = h1a,
+                                .retention_id = g0.reference().retention_id,
+                                .retention_sequence = 0}));
 
     kasumi::platform::clock::testing::ScopedUnixSecondsOverride clock(now);
     const auto res = fixture.collect();
     ASSERT_FALSE(res.has_value());
-    EXPECT_NE(res.error().detail.find("conflict"), std::string::npos);
+    EXPECT_TRUE(res.error().detail.find("divergent") != std::string::npos ||
+                res.error().detail.find("conflict") != std::string::npos)
+        << res.error().detail;
     EXPECT_EQ(candidate_remove_attempts(*fixture.state), 0U);
     EXPECT_TRUE(fixture.present(k0));
     EXPECT_TRUE(fixture.present(k1));
@@ -3925,7 +3938,7 @@ TEST(GarbageCollectionTest,
 
 TEST(GarbageCollectionTest,
      NearMaximumLoadedCommitBudgetMakesProgressThenFailsAboveLimit) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+    namespace retention = kasumi::application::history_storage::retention;
     namespace db = kasumi::state_storage;
     const std::int64_t t0 = 1'700'000'000;
     const std::size_t near_limit =
@@ -3943,9 +3956,9 @@ TEST(GarbageCollectionTest,
     const auto steady_content = fixture.put_content("steady", "steady-content");
 
     std::string prev_id;
-    HeadReference first_ref;
     HeadReference head_ref;
     kasumi::history::Commit head_commit;
+    std::optional<VerifiedRetention> g0;
     for (std::size_t i = 0; i < near_limit; ++i) {
         const std::vector<std::string> parents =
             prev_id.empty() ? std::vector<std::string>{}
@@ -3953,14 +3966,24 @@ TEST(GarbageCollectionTest,
         const std::int64_t ts = (i + 10 < near_limit)
                                     ? (t0 + static_cast<std::int64_t>(i))
                                     : (now - 10);
-        auto c = kasumi::history::make_commit(
-                     i, parents, i == 0 ? old_tree : steady_tree, ts)
+        auto c = kasumi::history::make_commit(default_test_history_root(),
+                                              i,
+                                              parents,
+                                              i == 0 ? old_tree : steady_tree,
+                                              ts)
                      .value();
+        if (!g0) {
+            g0 = retention::make_genesis_retention(
+                     default_test_history_root(),
+                     {.min_history_depth = 5, .min_history_age_hours = 6},
+                     commit_id(c),
+                     0,
+                     test_key())
+                     .value();
+            fixture.retention_state = g0->state;
+        }
         const bool is_head = (i + 1 == near_limit);
         const auto ref = fixture.publish(c, "bulk", is_head);
-        if (i == 0) {
-            first_ref = ref;
-        }
         if (is_head) {
             head_ref = ref;
             head_commit = c;
@@ -3969,32 +3992,28 @@ TEST(GarbageCollectionTest,
     }
 
     const auto ws = kasumi::test::workspace_root(fixture.workspace);
-    Epoch e0{.vault_id = std::string(64, 'b'),
-             .sequence = 0,
-             .issued_at = t0,
-             .policy = {.min_history_depth = 5, .min_history_age_hours = 6},
-             .anchors = {{.commit_id = first_ref.commit_id, .height = 0}}};
-    const auto s0 = epoch::seal(e0, test_key()).value();
-    ASSERT_TRUE(epoch::publish(fixture.transport, test_key(), s0, ws));
     for (const auto& [id, unused] : fixture.state->objects) {
         static_cast<void>(unused);
         fixture.state->object_mtimes[id] = t0;
     }
     fixture.state->default_object_mtime = now;
     ASSERT_TRUE(db::initialize(fixture.runtime.database_path));
-    ASSERT_TRUE(db::save_state(fixture.runtime.database_path,
-                               {.tree = head_commit.tree,
-                                .height = head_commit.height,
-                                .commit_id = head_ref.commit_id,
-                                .ciphertext_id = head_ref.ciphertext_id,
-                                .epoch_id = s0.reference.epoch_id,
-                                .epoch_sequence = 0}));
+    ASSERT_TRUE(db::save_state(
+        fixture.runtime.database_path,
+        {.tree = head_commit.tree,
+         .height = head_commit.height,
+         .commit_id = head_ref.commit_id,
+         .ciphertext_id = head_ref.ciphertext_id,
+         .history_root = default_test_history_root(),
+         .head_object_id = fixture.head_object_id(head_ref.commit_id),
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
 
     kasumi::platform::clock::testing::ScopedUnixSecondsOverride clock(now);
     const auto res = fixture.collect();
     ASSERT_TRUE(res.has_value()) << res.error().detail;
-    EXPECT_TRUE(res->epoch_advanced);
-    EXPECT_EQ(res->target_epoch_sequence, std::optional<std::uint64_t>{1U});
+    EXPECT_TRUE(res->retention_advanced);
+    EXPECT_EQ(res->target_retention_sequence, std::optional<std::uint64_t>{1U});
     EXPECT_FALSE(fixture.present(old_content));
     EXPECT_TRUE(fixture.present(steady_content));
 
@@ -4015,7 +4034,7 @@ TEST(GarbageCollectionTest,
             .commit = kasumi::history::Commit{.height = i, .created_at = t0}});
     }
     EXPECT_FALSE(
-        epoch::plan_pruning(
+        retention::plan_pruning(
             over_limit, {.min_history_depth = 5, .min_history_age_hours = 6})
             .has_value());
 }

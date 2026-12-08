@@ -64,6 +64,8 @@ bool valid(const Record& record) noexcept {
         record.publication_required && record.phase >= Phase::CommitUploaded;
     const bool head_required =
         record.publication_required && record.phase >= Phase::HeadPublished;
+    const bool head_allowed =
+        record.publication_required && record.phase >= Phase::CommitVerified;
     if (!valid_transaction_id(record.operation_id) || !valid(record.phase) ||
         !valid_sync_plan(record.plan) ||
         record.local_generation > record.storage_generation ||
@@ -96,7 +98,7 @@ bool valid(const Record& record) noexcept {
          !kasumi::history::valid_commit_id(record.ciphertext_id)) ||
         (!object_required && !record.ciphertext_id.empty()) ||
         (head_required && record.head_object_id.empty()) ||
-        (!head_required && !record.head_object_id.empty()) ||
+        (!head_allowed && !record.head_object_id.empty()) ||
         (record.publication_required &&
          ((record.storage_generation != 0 ||
            record.plan.target_generation != 0) &&

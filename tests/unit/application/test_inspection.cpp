@@ -6,7 +6,7 @@
 #include "crypto/pack.hpp"
 #include "history_storage/activity.hpp"
 #include "history_storage/commit_cache.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/remote_layout.hpp"
 #include "kasumi/test/history_storage.hpp"
@@ -73,21 +73,37 @@ auto inspect(const TempWorkspace& workspace,
     return inspect(workspace, InspectionRequest{operation, "demo"});
 }
 
-void persist_state(const TempWorkspace& workspace,
-                   const kasumi::history::Commit& commit,
-                   const HistoryHeadReference& head) {
+void persist_state(
+    const TempWorkspace& workspace,
+    const kasumi::history::Commit& commit,
+    const kasumi::application::history_storage::PublishedCommit& published,
+    const std::optional<
+        kasumi::application::history_storage::retention::RetentionState>&
+        retention_state = std::nullopt) {
     const auto database =
         kasumi::test::workspace_path(workspace, "app/profiles/demo/db.sqlite");
     std::filesystem::create_directories(database.parent_path());
     ASSERT_TRUE(kasumi::state_storage::initialize(database));
-    ASSERT_TRUE(kasumi::state_storage::save_state(
-        database,
-        kasumi::state_storage::StoredState{
-            .tree = commit.tree,
-            .height = commit.height,
-            .commit_id = head.commit_id,
-            .ciphertext_id = head.ciphertext_id,
-        }));
+    kasumi::state_storage::StoredState state{
+        .tree = commit.tree,
+        .height = commit.height,
+        .commit_id = published.head.commit_id,
+        .ciphertext_id = published.head.ciphertext_id,
+        .history_root = commit.history_root.empty()
+                            ? default_test_history_root()
+                            : commit.history_root,
+        .head_object_id = published.head_object_id,
+    };
+    if (retention_state) {
+        const auto verified =
+            kasumi::application::history_storage::retention::verify_retention(
+                *retention_state, test_key());
+        if (verified) {
+            state.retention_id = verified->reference().retention_id;
+            state.retention_sequence = verified->reference().sequence;
+        }
+    }
+    ASSERT_TRUE(kasumi::state_storage::save_state(database, state));
 }
 
 void expect_same_heads(const kasumi::application::RemoteHeadsReport& actual,
@@ -213,22 +229,25 @@ TEST(ApplicationInspectionTest, WarmFrontierPreservesHeadsAndTreeResults) {
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    std::optional<HistoryHeadReference> previous;
+    std::optional<kasumi::application::history_storage::PublishedCommit> previous;
     kasumi::history::Commit latest;
     for (std::uint64_t height = 0; height <= 10; ++height) {
         const std::vector<std::string> parents =
-            previous ? std::vector<std::string>{previous->commit_id}
+            previous ? std::vector<std::string>{previous->head.commit_id}
                      : std::vector<std::string>{};
         latest =
-            kasumi::history::make_commit(
-                height, parents, make_tree("file.txt", std::to_string(height)))
+            kasumi::history::make_commit(default_test_history_root(),
+                                         height,
+                                         parents,
+                                         make_tree("file.txt",
+                                                   std::to_string(height)))
                 .value();
         const auto published = publish(fixture, latest);
         if (previous) {
             ASSERT_TRUE(kasumi::transport::remove(fixture.transport,
-                                                  marker_path(*previous)));
+                                                  previous->head_object_id));
         }
-        previous = published.head;
+        previous = published;
     }
     ASSERT_TRUE(previous.has_value());
 
@@ -246,7 +265,7 @@ TEST(ApplicationInspectionTest, WarmFrontierPreservesHeadsAndTreeResults) {
         require_report<kasumi::application::RemoteTreeReport>(cold_tree);
     ASSERT_TRUE(cold_tree_report.has_value());
 
-    persist_state(workspace, latest, *previous);
+    persist_state(workspace, latest, *previous, fixture.retention_state);
     const auto database =
         kasumi::test::workspace_path(workspace, "app/profiles/demo/db.sqlite");
     const auto database_before = kasumi::test::read_binary(database);
@@ -290,7 +309,7 @@ TEST(ApplicationInspectionTest,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
     const auto commit = make_commit(0, {}, "file.txt", "contents").value();
     const auto published = publish(fixture, commit);
-    persist_state(workspace, commit, published.head);
+    persist_state(workspace, commit, published, fixture.retention_state);
 
     const auto database =
         kasumi::test::workspace_path(workspace, "app/profiles/demo/db.sqlite");
@@ -313,25 +332,28 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    std::optional<HistoryHeadReference> previous;
+    std::optional<kasumi::application::history_storage::PublishedCommit> previous;
     kasumi::history::Commit cached;
     for (std::uint64_t height = 0; height <= 6; ++height) {
         const std::vector<std::string> parents =
-            previous ? std::vector<std::string>{previous->commit_id}
+            previous ? std::vector<std::string>{previous->head.commit_id}
                      : std::vector<std::string>{};
         cached =
-            kasumi::history::make_commit(
-                height, parents, make_tree("file.txt", std::to_string(height)))
+            kasumi::history::make_commit(default_test_history_root(),
+                                         height,
+                                         parents,
+                                         make_tree("file.txt",
+                                                   std::to_string(height)))
                 .value();
         const auto published = publish(fixture, cached);
         if (previous) {
             ASSERT_TRUE(kasumi::transport::remove(fixture.transport,
-                                                  marker_path(*previous)));
+                                                  previous->head_object_id));
         }
-        previous = published.head;
+        previous = published;
     }
     ASSERT_TRUE(previous.has_value());
-    persist_state(workspace, cached, *previous);
+    persist_state(workspace, cached, *previous, fixture.retention_state);
 
     const auto at_six = inspect(workspace, InspectionOperation::RemoteCommits);
 
@@ -342,14 +364,15 @@ TEST(ApplicationInspectionTest,
 
     for (std::uint64_t height = 7; height <= 8; ++height) {
         const auto commit = kasumi::history::make_commit(
+                                default_test_history_root(),
                                 height,
-                                {previous->commit_id},
+                                {previous->head.commit_id},
                                 make_tree("file.txt", std::to_string(height)))
                                 .value();
         const auto published = publish(fixture, commit);
         ASSERT_TRUE(kasumi::transport::remove(fixture.transport,
-                                              marker_path(*previous)));
-        previous = published.head;
+                                              previous->head_object_id));
+        previous = published;
     }
 
     const auto at_eight =
@@ -423,8 +446,9 @@ TEST(ApplicationInspectionTest, RemoteTreeUsesExactSnapshotOfSingleHead) {
     write_profile(app_workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
     const auto tree = nested_tree();
-    const auto commit =
-        kasumi::history::make_commit(0, {}, tree, 123456).value();
+    const auto commit = kasumi::history::make_commit(
+                            default_test_history_root(), 0, {}, tree, 123456)
+                            .value();
     const auto published = publish(fixture, commit);
 
     const auto result = inspect_request(
@@ -470,7 +494,9 @@ TEST(ApplicationInspectionTest, RemoteTreeAllowsRootOnlySnapshot) {
     kasumi::Snapshot tree{
         .rows = {kasumi::NodeRow{.path = "", .is_directory = true}}};
     kasumi::finalize_snapshot(tree);
-    const auto commit = kasumi::history::make_commit(0, {}, tree, 77).value();
+    const auto commit =
+        kasumi::history::make_commit(default_test_history_root(), 0, {}, tree, 77)
+            .value();
     const auto published = publish(fixture, commit);
 
     const auto result = inspect_request(
@@ -662,8 +688,13 @@ TEST(ApplicationInspectionTest, ReportsAuthenticatedHeadMetadataAndStatistics) {
     write_profile(app_workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto commit =
-        kasumi::history::make_commit(0, {}, statistics_tree(), 123456).value();
+    const auto commit = kasumi::history::make_commit(
+                            default_test_history_root(),
+                            0,
+                            {},
+                            statistics_tree(),
+                            123456)
+                            .value();
     const auto published = publish(fixture, commit);
     ASSERT_FALSE(published.head.commit_id.empty());
 
@@ -818,19 +849,14 @@ TEST(ApplicationInspectionTest,
         publish(fixture, make_commit(0, {}, "file.txt", "contents").value());
     ASSERT_FALSE(published.head.commit_id.empty());
     const std::array<std::uint8_t, 32> wrong_key{};
-    const auto default_layout =
-        kasumi::application::history_storage::derive_remote_layout(test_key());
     const auto wrong_layout =
         kasumi::application::history_storage::derive_remote_layout(wrong_key);
     const auto remote_storage =
         kasumi::test::workspace_path(fixture.workspace, "storage");
-    const auto source_identifier =
-        kasumi::application::history_storage::marker_object(default_layout,
-                                                            published.head);
     const auto target_identifier =
-        kasumi::application::history_storage::marker_object(wrong_layout,
-                                                            published.head);
-    const auto source_path = remote_storage / source_identifier;
+        kasumi::application::history_storage::head_object(
+            wrong_layout, published.physical_head);
+    const auto source_path = remote_storage / published.head_object_id;
     const auto target_path = remote_storage / target_identifier;
     std::filesystem::create_directories(target_path.parent_path());
     std::filesystem::copy_file(source_path, target_path);
@@ -877,22 +903,33 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto c0 =
-        kasumi::history::make_commit(0, {}, make_tree("c0.txt", "zero"), 100)
-            .value();
+    const auto c0 = kasumi::history::make_commit(default_test_history_root(),
+                                                 0,
+                                                 {},
+                                                 make_tree("c0.txt", "zero"),
+                                                 100)
+                        .value();
     const auto p0 = publish(fixture, c0);
-    const auto c1 = kasumi::history::make_commit(
-                        1, {p0.head.commit_id}, make_tree("c1.txt", "one"), 200)
+    const auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                                 1,
+                                                 {p0.head.commit_id},
+                                                 make_tree("c1.txt", "one"),
+                                                 200)
                         .value();
     const auto p1 = publish(fixture, c1);
-    const auto c2 = kasumi::history::make_commit(
-                        2, {p1.head.commit_id}, make_tree("c2.txt", "two"), 300)
+    const auto c2 = kasumi::history::make_commit(default_test_history_root(),
+                                                 2,
+                                                 {p1.head.commit_id},
+                                                 make_tree("c2.txt", "two"),
+                                                 300)
                         .value();
     const auto p2 = publish(fixture, c2);
-    const auto c3 =
-        kasumi::history::make_commit(
-            3, {p2.head.commit_id}, make_tree("c3.txt", "three"), 400)
-            .value();
+    const auto c3 = kasumi::history::make_commit(default_test_history_root(),
+                                                 3,
+                                                 {p2.head.commit_id},
+                                                 make_tree("c3.txt", "three"),
+                                                 400)
+                        .value();
     const auto p3 = publish(fixture, c3);
 
     const auto before = kasumi::transport::list(fixture.transport);
@@ -958,25 +995,38 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto base = publish(
-        fixture,
-        kasumi::history::make_commit(0, {}, make_tree("base", "base"), 100)
-            .value());
+    const auto base =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             0,
+                                             {},
+                                             make_tree("base", "base"),
+                                             100)
+                    .value());
     const auto branch_base =
         publish(fixture,
-                kasumi::history::make_commit(
-                    1, {base.head.commit_id}, make_tree("base-1", "one"), 150)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             1,
+                                             {base.head.commit_id},
+                                             make_tree("base-1", "one"),
+                                             150)
                     .value());
-    const auto older = publish(
-        fixture,
-        kasumi::history::make_commit(
-            2, {branch_base.head.commit_id}, make_tree("older", "older"), 200)
-            .value());
-    const auto newer = publish(
-        fixture,
-        kasumi::history::make_commit(
-            2, {branch_base.head.commit_id}, make_tree("newer", "newer"), 300)
-            .value());
+    const auto older =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             2,
+                                             {branch_base.head.commit_id},
+                                             make_tree("older", "older"),
+                                             200)
+                    .value());
+    const auto newer =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             2,
+                                             {branch_base.head.commit_id},
+                                             make_tree("newer", "newer"),
+                                             300)
+                    .value());
 
     const auto result = inspect(workspace, InspectionOperation::RemoteCommits);
     const auto report =
@@ -1008,24 +1058,37 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto base = publish(
-        fixture,
-        kasumi::history::make_commit(0, {}, make_tree("base", "base"), 100)
-            .value());
+    const auto base =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             0,
+                                             {},
+                                             make_tree("base", "base"),
+                                             100)
+                    .value());
     const auto first =
         publish(fixture,
-                kasumi::history::make_commit(
-                    1, {base.head.commit_id}, make_tree("first", "first"), 200)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             1,
+                                             {base.head.commit_id},
+                                             make_tree("first", "first"),
+                                             200)
                     .value());
     const auto left =
         publish(fixture,
-                kasumi::history::make_commit(
-                    2, {first.head.commit_id}, make_tree("left", "left"), 300)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             2,
+                                             {first.head.commit_id},
+                                             make_tree("left", "left"),
+                                             300)
                     .value());
     const auto right =
         publish(fixture,
-                kasumi::history::make_commit(
-                    2, {first.head.commit_id}, make_tree("right", "right"), 300)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             2,
+                                             {first.head.commit_id},
+                                             make_tree("right", "right"),
+                                             300)
                     .value());
 
     const auto result = inspect(workspace, InspectionOperation::RemoteCommits);
@@ -1046,22 +1109,33 @@ TEST(ApplicationInspectionTest, RemoteCommitsPreservesMergeParents) {
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto base = publish(
-        fixture,
-        kasumi::history::make_commit(0, {}, make_tree("base", "base"), 100)
-            .value());
+    const auto base =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             0,
+                                             {},
+                                             make_tree("base", "base"),
+                                             100)
+                    .value());
     const auto left =
         publish(fixture,
-                kasumi::history::make_commit(
-                    1, {base.head.commit_id}, make_tree("left", "left"), 200)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             1,
+                                             {base.head.commit_id},
+                                             make_tree("left", "left"),
+                                             200)
                     .value());
     const auto right =
         publish(fixture,
-                kasumi::history::make_commit(
-                    1, {base.head.commit_id}, make_tree("right", "right"), 300)
+                kasumi::history::make_commit(default_test_history_root(),
+                                             1,
+                                             {base.head.commit_id},
+                                             make_tree("right", "right"),
+                                             300)
                     .value());
     const auto merge = publish(fixture,
                                kasumi::history::make_commit(
+                                   default_test_history_root(),
                                    2,
                                    {left.head.commit_id, right.head.commit_id},
                                    make_tree("merge", "merge"),
@@ -1091,21 +1165,31 @@ TEST(ApplicationInspectionTest, RemoteCommitsExcludesPhysicalOrphan) {
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto base = publish(
-        fixture,
-        kasumi::history::make_commit(0, {}, make_tree("base", "base"), 100)
-            .value());
-    const auto current = publish(
-        fixture,
-        kasumi::history::make_commit(
-            1, {base.head.commit_id}, make_tree("current", "current"), 200)
-            .value());
+    const auto base =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             0,
+                                             {},
+                                             make_tree("base", "base"),
+                                             100)
+                    .value());
+    const auto current =
+        publish(fixture,
+                kasumi::history::make_commit(default_test_history_root(),
+                                             1,
+                                             {base.head.commit_id},
+                                             make_tree("current", "current"),
+                                             200)
+                    .value());
     const auto orphan =
-        kasumi::history::make_commit(50, {}, make_tree("orphan", "orphan"), 500)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     50,
+                                     {},
+                                     make_tree("orphan", "orphan"),
+                                     500)
             .value();
-    const auto orphan_reference = add_variant(fixture, orphan);
-    ASSERT_TRUE(kasumi::transport::remove(fixture.transport,
-                                          marker_path(orphan_reference)));
+    const auto orphan_reference = publish_object(
+        fixture.transport, fixture.workspace, orphan, "orphan", false);
 
     const auto result = inspect(workspace, InspectionOperation::RemoteCommits);
     const auto report =
@@ -1143,13 +1227,19 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto commit = kasumi::history::make_commit(
-                            0, {}, make_tree("missing.txt", "missing"), 100)
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     0,
+                                                     {},
+                                                     make_tree("missing.txt",
+                                                               "missing"),
+                                                     100)
                             .value();
     const auto published = publish(fixture, commit);
     ASSERT_FALSE(published.head.commit_id.empty());
-    const auto orphan_id = kasumi::crypto::content_identifier(
-        test_key(), kasumi::hasher::hash_string("orphan"));
+    const auto orphan_id = kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::content_identifier(test_key(),
+                                           kasumi::hasher::hash_string("orphan")));
     put_object(fixture, orphan_id, "not authenticated by summary");
     const auto layout =
         kasumi::application::history_storage::derive_remote_layout(test_key());
@@ -1183,12 +1273,17 @@ TEST(ApplicationInspectionTest,
         kasumi::test::make_temp_workspace("application-summary-present");
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
-    const auto commit =
-        kasumi::history::make_commit(0, {}, make_tree("file.txt", "contents"))
-            .value();
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     0,
+                                                     {},
+                                                     make_tree("file.txt",
+                                                               "contents"))
+                            .value();
     publish(fixture, commit);
-    const auto content_id = kasumi::crypto::content_identifier(
-        test_key(), commit.tree.rows.back().hash);
+    const auto content_id = kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::content_identifier(test_key(),
+                                           commit.tree.rows.back().hash));
     put_object(fixture, content_id, "ciphertext deliberately invalid");
 
     const auto result = inspect(workspace, InspectionOperation::RemoteSummary);
@@ -1206,8 +1301,13 @@ TEST(ApplicationInspectionTest,
         kasumi::test::make_temp_workspace("application-summary-empty");
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
-    const auto content_id = kasumi::crypto::content_identifier(
-        test_key(), kasumi::hasher::hash_string("orphan"));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(test_key());
+    const auto content_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                test_key(), kasumi::hasher::hash_string("orphan")));
     put_object(fixture, content_id);
 
     const auto result = inspect(workspace, InspectionOperation::RemoteSummary);
@@ -1225,8 +1325,12 @@ TEST(ApplicationInspectionTest, RemoteStatReadsExactEffectiveTreeEntries) {
     auto workspace = kasumi::test::make_temp_workspace("application-stat");
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
-    const auto commit =
-        kasumi::history::make_commit(0, {}, statistics_tree(), 100).value();
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     0,
+                                                     {},
+                                                     statistics_tree(),
+                                                     100)
+                            .value();
     publish(fixture, commit);
 
     const auto inspect_path = [&](std::string path) {
@@ -1299,14 +1403,22 @@ TEST(ApplicationInspectionTest,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
     const auto base = publish(
         fixture,
-        kasumi::history::make_commit(0, {}, make_tree("base", "base"), 100)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     0,
+                                     {},
+                                     make_tree("base", "base"),
+                                     100)
             .value());
-    const auto commit =
-        kasumi::history::make_commit(
-            1, {base.head.commit_id}, make_tree("current", "current"), 200)
-            .value();
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     1,
+                                                     {base.head.commit_id},
+                                                     make_tree("current",
+                                                               "current"),
+                                                     200)
+                            .value();
     const auto current = publish(fixture, commit);
-    add_variant(fixture, commit);
+    publish_object(
+        fixture.transport, fixture.workspace, commit, "variant", false);
     const HistoryHeadReference invalid{.commit_id = current.head.commit_id,
                                        .ciphertext_id = std::string(64, 'f')};
     put_object(fixture, object_path(invalid), "invalid ciphertext");
@@ -1349,9 +1461,8 @@ TEST(ApplicationInspectionTest, RemoteCommitRejectsMalformedAndUnreachableIds) {
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
     publish(fixture, make_commit(0, {}, "head", "head").value());
     const auto orphan = make_commit(5, {}, "orphan", "orphan").value();
-    const auto orphan_reference = add_variant(fixture, orphan);
-    ASSERT_TRUE(kasumi::transport::remove(fixture.transport,
-                                          marker_path(orphan_reference)));
+    const auto orphan_reference = publish_object(
+        fixture.transport, fixture.workspace, orphan, "orphan", false);
 
     const auto malformed = inspect_request(
         workspace,
@@ -1374,125 +1485,100 @@ TEST(ApplicationInspectionTest, RemoteCommitRejectsMalformedAndUnreachableIds) {
 }
 
 TEST(ApplicationInspectionTest,
-     RemoteEpochsAuthenticatesSelectsAndStaysReadOnly) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+     RemoteRetentionAuthenticatesAndStaysReadOnly) {
+    namespace retention = kasumi::application::history_storage::retention;
+    namespace hs = kasumi::application::history_storage;
     auto fixture = make_local_storage();
     auto workspace =
-        kasumi::test::make_temp_workspace("application-remote-epochs");
+        kasumi::test::make_temp_workspace("application-remote-retention");
     const auto remote_root =
         kasumi::test::workspace_path(fixture.workspace, "storage");
     write_profile(workspace, remote_root);
 
-    epoch::Epoch genesis{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 100,
-        .policy = {.min_history_depth = 5, .min_history_age_hours = 6},
-        .anchors = {{.commit_id = std::string(64, 'b'), .height = 4}},
-    };
-    const auto first = epoch::seal(genesis, test_key());
-    ASSERT_TRUE(first.has_value());
+    const auto c0 = make_commit(0, {}, "v0.txt", "v0").value();
+    const auto genesis =
+        retention::make_genesis_retention(
+            default_test_history_root(),
+            {.min_history_depth = 5, .min_history_age_hours = 6},
+            commit_id(c0),
+            0,
+            test_key())
+            .value();
+    const auto p0 = hs::publish_commit(
+        fixture.transport,
+        test_key(),
+        c0,
+        genesis.state,
+        kasumi::test::workspace_root(fixture.workspace));
+    ASSERT_TRUE(p0.has_value());
+
+    const auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                                 1,
+                                                 {commit_id(c0)},
+                                                 make_tree("v1.txt", "v1"))
+                        .value();
+    const auto advanced =
+        retention::advance_retention(
+            genesis,
+            {retention::Anchor{.commit_id = commit_id(c1), .height = 1}},
+            test_key())
+            .value();
+    const auto p1 = hs::publish_commit(
+        fixture.transport,
+        test_key(),
+        c1,
+        advanced.state,
+        kasumi::test::workspace_root(fixture.workspace));
+    ASSERT_TRUE(p1.has_value());
     ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *first,
-                       kasumi::test::workspace_root(fixture.workspace)));
-    auto next = genesis;
-    next.sequence = 1;
-    next.issued_at = 200;
-    next.anchors = {{.commit_id = std::string(64, 'c'), .height = 9}};
-    next.previous_epoch_id = first->reference.epoch_id;
-    const auto second = epoch::seal(next, test_key());
-    ASSERT_TRUE(second.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *second,
-                       kasumi::test::workspace_root(fixture.workspace)));
+        kasumi::transport::remove(fixture.transport, p0->head_object_id));
     const auto remote_before = kasumi::test::snapshot_tree(remote_root);
 
-    const auto list = inspect_request(
+    const auto inspected = inspect_request(
         workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteEpochs,
+        InspectionRequest{.operation = InspectionOperation::RemoteRetention,
                           .profile_name = "demo"},
         Credentials{MasterKeyHex{test_key_hex()}});
-    const auto epochs =
-        require_report<kasumi::application::RemoteEpochsReport>(list);
-    ASSERT_TRUE(epochs.has_value());
-    ASSERT_EQ(epochs->epochs.size(), 2U);
-    EXPECT_EQ(epochs->epochs[0].sequence, 0U);
-    EXPECT_EQ(epochs->epochs[0].next_epoch_id, second->reference.epoch_id);
-    EXPECT_EQ(epochs->epochs[1].previous_epoch_id, first->reference.epoch_id);
-    EXPECT_TRUE(epochs->epochs[1].next_epoch_id.empty());
-    ASSERT_EQ(epochs->epochs[1].anchors.size(), 1U);
-    EXPECT_EQ(epochs->epochs[1].anchors[0].height, 9U);
-
-    for (const auto& selector :
-         {std::string{"1"}, second->reference.epoch_id}) {
-        const auto detail = inspect_request(
-            workspace,
-            InspectionRequest{.operation = InspectionOperation::RemoteEpoch,
-                              .profile_name = "demo",
-                              .epoch_selector = selector},
-            Credentials{MasterKeyHex{test_key_hex()}});
-        ASSERT_TRUE(detail.has_value()) << detail.error().detail;
-        const auto* report =
-            std::get_if<kasumi::application::RemoteEpochReport>(
-                &detail->payload);
-        ASSERT_NE(report, nullptr);
-        EXPECT_EQ(report->epoch.epoch_id, second->reference.epoch_id);
-        EXPECT_EQ(report->epoch.vault_id, genesis.vault_id);
-        EXPECT_EQ(report->epoch.min_history_depth, 5U);
-    }
+    const auto report =
+        require_report<kasumi::application::RemoteRetentionReport>(inspected);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->history_root, default_test_history_root());
+    EXPECT_EQ(report->head_count, 1U);
+    EXPECT_EQ(report->sequence, std::optional<std::uint64_t>{1U});
+    EXPECT_EQ(report->retention_id, advanced.reference().retention_id);
+    EXPECT_EQ(report->min_history_depth, 5U);
+    EXPECT_EQ(report->min_history_age_hours, 6U);
+    ASSERT_EQ(report->anchors.size(), 1U);
+    EXPECT_EQ(report->anchors[0].commit_id, commit_id(c1));
+    EXPECT_EQ(report->anchors[0].height, 1U);
+    ASSERT_EQ(report->steps.size(), 2U);
+    EXPECT_EQ(report->steps[0].sequence, 0U);
+    EXPECT_EQ(report->steps[1].sequence, 1U);
     EXPECT_EQ(kasumi::test::snapshot_tree(remote_root), remote_before);
     EXPECT_FALSE(std::filesystem::exists(
         kasumi::test::workspace_path(workspace, "local")));
 }
 
 TEST(ApplicationInspectionTest,
-     RemoteEpochRejectsInvalidMissingAndBrokenChain) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+     RemoteRetentionFailsClosedOnDivergentRootsAndBrokenHeads) {
     auto fixture = make_local_storage();
     auto workspace =
-        kasumi::test::make_temp_workspace("application-remote-epoch-errors");
+        kasumi::test::make_temp_workspace("application-remote-retention-err");
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
 
-    const auto invalid = inspect_request(
-        workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteEpoch,
-                          .profile_name = "demo",
-                          .epoch_selector = "01"},
-        Credentials{NoCredentials{}});
-    ASSERT_FALSE(invalid.has_value());
-    EXPECT_EQ(invalid.error().code, InspectionErrorCode::InvalidRequest);
+    const auto c0 = kasumi::history::make_commit(
+                        std::string(64, 'a'), 0, {}, make_tree("a.txt", "a"))
+                        .value();
+    const auto c1 = kasumi::history::make_commit(
+                        std::string(64, 'b'), 0, {}, make_tree("b.txt", "b"))
+                        .value();
+    publish(fixture, c0);
+    publish(fixture, c1);
 
-    const auto missing = inspect_request(
-        workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteEpoch,
-                          .profile_name = "demo",
-                          .epoch_selector = "0"},
-        Credentials{MasterKeyHex{test_key_hex()}});
-    ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(missing.error().code, InspectionErrorCode::RemoteEpochNotFound);
-
-    epoch::Epoch broken{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 1,
-        .issued_at = 100,
-        .anchors = {{.commit_id = std::string(64, 'b'), .height = 0}},
-        .previous_epoch_id = std::string(64, 'c'),
-    };
-    const auto sealed = epoch::seal(broken, test_key());
-    ASSERT_TRUE(sealed.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *sealed,
-                       kasumi::test::workspace_root(fixture.workspace)));
     const auto rejected = inspect_request(
         workspace,
-        InspectionRequest{.operation = InspectionOperation::RemoteEpochs,
+        InspectionRequest{.operation = InspectionOperation::RemoteRetention,
                           .profile_name = "demo"},
         Credentials{MasterKeyHex{test_key_hex()}});
     ASSERT_FALSE(rejected.has_value());
@@ -1508,12 +1594,18 @@ TEST(ApplicationInspectionTest,
     const auto remote_root =
         kasumi::test::workspace_path(fixture.workspace, "storage");
     write_profile(workspace, remote_root);
-    const auto commit =
-        kasumi::history::make_commit(0, {}, statistics_tree(), 100).value();
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     0,
+                                                     {},
+                                                     statistics_tree(),
+                                                     100)
+                            .value();
     publish(fixture, commit);
     const auto valid_id = put_content(fixture, "a");
-    const auto invalid_id = kasumi::crypto::content_identifier(
-        test_key(), kasumi::hasher::hash_string("ccc"));
+    const auto invalid_id = kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::content_identifier(test_key(),
+                                           kasumi::hasher::hash_string("ccc")));
     put_object(fixture, invalid_id, "invalid ciphertext");
     const auto orphan_id = put_content(fixture, "conteúdo órfão válido");
     const auto remote_before = kasumi::test::snapshot_tree(remote_root);
@@ -1660,8 +1752,12 @@ TEST(ApplicationInspectionTest,
         kasumi::test::workspace_path(fixture.workspace, "storage");
     write_profile(workspace, remote_root);
     const auto commit =
-        kasumi::history::make_commit(
-            0, {}, make_tree("relatório final.txt", "conteúdo remoto"), 100)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     0,
+                                     {},
+                                     make_tree("relatório final.txt",
+                                               "conteúdo remoto"),
+                                     100)
             .value();
     publish(fixture, commit);
     const auto content_id = put_content(fixture, "conteúdo remoto");
@@ -1760,7 +1856,11 @@ TEST(ApplicationInspectionTest, RemoteGetInstallsUnicodeDestination) {
         kasumi::test::workspace_path(fixture.workspace, "storage");
     write_profile(workspace, remote_root);
     const auto commit = kasumi::history::make_commit(
-        0, {}, make_tree("カード💝.png", "unicode remote content"), 100);
+        default_test_history_root(),
+        0,
+        {},
+        make_tree("カード💝.png", "unicode remote content"),
+        100);
     ASSERT_TRUE(commit);
     publish(fixture, *commit);
     const auto content_id = put_content(fixture, "unicode remote content");
@@ -1807,8 +1907,12 @@ TEST(
         kasumi::test::make_temp_workspace("application-remote-get-errors");
     write_profile(workspace,
                   kasumi::test::workspace_path(fixture.workspace, "storage"));
-    const auto commit =
-        kasumi::history::make_commit(0, {}, statistics_tree(), 100).value();
+    const auto commit = kasumi::history::make_commit(default_test_history_root(),
+                                                     0,
+                                                     {},
+                                                     statistics_tree(),
+                                                     100)
+                            .value();
     publish(fixture, commit);
     const auto destination =
         kasumi::test::workspace_path(workspace, "download.txt");
@@ -1830,8 +1934,10 @@ TEST(
     EXPECT_EQ(missing.error().code, InspectionErrorCode::RemoteContentNotFound);
     EXPECT_FALSE(std::filesystem::exists(destination));
 
-    const auto content_id = kasumi::crypto::content_identifier(
-        test_key(), commit.tree.rows[2].hash);
+    const auto content_id = kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::content_identifier(test_key(),
+                                           commit.tree.rows[2].hash));
     put_object(fixture, content_id, "invalid ciphertext");
     const auto corrupt = read("docs/a.txt");
     ASSERT_FALSE(corrupt.has_value());
@@ -1889,7 +1995,7 @@ TEST(ApplicationInspectionTest,
     const auto layout =
         kasumi::application::history_storage::derive_remote_layout(test_key());
     const auto invalid_marker =
-        layout.heads_prefix + std::string(64, 'd') + "-" + std::string(64, 'e');
+        layout.heads_prefix + std::string(64, 'd') + "-" + std::string(16, 'e');
     put_object(fixture, invalid_marker, "invalid marker");
     put_object(fixture,
                layout.barriers_prefix + "0123456789abcdef0123456789abcdef");
@@ -1950,8 +2056,7 @@ TEST(ApplicationInspectionTest,
 }
 
 TEST(ApplicationInspectionTest,
-     RemoteOrphansIncludesCommitsContentsVariantsAndProtectedEpochs) {
-    namespace epoch = kasumi::application::history_storage::epoch;
+     RemoteOrphansIncludesCommitsContentsAndVariants) {
     auto fixture = make_local_storage();
     auto workspace =
         kasumi::test::make_temp_workspace("application-physical-orphans");
@@ -1962,40 +2067,15 @@ TEST(ApplicationInspectionTest,
     const auto head_commit = make_commit(0, {}, "head.txt", "head").value();
     const auto head = publish(fixture, head_commit);
     put_content(fixture, "head");
-    const auto redundant = add_variant(fixture, head_commit);
-    ASSERT_TRUE(
-        kasumi::transport::remove(fixture.transport, marker_path(redundant)));
+    const auto redundant = publish_object(
+        fixture.transport, fixture.workspace, head_commit, "redundant", false);
 
     const auto orphan_commit =
         make_commit(0, {}, "orphan.txt", "orphan-commit").value();
-    const auto orphan = add_variant(fixture, orphan_commit);
-    ASSERT_TRUE(
-        kasumi::transport::remove(fixture.transport, marker_path(orphan)));
+    const auto orphan = publish_object(
+        fixture.transport, fixture.workspace, orphan_commit, "orphan", false);
     const auto orphan_content = put_content(fixture, "orphan-content");
-
-    epoch::Epoch first_value{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 100,
-        .anchors = {{.commit_id = head.head.commit_id, .height = 0}}};
-    const auto first = epoch::seal(first_value, test_key());
-    ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *first,
-                       kasumi::test::workspace_root(fixture.workspace)));
-    auto second_value = first_value;
-    second_value.sequence = 1;
-    second_value.issued_at = 200;
-    second_value.previous_epoch_id = first->reference.epoch_id;
-    const auto second = epoch::seal(second_value, test_key());
-    ASSERT_TRUE(second.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *second,
-                       kasumi::test::workspace_root(fixture.workspace)));
+    static_cast<void>(head);
     const auto before = kasumi::test::snapshot_tree(remote_root);
 
     const auto result = inspect(workspace, InspectionOperation::RemoteOrphans);
@@ -2020,20 +2100,11 @@ TEST(ApplicationInspectionTest,
                     true));
     EXPECT_TRUE(has(
         kasumi::application::RemoteOrphanKind::Content, orphan_content, true));
-    const auto inspection_layout =
-        kasumi::application::history_storage::derive_remote_layout(test_key());
-    const auto first_epoch_identifier =
-        epoch::object_identifier(inspection_layout, first->reference);
-    ASSERT_TRUE(first_epoch_identifier.has_value());
-    EXPECT_TRUE(has(kasumi::application::RemoteOrphanKind::ProtectedEpoch,
-                    *first_epoch_identifier,
-                    false));
     EXPECT_EQ(kasumi::test::snapshot_tree(remote_root), before);
 }
 
 TEST(ApplicationInspectionTest,
      RemoteWritersAndHealthAuthenticateAndStayReadOnly) {
-    namespace epoch = kasumi::application::history_storage::epoch;
     auto fixture = make_local_storage();
     auto workspace =
         kasumi::test::make_temp_workspace("application-physical-health");
@@ -2043,29 +2114,6 @@ TEST(ApplicationInspectionTest,
     const auto published =
         publish(fixture, make_commit(0, {}, "ok.txt", "ok").value());
     put_content(fixture, "ok");
-    epoch::Epoch first_value{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 100,
-        .anchors = {{.commit_id = published.head.commit_id, .height = 0}}};
-    const auto first = epoch::seal(first_value, test_key());
-    ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *first,
-                       kasumi::test::workspace_root(fixture.workspace)));
-    auto second_value = first_value;
-    second_value.sequence = 1;
-    second_value.issued_at = 200;
-    second_value.previous_epoch_id = first->reference.epoch_id;
-    const auto second = epoch::seal(second_value, test_key());
-    ASSERT_TRUE(second.has_value());
-    ASSERT_TRUE(
-        epoch::publish(fixture.transport,
-                       test_key(),
-                       *second,
-                       kasumi::test::workspace_root(fixture.workspace)));
 
     const auto inspect_health = [&] {
         return inspect(workspace, InspectionOperation::RemoteHealth);
@@ -2105,7 +2153,7 @@ TEST(ApplicationInspectionTest,
         kasumi::application::RemoteHealthState::Degraded);
 
     const auto invalid_marker =
-        layout.heads_prefix + std::string(64, 'd') + "-" + std::string(64, 'e');
+        layout.heads_prefix + std::string(64, 'd') + "-" + std::string(16, 'e');
     put_object(fixture, invalid_marker, "invalid");
     const auto critical = inspect_health();
     ASSERT_TRUE(critical.has_value()) << critical.error().detail;
@@ -2144,13 +2192,18 @@ TEST(ApplicationInspectionTest,
 
     const auto heads = remote_root / std::filesystem::path{layout.heads_prefix};
     for (std::size_t index = 0;
-         index <= kasumi::history::maximum_marked_head_count;
+         index <= kasumi::history::maximum_marked_head_count * 4U;
          ++index) {
         auto id = std::string(64, '0');
         const auto suffix = std::to_string(index);
         id.replace(id.size() - suffix.size(), suffix.size(), suffix);
-        kasumi::test::write_text(heads / (id + "-" + std::string(64, 'a')),
-                                 "x");
+        kasumi::test::write_text(
+            heads /
+                (id + "-" +
+                 std::string(kasumi::application::history_storage::retention::
+                                 ciphertext_tag_hex_size,
+                             'a')),
+            "x");
     }
     const auto limited = inspect(workspace, InspectionOperation::RemoteMarkers);
     ASSERT_FALSE(limited.has_value());
@@ -2394,22 +2447,29 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace, remote_root);
 
     const std::string v1_content = "historical payload v1";
-    const auto c1 = kasumi::history::make_commit(
-                        0, {}, make_tree("report.txt", v1_content), 100)
+    const auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                                 0,
+                                                 {},
+                                                 make_tree("report.txt",
+                                                           v1_content),
+                                                 100)
                         .value();
     const auto h1 = publish(fixture, c1);
     const auto cid1 = put_content(fixture, v1_content);
 
     const std::string v2_content = "newer payload v2";
     const auto c2 =
-        kasumi::history::make_commit(
-            1, {h1.head.commit_id}, make_tree("other.txt", v2_content), 200)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     1,
+                                     {h1.head.commit_id},
+                                     make_tree("other.txt", v2_content),
+                                     200)
             .value();
     const auto h2 = publish(fixture, c2);
     static_cast<void>(put_content(fixture, v2_content));
 
     // Persist accepted state at c2 so cached_anchor would normally skip c1.
-    persist_state(workspace, c2, h2.head);
+    persist_state(workspace, c2, h2, fixture.retention_state);
 
     const auto stat_v1 =
         inspect(workspace,
@@ -2517,12 +2577,17 @@ TEST(ApplicationInspectionTest,
 
     const auto c1 =
         kasumi::history::make_commit(
-            0, {}, commit_tree({{"alpha.txt", "v1"}, {"keep.txt", "k"}}), 100)
+            default_test_history_root(),
+            0,
+            {},
+            commit_tree({{"alpha.txt", "v1"}, {"keep.txt", "k"}}),
+            100)
             .value();
     const auto h1 = publish(fixture, c1);
 
     // c2 modifies keep.txt only; alpha.txt is unchanged so RemoteLog skips c2.
     const auto c2 = kasumi::history::make_commit(
+                        default_test_history_root(),
                         1,
                         {h1.head.commit_id},
                         commit_tree({{"alpha.txt", "v1"}, {"keep.txt", "k2"}}),
@@ -2531,6 +2596,7 @@ TEST(ApplicationInspectionTest,
     const auto h2 = publish(fixture, c2);
 
     const auto c3 = kasumi::history::make_commit(
+                        default_test_history_root(),
                         2,
                         {h2.head.commit_id},
                         commit_tree({{"alpha.txt", "v2"}, {"keep.txt", "k2"}}),
@@ -2539,11 +2605,14 @@ TEST(ApplicationInspectionTest,
     const auto h3 = publish(fixture, c3);
 
     const auto c4 =
-        kasumi::history::make_commit(
-            3, {h3.head.commit_id}, commit_tree({{"keep.txt", "k2"}}), 400)
+        kasumi::history::make_commit(default_test_history_root(),
+                                     3,
+                                     {h3.head.commit_id},
+                                     commit_tree({{"keep.txt", "k2"}}),
+                                     400)
             .value();
     const auto h4 = publish(fixture, c4);
-    persist_state(workspace, c4, h4.head);
+    persist_state(workspace, c4, h4, fixture.retention_state);
 
     const auto logged =
         inspect(workspace,
@@ -2605,9 +2674,39 @@ TEST(ApplicationInspectionTest,
     write_profile(workspace, remote_root);
 
     constexpr std::string_view chunk = "part";
-    const auto chunk_id = put_content(fixture, chunk);
     const auto chunk_hash = kasumi::hasher::hash_string(chunk);
     const auto chunked_hash = kasumi::hasher::hash_string("partpart");
+    std::string chunk_id;
+    {
+        const auto chunk_plain =
+            kasumi::test::workspace_path(workspace, "chunk.plain");
+        const auto chunk_enc =
+            kasumi::test::workspace_path(workspace, "chunk.enc");
+        kasumi::test::write_text(chunk_plain, chunk);
+        EXPECT_TRUE(kasumi::crypto::encrypt_file(
+            chunk_plain, chunk_enc, test_key(), kasumi::crypto::FilePurpose::Chunk));
+        chunk_id = kasumi::application::history_storage::content_object(
+            test_layout(), kasumi::crypto::content_identifier(test_key(), chunk_hash));
+        ASSERT_TRUE(kasumi::transport::put(fixture.transport, chunk_enc, chunk_id));
+
+        const auto whole_plain =
+            kasumi::test::workspace_path(workspace, "large.plain");
+        const auto anchor_enc =
+            kasumi::test::workspace_path(workspace, "large.anchor.enc");
+        kasumi::test::write_text(whole_plain, "partpart");
+        const kasumi::crypto::pack::FastCdcResult fastcdc{
+            .file_hash = chunked_hash,
+            .file_size = 8,
+            .chunks = {{.hash = chunk_hash, .offset = 0, .size = 4},
+                       {.hash = chunk_hash, .offset = 4, .size = 4}},
+        };
+        const auto anchor = kasumi::crypto::pack::write_encrypted_anchor(
+            whole_plain, fastcdc, "large.bin", anchor_enc, test_key());
+        ASSERT_TRUE(anchor.has_value()) << anchor.error();
+        const auto anchor_id = kasumi::application::history_storage::content_object(
+            test_layout(), kasumi::crypto::anchor_identifier(test_key(), chunked_hash));
+        ASSERT_TRUE(kasumi::transport::put(fixture.transport, anchor_enc, anchor_id));
+    }
     static_cast<void>(put_content(fixture, "loose-v1"));
 
     kasumi::Snapshot t1{
@@ -2649,8 +2748,9 @@ TEST(ApplicationInspectionTest,
     const auto pack = kasumi::crypto::pack::write_encrypted_pack(
         members, encrypted, test_key());
     ASSERT_TRUE(pack.has_value());
-    const auto pack_id =
-        kasumi::crypto::pack_identifier(test_key(), pack->pack_hash);
+    const auto pack_id = kasumi::application::history_storage::content_object(
+        test_layout(),
+        kasumi::crypto::pack_identifier(test_key(), pack->pack_hash));
     ASSERT_TRUE(kasumi::transport::put(fixture.transport, encrypted, pack_id));
     kasumi::history::StorageManifest manifest;
     manifest.chunked_files.push_back(
@@ -2664,9 +2764,13 @@ TEST(ApplicationInspectionTest,
     std::ranges::sort(manifest.packed_blobs,
                       {},
                       &kasumi::history::PackedBlobEntry::blob_hash);
-    const auto c1 =
-        kasumi::history::make_commit(0, {}, t1, 100, std::move(manifest))
-            .value();
+    const auto c1 = kasumi::history::make_commit(default_test_history_root(),
+                                                 0,
+                                                 {},
+                                                 t1,
+                                                 100,
+                                                 std::move(manifest))
+                        .value();
     const auto h1 = publish(fixture, c1);
 
     kasumi::Snapshot t2{
@@ -2680,11 +2784,12 @@ TEST(ApplicationInspectionTest,
                             .is_directory = false},
         }};
     kasumi::finalize_snapshot(t2);
-    const auto c2 =
-        kasumi::history::make_commit(1, {h1.head.commit_id}, t2, 200).value();
+    const auto c2 = kasumi::history::make_commit(
+                        default_test_history_root(), 1, {h1.head.commit_id}, t2, 200)
+                        .value();
     const auto h2 = publish(fixture, c2);
     static_cast<void>(put_content(fixture, "guide-v2"));
-    persist_state(workspace, c2, h2.head);
+    persist_state(workspace, c2, h2, fixture.retention_state);
 
     // Dry-run does not create destination or files.
     const auto dry_dst = kasumi::test::workspace_path(workspace, "restore-dry");
@@ -2856,10 +2961,12 @@ TEST(ApplicationInspectionTest,
                             .is_directory = false},
         }};
     kasumi::finalize_snapshot(tree);
-    const auto commit = kasumi::history::make_commit(0, {}, tree, 100).value();
+    const auto commit =
+        kasumi::history::make_commit(default_test_history_root(), 0, {}, tree, 100)
+            .value();
     const auto head = publish(fixture, commit);
     static_cast<void>(put_content(fixture, body));
-    persist_state(workspace, commit, head.head);
+    persist_state(workspace, commit, head, fixture.retention_state);
 
     auto opened = kasumi::application::open_remote_download(
         kasumi::application::InspectionInput{
@@ -2961,7 +3068,10 @@ TEST(ApplicationInspectionTest,
         .is_directory = false,
     });
     kasumi::finalize_snapshot(second_tree);
-    auto c2 = kasumi::history::make_commit(1, {p1.head.commit_id}, second_tree)
+    auto c2 = kasumi::history::make_commit(default_test_history_root(),
+                                           1,
+                                           {p1.head.commit_id},
+                                           second_tree)
                   .value();
     auto p2 = publish(fixture, c2);
 
@@ -3032,7 +3142,10 @@ TEST(ApplicationInspectionTest,
         .is_directory = false,
     });
     kasumi::finalize_snapshot(second_tree);
-    auto c2 = kasumi::history::make_commit(1, {p1.head.commit_id}, second_tree)
+    auto c2 = kasumi::history::make_commit(default_test_history_root(),
+                                           1,
+                                           {p1.head.commit_id},
+                                           second_tree)
                   .value();
     auto p2 = publish(fixture, c2);
 

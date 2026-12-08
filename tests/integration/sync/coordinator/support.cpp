@@ -1,7 +1,8 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/observation/state.hpp"
@@ -16,7 +17,9 @@
 #include "core/transaction/types.hpp"
 #include "crypto/content.hpp"
 #include "crypto/file_crypto.hpp"
+#include "crypto/key_derivation.hpp"
 #include "crypto/physical_hash.hpp"
+#include "kasumi/test/counting_transport.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/temp_workspace.hpp"
 #include "platform/metadata.hpp"
@@ -66,11 +69,28 @@ void set_persisted_base(kasumi::reconciliation::Input& input,
     input.storage.tree = base;
     input.storage.generation = 7;
     input.storage.history_present = true;
+    input.storage.history_root = std::string(64, 'e');
+    input.storage.retention_id = std::string(64, 'd');
+    input.storage.retention_sequence = 0;
+    input.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
+        .min_history_depth = 5, .min_history_age_hours = 6};
+    input.storage.retention_anchors = {
+        {.commit_id = input.base_commit_id, .height = input.local_generation}};
     input.storage.logical_heads = {input.base_commit_id};
     input.storage.reachable_commits = {kasumi::history::LoadedCommit{
         .id = input.base_commit_id,
-        .commit = kasumi::history::Commit{
-            .height = input.local_generation, .parents = {}, .tree = base}}};
+        .commit = kasumi::history::Commit{.history_root = input.storage.history_root,
+                                          .height = input.local_generation,
+                                          .parents = {},
+                                          .tree = base}}};
+}
+
+bool is_k2_head_id(std::string_view identifier) noexcept {
+    return identifier.find("/heads/") != std::string_view::npos;
+}
+
+bool is_k2_commit_id(std::string_view identifier) noexcept {
+    return identifier.find("/commits/") != std::string_view::npos;
 }
 
 std::expected<kasumi::TimestampNs, std::string>
@@ -108,21 +128,14 @@ kasumi::transport::Result reobserve_put(void* context,
                                         const std::filesystem::path& source,
                                         std::string_view identifier) {
     auto* state = reobserve_state(context);
-    const bool marker =
-        identifier.find('-') != std::string_view::npos &&
-        identifier.substr(identifier.rfind('/') + 1).size() == 129;
-    const bool epoch =
-        identifier.find('-') != std::string_view::npos &&
-        identifier.substr(identifier.rfind('/') + 1).size() == 85;
-    const bool commit =
-        !marker && !epoch && identifier.find('/') != std::string_view::npos;
+    const bool marker = is_k2_head_id(identifier);
+    const bool commit = is_k2_commit_id(identifier);
     {
         std::unique_lock lock(state->mutex);
         ++state->put_count;
         state->request_events.emplace_back("PUT " + std::string{identifier});
         state->events.push_back(commit   ? "commit PUT"
                                 : marker ? "head PUT"
-                                : epoch  ? "epoch PUT"
                                          : "content PUT");
         if (commit) {
             if (state->fail_commit_put_ambiguous_absent) {
@@ -162,8 +175,7 @@ reobserve_get(void* context,
                 .code = state->missing_content_error,
                 .message = "injected content GET failure"});
         }
-        if (identifier.find('-') != std::string_view::npos &&
-            identifier.substr(identifier.rfind('/') + 1).size() == 129) {
+        if (is_k2_head_id(identifier)) {
             ++state->marker_get_count;
             if (state->fail_head_verification_unknown) {
                 return std::unexpected(kasumi::transport::Error{
@@ -175,8 +187,7 @@ reobserve_get(void* context,
                     .code = kasumi::transport::ErrorCode::Io,
                     .message = "injected head verification readback failure"});
             }
-        } else if (identifier.find('/') != std::string_view::npos &&
-                   identifier.find('-') == std::string_view::npos) {
+        } else if (is_k2_commit_id(identifier)) {
             ++state->commit_get_count;
             if (state->fail_commit_verification) {
                 return std::unexpected(kasumi::transport::Error{
@@ -310,18 +321,11 @@ std::expected<std::string, kasumi::transport::Error> reobserve_physical_hash(
         std::unique_lock lock(state->mutex);
         ++state->physical_hash_count;
         state->request_events.emplace_back("HASH " + std::string{identifier});
-        const bool is_head =
-            identifier.find('-') != std::string_view::npos &&
-            identifier.substr(identifier.rfind('/') + 1).size() == 129;
-        const bool is_epoch =
-            identifier.find('-') != std::string_view::npos &&
-            identifier.substr(identifier.rfind('/') + 1).size() == 85;
-        const bool is_commit = !is_head && !is_epoch &&
-                               identifier.find('/') != std::string_view::npos;
-        state->events.push_back(is_commit  ? "commit verified"
-                                : is_head  ? "head verified"
-                                : is_epoch ? "epoch verified"
-                                           : "content verified");
+        const bool is_head = is_k2_head_id(identifier);
+        const bool is_commit = is_k2_commit_id(identifier);
+        state->events.push_back(is_commit ? "commit verified"
+                                : is_head ? "head verified"
+                                          : "content verified");
         if (is_commit && state->fail_commit_verification) {
             return std::string("mismatched_commit_physical_hash");
         }
@@ -385,17 +389,11 @@ AmbiguousPublicationState* ambiguous_state(void* context) {
 }
 
 bool ambiguous_marker(std::string_view identifier) {
-    return identifier.find('-') != std::string_view::npos &&
-           identifier.substr(identifier.rfind('/') + 1).size() == 129;
+    return is_k2_head_id(identifier);
 }
 
 bool ambiguous_content(std::string_view identifier) {
-    return identifier.find('/') == std::string_view::npos;
-}
-
-bool ambiguous_epoch(std::string_view identifier) {
-    return identifier.find('-') != std::string_view::npos &&
-           identifier.substr(identifier.rfind('/') + 1).size() == 85;
+    return kasumi::test::is_content_identifier(identifier);
 }
 
 kasumi::transport::Result ambiguous_initialize(void*) {
@@ -426,15 +424,6 @@ kasumi::transport::Result ambiguous_put(void* context,
     state->put_identifiers.emplace_back(identifier);
     if (ambiguous_content(identifier)) {
         ++state->content_put_count;
-    }
-    if (ambiguous_epoch(identifier)) {
-        ++state->epoch_put_count;
-    }
-    if (ambiguous_epoch(identifier) && state->fail_epoch_put &&
-        !state->persist_epoch_on_put_failure) {
-        return std::unexpected(kasumi::transport::Error{
-            .code = kasumi::transport::ErrorCode::Io,
-            .message = "injected epoch publication failure"});
     }
     if (ambiguous_marker(identifier) && state->fail_marker_put) {
         if (state->persist_marker_on_failure) {
@@ -476,14 +465,6 @@ kasumi::transport::Result ambiguous_put(void* context,
         }
     }
     state->objects[std::string{identifier}] = std::move(bytes);
-    if (ambiguous_epoch(identifier) &&
-        (state->fail_epoch_put_after_store || state->fail_epoch_put)) {
-        state->fail_epoch_put_after_store = false;
-        state->fail_epoch_put = false;
-        return std::unexpected(kasumi::transport::Error{
-            .code = kasumi::transport::ErrorCode::Io,
-            .message = "injected ambiguous epoch put"});
-    }
     if (ambiguous_content(identifier) &&
         state->upload_corruption ==
             AmbiguousPublicationState::UploadCorruption::MissingOnGet) {
@@ -507,7 +488,7 @@ ambiguous_get(void* context,
               const std::filesystem::path& destination) {
     auto* state = ambiguous_state(context);
     std::vector<std::uint8_t> bytes;
-    std::function<void()> epoch_verified_callback;
+    std::function<void()> head_verified_callback;
     std::function<kasumi::transport::Result()> content_callback;
     {
         std::lock_guard lock(state->mutex);
@@ -516,11 +497,6 @@ ambiguous_get(void* context,
             return std::unexpected(kasumi::transport::Error{
                 .code = kasumi::transport::ErrorCode::Io,
                 .message = "injected marker readback failure"});
-        }
-        if (ambiguous_epoch(identifier) && state->fail_epoch_get) {
-            return std::unexpected(kasumi::transport::Error{
-                .code = kasumi::transport::ErrorCode::Io,
-                .message = "injected epoch read failure"});
         }
         if (ambiguous_content(identifier) && state->fail_content_get) {
             return std::unexpected(kasumi::transport::Error{
@@ -537,10 +513,10 @@ ambiguous_get(void* context,
         if (ambiguous_content(identifier)) {
             content_callback = state->on_content_get;
         }
-        if (ambiguous_epoch(identifier) && state->on_epoch_verified &&
-            !state->epoch_verified_callback_fired) {
-            state->epoch_verified_callback_fired = true;
-            epoch_verified_callback = state->on_epoch_verified;
+        if (ambiguous_marker(identifier) && state->on_head_verified &&
+            !state->head_verified_callback_fired) {
+            state->head_verified_callback_fired = true;
+            head_verified_callback = state->on_head_verified;
         }
     }
     std::error_code error;
@@ -559,8 +535,8 @@ ambiguous_get(void* context,
         if (!called)
             return called;
     }
-    if (output && epoch_verified_callback) {
-        epoch_verified_callback();
+    if (output && head_verified_callback) {
+        head_verified_callback();
     }
     return output ? kasumi::transport::Result{}
                   : kasumi::transport::Result{
@@ -609,12 +585,12 @@ ambiguous_list_prefix(void* context, std::string_view prefix) {
             .code = kasumi::transport::ErrorCode::Io,
             .message = "injected reachability inspection failure"});
     }
-    const bool is_epoch = !state->epoch_listing_prefix.empty() &&
-                          prefix == state->epoch_listing_prefix;
-    if (is_epoch && state->scripted_epoch_listing_index <
-                        state->scripted_epoch_listings.size()) {
+    const bool is_head = !state->head_listing_prefix.empty() &&
+                         prefix == state->head_listing_prefix;
+    if (is_head && state->scripted_head_listing_index <
+                       state->scripted_head_listings.size()) {
         return state
-            ->scripted_epoch_listings[state->scripted_epoch_listing_index++];
+            ->scripted_head_listings[state->scripted_head_listing_index++];
     }
     const auto full_prefix = std::string{prefix} + "/";
     std::vector<std::string> identifiers;
@@ -671,31 +647,41 @@ kasumi::TimestampNs canonical_mtime(const std::filesystem::path& path) {
     return *res;
 }
 
-kasumi::application::history_storage::epoch::SealedEpoch set_test_genesis_epoch(
+std::string test_history_root(
+    std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key) {
+    constexpr std::string_view label = "test.coordinator.vault";
+    return kasumi::hash_hex(kasumi::crypto::derive_identifier(
+        key,
+        kasumi::crypto::IdentifierPurpose::Namespace,
+        std::span<const std::uint8_t>{
+            reinterpret_cast<const std::uint8_t*>(label.data()),
+            label.size()}));
+}
+
+kasumi::application::history_storage::retention::VerifiedRetention
+set_test_genesis_retention(
     kasumi::transaction::Record& record,
     std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key) {
-    record.epoch_vault_id = std::string(64, 'e');
-    record.epoch_issued_at = 123;
-    record.epoch_min_history_depth =
-        kasumi::application::history_storage::epoch::default_min_history_depth;
-    record.epoch_min_history_age_hours = kasumi::application::history_storage::
-        epoch::default_min_history_age_hours;
-    auto sealed = kasumi::application::history_storage::epoch::seal(
-        {.vault_id = record.epoch_vault_id,
-         .sequence = 0,
-         .issued_at = record.epoch_issued_at,
-         .policy = {.min_history_depth = record.epoch_min_history_depth,
-                    .min_history_age_hours =
-                        record.epoch_min_history_age_hours},
-         .anchors = {{.commit_id = record.commit_id, .height = 0}},
-         .previous_epoch_id = {}},
-        key);
-    EXPECT_TRUE(sealed.has_value());
-    if (!sealed) {
+    record.history_root = test_history_root(key);
+    record.retention_min_history_depth = kasumi::application::history_storage::
+        retention::default_min_history_depth;
+    record.retention_min_history_age_hours = kasumi::application::
+        history_storage::retention::default_min_history_age_hours;
+    auto created = kasumi::application::history_storage::retention::
+        make_genesis_retention(
+            record.history_root,
+            {.min_history_depth = record.retention_min_history_depth,
+             .min_history_age_hours = record.retention_min_history_age_hours},
+            record.commit_id,
+            0,
+            key);
+    EXPECT_TRUE(created.has_value());
+    if (!created) {
         return {};
     }
-    record.epoch_id = sealed->reference.epoch_id;
-    return *sealed;
+    record.retention_id = created->reference().retention_id;
+    record.retention_sequence = 0;
+    return *created;
 }
 
 #ifdef _WIN32
@@ -783,7 +769,11 @@ std::string save_recovery_record(
     std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
     std::string commit_id,
     std::string ciphertext_id,
-    std::vector<std::string> parent_ids) {
+    std::vector<std::string> parent_ids,
+    std::string head_object_id,
+    std::string history_root,
+    std::string retention_id,
+    std::uint64_t retention_sequence) {
     if (!std::filesystem::exists(profile) &&
         !std::filesystem::create_directories(profile)) {
         ADD_FAILURE() << "could not create profile";
@@ -803,17 +793,66 @@ std::string save_recovery_record(
     if (phase >= kasumi::transaction::Phase::CommitPrepared) {
         record->commit_id = std::move(commit_id);
         record->parent_ids = std::move(parent_ids);
-    }
-    if (phase >= kasumi::transaction::Phase::CommitUploaded) {
-        record->ciphertext_id = std::move(ciphertext_id);
-        record->marker_id =
-            kasumi::application::history_storage::marker_identifier(
-                kasumi::application::history_storage::derive_remote_layout(key),
-                {.commit_id = record->commit_id,
-                 .ciphertext_id = record->ciphertext_id});
-    }
-    if (phase >= kasumi::transaction::Phase::EpochPrepared) {
-        static_cast<void>(set_test_genesis_epoch(*record, key));
+        if (!history_root.empty() && !retention_id.empty()) {
+            record->history_root = std::move(history_root);
+            record->retention_id = std::move(retention_id);
+            record->retention_sequence = retention_sequence;
+            record->retention_min_history_depth =
+                kasumi::application::history_storage::retention::
+                    default_min_history_depth;
+            record->retention_min_history_age_hours =
+                kasumi::application::history_storage::retention::
+                    default_min_history_age_hours;
+            if (phase >= kasumi::transaction::Phase::CommitUploaded) {
+                record->ciphertext_id = std::move(ciphertext_id);
+            }
+            if (phase >= kasumi::transaction::Phase::CommitVerified) {
+                if (!head_object_id.empty()) {
+                    record->head_object_id = std::move(head_object_id);
+                } else {
+                    const auto verified = set_test_genesis_retention(*record, key);
+                    auto sealed = kasumi::application::history_storage::
+                        retention::seal_head(
+                            {.commit_id = record->commit_id,
+                             .ciphertext_id = record->ciphertext_id,
+                             .retention = verified.state},
+                            key);
+                    EXPECT_TRUE(sealed.has_value());
+                    if (sealed) {
+                        record->head_object_id = kasumi::application::
+                            history_storage::head_object(
+                                kasumi::application::history_storage::
+                                    derive_remote_layout(key),
+                                sealed->reference);
+                    }
+                }
+            }
+        } else {
+            const auto verified = set_test_genesis_retention(*record, key);
+            if (phase >= kasumi::transaction::Phase::CommitUploaded) {
+                record->ciphertext_id = std::move(ciphertext_id);
+            }
+            if (phase >= kasumi::transaction::Phase::CommitVerified) {
+                if (!head_object_id.empty()) {
+                    record->head_object_id = std::move(head_object_id);
+                } else {
+                    auto sealed = kasumi::application::history_storage::
+                        retention::seal_head(
+                            {.commit_id = record->commit_id,
+                             .ciphertext_id = record->ciphertext_id,
+                             .retention = verified.state},
+                            key);
+                    EXPECT_TRUE(sealed.has_value());
+                    if (sealed) {
+                        record->head_object_id = kasumi::application::
+                            history_storage::head_object(
+                                kasumi::application::history_storage::
+                                    derive_remote_layout(key),
+                                sealed->reference);
+                    }
+                }
+            }
+        }
     }
     const auto paths = kasumi::application::sync::journal::make_paths(profile);
     EXPECT_TRUE(paths.has_value());
@@ -848,8 +887,10 @@ make_runtime(const std::filesystem::path& profile,
 std::string
 remote_content_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
                   std::string_view plaintext_hash) {
-    return kasumi::crypto::content_identifier(
-        key, kasumi::hash_from_hex(plaintext_hash).value());
+    return kasumi::application::history_storage::content_object(
+        kasumi::application::history_storage::derive_remote_layout(key),
+        kasumi::crypto::content_identifier(
+            key, kasumi::hash_from_hex(plaintext_hash).value()));
 }
 
 CoordinatorEnv make_coordinator_env(std::string_view label,
@@ -940,13 +981,62 @@ kasumi::reconciliation::Input empty_publication_input() {
 
 void add_reachable_head(kasumi::reconciliation::Input& input,
                         std::string head) {
+    const auto hroot = std::string(64, 'e');
     input.storage.history_present = true;
     input.storage.generation = 1;
+    input.storage.history_root = hroot;
+    input.storage.retention_id = std::string(64, 'd');
+    input.storage.retention_sequence = 0;
+    input.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
+        .min_history_depth = 5, .min_history_age_hours = 6};
+    input.storage.retention_anchors = {{.commit_id = head, .height = 1}};
     input.storage.logical_heads = {head};
     input.storage.reachable_commits = {kasumi::history::LoadedCommit{
         .id = head,
-        .commit = kasumi::history::Commit{
-            .height = 1, .parents = {}, .tree = input.storage.tree}}};
+        .commit = kasumi::history::Commit{.history_root = hroot,
+                                          .height = 1,
+                                          .parents = {},
+                                          .tree = input.storage.tree}}};
+}
+
+void seed_reachable_head(
+    kasumi::transport::Transport& storage,
+    std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+    const std::filesystem::path& workspace,
+    kasumi::reconciliation::Input& input) {
+    const auto hroot = test_history_root(key);
+    auto commit = kasumi::history::make_bootstrap(hroot, input.storage.tree, 0, 100);
+    ASSERT_TRUE(commit.has_value()) << commit.error().detail;
+    auto canonical = kasumi::history::serialize(*commit);
+    ASSERT_TRUE(canonical.has_value()) << canonical.error().detail;
+    const auto cid = kasumi::crypto::commit_identifier(key, *canonical);
+    auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, cid, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
+    auto pub = kasumi::application::history_storage::publish_commit(
+        storage, key, *commit, g0->state, workspace);
+    ASSERT_TRUE(pub.has_value()) << pub.error().detail;
+
+    input.storage.history_present = true;
+    input.storage.generation = 0;
+    input.storage.history_root = hroot;
+    input.storage.retention_id = g0->reference().retention_id;
+    input.storage.retention_sequence = g0->reference().sequence;
+    input.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
+        .min_history_depth = g0->state.policy.min_history_depth,
+        .min_history_age_hours = g0->state.policy.min_history_age_hours};
+    input.storage.retention_anchors = {{.commit_id = cid, .height = 0}};
+    input.storage.logical_heads = {cid};
+    input.storage.marked_heads = {cid};
+    input.storage.marked_head_identifiers = {pub->head_object_id};
+    input.storage.reachable_commits = {
+        kasumi::history::LoadedCommit{.id = cid, .commit = std::move(*commit)}};
+    input.storage.reachable_commit_ids = {cid};
+    if (input.base_state_present) {
+        input.base_commit_id = cid;
+        input.base_ciphertext_id = pub->head.ciphertext_id;
+        input.local_generation = 0;
+    }
 }
 
 kasumi::NodeRow dir_row(std::string path, kasumi::TimestampNs mtime) {
@@ -1083,7 +1173,11 @@ void add_storage_object(kasumi::transport::Transport& storage,
         source, "", ".encrypted");
     ASSERT_TRUE(kasumi::crypto::encrypt_file(source, encrypted, key));
     ASSERT_TRUE(kasumi::transport::put(
-        storage, encrypted, kasumi::crypto::content_identifier(key, hash)));
+        storage,
+        encrypted,
+        kasumi::application::history_storage::content_object(
+            kasumi::application::history_storage::derive_remote_layout(key),
+            kasumi::crypto::content_identifier(key, hash))));
 }
 
 } // namespace kasumi::test::coordinator

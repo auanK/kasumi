@@ -1,5 +1,6 @@
 #include "application/concurrency.hpp"
 #include "history_storage/content_reachability.hpp"
+#include "history_storage/remote_layout.hpp"
 #include "application/progress.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/mutation/mutation.hpp"
@@ -83,6 +84,7 @@ plan_manifest_repairs(UploadLayoutPlan& layout,
                       const transaction::Record& record,
                       const RepairOperations& repair_ops_by_hash,
                       std::span<const std::uint8_t, crypto::KEY_SIZE> key) {
+    const auto remote_layout = history_storage::derive_remote_layout(key);
     HashSet handled_packs{0, hash_key};
     std::optional<std::size_t> incomplete_pack;
     for (const auto& [op_hash, indices] : repair_ops_by_hash) {
@@ -111,11 +113,12 @@ plan_manifest_repairs(UploadLayoutPlan& layout,
             if (!handled_packs.insert(packed->pack_hash).second) {
                 continue;
             }
-            PlannedPack pack{.pack_hash = packed->pack_hash,
-                             .pack_identifier = crypto::pack_identifier(
-                                 key, packed->pack_hash),
-                             .blobs = {},
-                             .operation_indices = {}};
+            PlannedPack pack{
+                .pack_hash = packed->pack_hash,
+                .pack_identifier = history_storage::content_object(
+                    remote_layout, crypto::pack_identifier(key, packed->pack_hash)),
+                .blobs = {},
+                .operation_indices = {}};
             std::vector<crypto::pack::PackMemberDescriptor> descriptors;
             bool complete = true;
             auto first_pack_operation = indices.front();
@@ -228,7 +231,7 @@ std::expected<bool, Error> detail::verify_existing_content(
     std::optional<std::uint64_t> size,
     const platform::Workspace& workspace,
     std::size_t operation_index,
-    bool is_pack) {
+    history_storage::ContentObjectKind expected_kind) {
     const auto checked = history_storage::audit_content_object(storage,
                                                                key,
                                                                identifier,
@@ -236,7 +239,7 @@ std::expected<bool, Error> detail::verify_existing_content(
                                                                size,
                                                                workspace.root,
                                                                operation_index,
-                                                               is_pack);
+                                                               expected_kind);
     if (!checked) {
         return std::unexpected(
             detail::make_error(ErrorCode::ObservationFailure,
@@ -408,6 +411,8 @@ std::expected<UploadLayoutPlan, Error> detail::build_upload_layout_plan(
         const std::size_t min_pack_blobs =
             (storage.storage.physical_hash_batch != nullptr) ? 2U : 16U;
         if (small_candidates.size() >= min_pack_blobs) {
+            const auto remote_layout =
+                history_storage::derive_remote_layout(key);
             std::size_t cursor = 0;
             while (cursor < small_candidates.size()) {
                 std::uint64_t bin_bytes = 0;
@@ -440,8 +445,9 @@ std::expected<UploadLayoutPlan, Error> detail::build_upload_layout_plan(
                     if (const auto pack_hash =
                             crypto::pack::compute_pack_hash(descriptors)) {
                         pack.pack_hash = *pack_hash;
-                        pack.pack_identifier =
-                            crypto::pack_identifier(key, *pack_hash);
+                        pack.pack_identifier = history_storage::content_object(
+                            remote_layout,
+                            crypto::pack_identifier(key, *pack_hash));
                         for (const auto& d : descriptors) {
                             layout.target_manifest.packed_blobs.push_back(
                                 history::PackedBlobEntry{
@@ -542,9 +548,24 @@ detail::execute_packed_upload_batch(
                     .hash = blob.hash,
                     .size = blob.size,
                     .source_path = std::move(*resolved),
+                    .aux_filename = crypto::sanitize_aux_filename(
+                        platform::path::to_logical_utf8(
+                            record.plan.operations[blob.op_index].path)),
                 });
             }
             const auto dest = batch.root / pack.pack_identifier;
+            std::error_code dir_error;
+            std::filesystem::create_directories(dest.parent_path(), dir_error);
+            if (dir_error) {
+                stage_errors[i] = mutation::MutationError{
+                    .code = mutation::MutationErrorCode::LocalIo,
+                    .detail = "failed to prepare pack staging directory: " +
+                              dir_error.message(),
+                    .path = dest.parent_path(),
+                    .operation_index = pack.operation_indices.front(),
+                };
+                return;
+            }
             auto res = crypto::pack::write_encrypted_pack(sources, dest, key);
             if (!res || res->pack_hash != pack.pack_hash) {
                 stage_errors[i] = mutation::MutationError{
@@ -565,7 +586,7 @@ detail::execute_packed_upload_batch(
                 .plaintext_size = res->pack_plaintext_size,
                 .ciphertext_digest = std::move(res->ciphertext_digest),
                 .operation_indices = pack.operation_indices,
-                .is_pack = true,
+                .purpose = crypto::FilePurpose::Pack,
             };
         });
 
@@ -615,16 +636,45 @@ detail::execute_chunked_upload_batch(
         return {};
     }
 
+    const auto layout = history_storage::derive_remote_layout(key);
+
+    HashSet known_live_anchors{0, hash_key};
     HashSet known_live_chunks{0, hash_key};
     for (const auto& entry : live_manifest.chunked_files) {
         if (!missing_files.contains(entry.file_hash)) {
+            std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+            descriptors.reserve(entry.chunks.size());
             for (const auto& c : entry.chunks) {
-                if (!invalid_chunks.contains(c.hash)) {
-                    known_live_chunks.insert(c.hash);
+                descriptors.push_back({.hash = c.hash, .size = c.size});
+            }
+            const auto anchor_idx =
+                crypto::pack::select_anchor_chunk_index(descriptors);
+            if (anchor_idx && *anchor_idx < entry.chunks.size()) {
+                known_live_anchors.insert(entry.file_hash);
+            }
+            for (std::size_t i = 0; i < entry.chunks.size(); ++i) {
+                if (anchor_idx && i == *anchor_idx) {
+                    continue;
+                }
+                if (!invalid_chunks.contains(entry.chunks[i].hash)) {
+                    known_live_chunks.insert(entry.chunks[i].hash);
                 }
             }
         }
     }
+
+    struct PendingAnchorWork {
+        Hash file_hash{};
+        std::string anchor_id;
+        std::string file_hex;
+        std::uint64_t file_size = 0;
+        std::uint32_t anchor_chunk_size = 0;
+        std::string aux_filename;
+        std::filesystem::path source_path;
+        std::size_t operation_index = 0;
+        std::vector<std::size_t> operation_indices;
+        std::vector<crypto::pack::FastCdcChunk> chunks;
+    };
 
     struct PendingChunkWork {
         Hash chunk_hash{};
@@ -636,6 +686,8 @@ detail::execute_chunked_upload_batch(
         std::size_t operation_index = 0;
     };
 
+    std::vector<PendingAnchorWork> unique_anchors;
+    HashSet seen_anchors{0, hash_key};
     std::vector<PendingChunkWork> unique_chunks;
     HashSet seen_chunks{0, hash_key};
     std::vector<std::string> candidate_present_ids;
@@ -650,11 +702,47 @@ detail::execute_chunked_upload_batch(
                 .mutation = resolved.error(),
             });
         }
-        for (const auto& chunk : upload->chunks) {
+        const auto anchor_idx =
+            crypto::pack::select_anchor_chunk_index(upload->chunks);
+        if (!anchor_idx || *anchor_idx >= upload->chunks.size()) {
+            return std::unexpected(detail::UploadBatchError{
+                .transport_after_unknown_transfer = false,
+                .mutation = mutation::detail::make_error(
+                    mutation::MutationErrorCode::IntegrityMismatch,
+                    "cannot select FastCDC anchor chunk for upload",
+                    *resolved,
+                    op_idx),
+            });
+        }
+        if (seen_anchors.insert(upload->file_hash).second) {
+            auto anchor_id = history_storage::content_object(
+                layout, crypto::anchor_identifier(key, upload->file_hash));
+            candidate_present_ids.push_back(anchor_id);
+            unique_anchors.push_back(PendingAnchorWork{
+                .file_hash = upload->file_hash,
+                .anchor_id = std::move(anchor_id),
+                .file_hex = hash_hex(upload->file_hash),
+                .file_size = upload->file_size,
+                .anchor_chunk_size = upload->chunks[*anchor_idx].size,
+                .aux_filename = crypto::sanitize_aux_filename(
+                    platform::path::to_logical_utf8(
+                        record.plan.operations[op_idx].path)),
+                .source_path = *resolved,
+                .operation_index = op_idx,
+                .operation_indices = upload->operation_indices,
+                .chunks = upload->chunks,
+            });
+        }
+        for (std::size_t i = 0; i < upload->chunks.size(); ++i) {
+            if (i == *anchor_idx) {
+                continue;
+            }
+            const auto& chunk = upload->chunks[i];
             if (!seen_chunks.insert(chunk.hash).second) {
                 continue;
             }
-            auto id = crypto::content_identifier(key, chunk.hash);
+            auto id = history_storage::content_object(
+                layout, crypto::content_identifier(key, chunk.hash));
             candidate_present_ids.push_back(id);
             unique_chunks.push_back(PendingChunkWork{
                 .chunk_hash = chunk.hash,
@@ -668,7 +756,7 @@ detail::execute_chunked_upload_batch(
         }
     }
 
-    std::unordered_set<std::string> present_chunk_ids;
+    std::unordered_set<std::string> present_ids;
     if (!candidate_present_ids.empty()) {
         std::ranges::sort(candidate_present_ids);
         candidate_present_ids.erase(
@@ -683,7 +771,7 @@ detail::execute_chunked_upload_batch(
                     listed->begin(), listed->end());
                 for (const auto& id : candidate_present_ids) {
                     if (remote_set.contains(id)) {
-                        present_chunk_ids.insert(id);
+                        present_ids.insert(id);
                     }
                 }
                 probed = true;
@@ -697,7 +785,7 @@ detail::execute_chunked_upload_batch(
                 batch->presences.size() == candidate_present_ids.size()) {
                 for (std::size_t i = 0; i < candidate_present_ids.size(); ++i) {
                     if (batch->presences[i] == transport::Presence::Present) {
-                        present_chunk_ids.insert(candidate_present_ids[i]);
+                        present_ids.insert(candidate_present_ids[i]);
                     }
                 }
                 probed = true;
@@ -707,18 +795,41 @@ detail::execute_chunked_upload_batch(
             for (const auto& cid : candidate_present_ids) {
                 if (auto res = transport::presence(storage, cid);
                     res && *res == transport::Presence::Present) {
-                    present_chunk_ids.insert(cid);
+                    present_ids.insert(cid);
                 }
             }
         }
     }
 
     {
-        std::vector<const PendingChunkWork*> orphan_candidates;
+        struct OrphanAuditTarget {
+            std::string id;
+            std::string expected_hash;
+            std::uint64_t expected_size = 0;
+            history_storage::ContentObjectKind kind =
+                history_storage::ContentObjectKind::Chunk;
+        };
+        std::vector<OrphanAuditTarget> orphan_candidates;
+        for (const auto& anchor : unique_anchors) {
+            if (present_ids.contains(anchor.anchor_id) &&
+                !known_live_anchors.contains(anchor.file_hash)) {
+                orphan_candidates.push_back(OrphanAuditTarget{
+                    .id = anchor.anchor_id,
+                    .expected_hash = anchor.file_hex,
+                    .expected_size = anchor.file_size,
+                    .kind = history_storage::ContentObjectKind::Anchor,
+                });
+            }
+        }
         for (const auto& chunk : unique_chunks) {
-            if (present_chunk_ids.contains(chunk.chunk_id) &&
+            if (present_ids.contains(chunk.chunk_id) &&
                 !known_live_chunks.contains(chunk.chunk_hash)) {
-                orphan_candidates.push_back(&chunk);
+                orphan_candidates.push_back(OrphanAuditTarget{
+                    .id = chunk.chunk_id,
+                    .expected_hash = chunk.chunk_hex,
+                    .expected_size = chunk.size,
+                    .kind = history_storage::ContentObjectKind::Chunk,
+                });
             }
         }
         if (!orphan_candidates.empty()) {
@@ -728,15 +839,16 @@ detail::execute_chunked_upload_batch(
             std::vector<std::uint8_t> verified(orphan_candidates.size());
             application::parallel_for_indexed(
                 orphan_candidates.size(), parallelism, [&](std::size_t i) {
-                    const auto& chunk = *orphan_candidates[i];
+                    const auto& target = orphan_candidates[i];
                     const auto audit =
                         history_storage::audit_content_object(storage,
                                                               key,
-                                                              chunk.chunk_id,
-                                                              chunk.chunk_hex,
-                                                              chunk.size,
+                                                              target.id,
+                                                              target.expected_hash,
+                                                              target.expected_size,
                                                               workspace.root,
-                                                              i);
+                                                              i,
+                                                              target.kind);
                     if (audit &&
                         audit->state ==
                             history_storage::ContentObjectState::Present) {
@@ -747,16 +859,154 @@ detail::execute_chunked_upload_batch(
                 });
             for (std::size_t i = 0; i < orphan_candidates.size(); ++i) {
                 if (!verified[i]) {
-                    present_chunk_ids.erase(orphan_candidates[i]->chunk_id);
+                    present_ids.erase(orphan_candidates[i].id);
                 }
             }
+        }
+    }
+
+    std::vector<PendingAnchorWork> anchors_to_upload;
+    anchors_to_upload.reserve(unique_anchors.size());
+    for (auto& anchor : unique_anchors) {
+        if (!present_ids.contains(anchor.anchor_id)) {
+            anchors_to_upload.push_back(std::move(anchor));
+        } else if (meter) {
+            progress_add(meter->bytes_reused, anchor.anchor_chunk_size);
+        }
+    }
+
+    if (!anchors_to_upload.empty()) {
+        for (std::span<const PendingAnchorWork> pending{anchors_to_upload};
+             !pending.empty();) {
+            const auto window =
+                pending.first(std::min(pending.size(), pack_upload_window_size));
+            pending = pending.subspan(window.size());
+            const auto first_op = window.front().operation_index;
+            if (platform::cancellation::requested()) {
+                return std::unexpected(detail::UploadBatchError{
+                    .transport_after_unknown_transfer = false,
+                    .mutation = mutation::detail::make_error(
+                        mutation::MutationErrorCode::TransportFailure,
+                        "FastCDC anchor upload cancelled",
+                        local_root.local_dir,
+                        first_op),
+                });
+            }
+            if (meter)
+                begin_progress_phase(*meter, Activity::Staging, window.size());
+            auto staging = platform::create_workspace("anchor-upload-batch");
+            if (!staging) {
+                return std::unexpected(detail::UploadBatchError{
+                    .transport_after_unknown_transfer = false,
+                    .mutation = mutation::MutationError{
+                        .code = mutation::MutationErrorCode::LocalIo,
+                        .detail = staging.error(),
+                        .path = local_root.local_dir,
+                        .operation_index = first_op,
+                    }});
+            }
+
+            mutation::StagedUploadBatch batch;
+            batch.root = staging->root;
+            batch.objects.resize(window.size());
+            detail::ScopedUploadBatchCleanup cleanup{batch};
+
+            std::vector<std::optional<mutation::MutationError>> stage_errors(
+                window.size());
+            application::parallel_for_indexed(
+                window.size(),
+                std::min<std::size_t>(parallelism, window.size()),
+                [&](std::size_t i) {
+                    const auto& anchor = window[i];
+                    const auto dest = batch.root / anchor.anchor_id;
+                    std::error_code dir_error;
+                    std::filesystem::create_directories(dest.parent_path(),
+                                                        dir_error);
+                    if (dir_error) {
+                        stage_errors[i] = mutation::MutationError{
+                            .code = mutation::MutationErrorCode::LocalIo,
+                            .detail = "failed to prepare anchor staging "
+                                      "directory: " +
+                                      dir_error.message(),
+                            .path = dest.parent_path(),
+                            .operation_index = anchor.operation_index,
+                        };
+                        return;
+                    }
+                    crypto::pack::FastCdcResult cdc_result{
+                        .file_hash = anchor.file_hash,
+                        .file_size = anchor.file_size,
+                        .chunks = anchor.chunks,
+                    };
+                    auto enc = crypto::pack::write_encrypted_anchor(
+                        anchor.source_path,
+                        cdc_result,
+                        anchor.aux_filename,
+                        dest,
+                        key);
+                    if (!enc || enc->file_hash != anchor.file_hash) {
+                        stage_errors[i] = mutation::MutationError{
+                            .code = mutation::MutationErrorCode::IntegrityMismatch,
+                            .detail = enc ? "staged anchor identity mismatch"
+                                          : enc.error(),
+                            .path = anchor.source_path,
+                            .operation_index = anchor.operation_index,
+                        };
+                        return;
+                    }
+                    if (meter) {
+                        record_progress_staged(
+                            *meter, dest, anchor.anchor_chunk_size);
+                    }
+                    batch.objects[i] = mutation::StagedUploadObject{
+                        .identifier = anchor.anchor_id,
+                        .plaintext_hash = anchor.file_hex,
+                        .plaintext_size = anchor.file_size,
+                        .ciphertext_digest = std::move(enc->ciphertext_digest),
+                        .operation_indices = anchor.operation_indices,
+                        .purpose = crypto::FilePurpose::Anchor,
+                    };
+                });
+
+            std::optional<mutation::MutationError> lowest_err;
+            for (const auto& err : stage_errors) {
+                if (err && (!lowest_err ||
+                            err->operation_index < lowest_err->operation_index)) {
+                    lowest_err = *err;
+                }
+            }
+            if (lowest_err) {
+                return std::unexpected(detail::UploadBatchError{
+                    .transport_after_unknown_transfer = false,
+                    .mutation = std::move(*lowest_err),
+                });
+            }
+
+            const auto* item =
+                uploads.size() == 1 &&
+                        uploads.front()->operation_indices.size() == 1 &&
+                        anchors_to_upload.size() == window.size()
+                    ? &record.plan.operations[first_op].path
+                    : nullptr;
+            auto transferred = detail::transfer_and_verify_upload_batch(
+                batch, storage, key, workspace, parallelism, meter, item);
+            if (!transferred) {
+                if (!transferred.error().transport_after_unknown_transfer) {
+                    return transferred;
+                }
+                cleanup.dismissed = true;
+                static_cast<void>(mutation::cleanup_upload_batch(batch));
+                return transferred;
+            }
+            cleanup.dismissed = true;
+            static_cast<void>(mutation::cleanup_upload_batch(batch));
         }
     }
 
     std::vector<PendingChunkWork> to_upload;
     to_upload.reserve(unique_chunks.size());
     for (auto& chunk : unique_chunks) {
-        if (!present_chunk_ids.contains(chunk.chunk_id)) {
+        if (!present_ids.contains(chunk.chunk_id)) {
             to_upload.push_back(std::move(chunk));
         } else if (meter) {
             progress_add(meter->bytes_reused, chunk.size);
@@ -809,6 +1059,19 @@ detail::execute_chunked_upload_batch(
                 const auto& chunk = window[i];
                 std::string detail_err;
                 const auto dest = batch.root / chunk.chunk_id;
+                std::error_code dir_error;
+                std::filesystem::create_directories(dest.parent_path(),
+                                                    dir_error);
+                if (dir_error) {
+                    stage_errors[i] = mutation::MutationError{
+                        .code = mutation::MutationErrorCode::LocalIo,
+                        .detail = "failed to prepare chunk staging directory: " +
+                                  dir_error.message(),
+                        .path = dest.parent_path(),
+                        .operation_index = chunk.operation_index,
+                    };
+                    return;
+                }
                 auto enc = crypto::pack::encrypt_file_slice_with_hashes(
                     chunk.source_path,
                     chunk.offset,
@@ -837,7 +1100,7 @@ detail::execute_chunked_upload_batch(
                     .plaintext_size = chunk.size,
                     .ciphertext_digest = std::move(enc->ciphertext_digest),
                     .operation_indices = {chunk.operation_index},
-                    .is_pack = false,
+                    .purpose = crypto::FilePurpose::Chunk,
                 };
             });
 
@@ -921,7 +1184,7 @@ std::expected<void, Error> detail::resume_manifest_repairs(
                                     std::nullopt,
                                     workspace,
                                     pack.operation_indices.front(),
-                                    true);
+                                    history_storage::ContentObjectKind::Pack);
         if (!verified) {
             return std::unexpected(verified.error());
         }

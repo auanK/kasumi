@@ -2,11 +2,13 @@
 #include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
 #include "history_storage/detail.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/maintenance_protocol.hpp"
+#include "history_storage/publication.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/integrity/maintenance/maintenance.hpp"
+#include "application/sync/publication.hpp"
 #include "platform/cancellation.hpp"
 #include "platform/clock.hpp"
 #include "platform/machine.hpp"
@@ -16,7 +18,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -368,16 +369,19 @@ struct ObservePlan {
     std::size_t deferred_recent_objects = 0;
     std::uint64_t candidate_bytes = 0;
     std::size_t pruned_activities = 0;
-    std::optional<history_storage::epoch::VerifiedEpoch> latest_epoch;
-    std::optional<history_storage::epoch::Epoch> planned_next_epoch;
-    std::optional<history_storage::epoch::SealedEpoch> planned_sealed_epoch;
+    std::optional<history_storage::retention::VerifiedRetention>
+        consensus_retention;
+    std::optional<history_storage::retention::VerifiedRetention>
+        planned_next_retention;
+    std::vector<history_storage::retention::VerifiedHead> observed_verified_heads;
+    std::vector<std::string> surviving_active_commits;
+    std::vector<history::LoadedCommit> reachable_loaded_commits;
     std::size_t planned_pruned_commits = 0;
     std::vector<std::string> observed_head_markers;
-    std::vector<std::string> observed_epoch_objects;
 };
 
-Error epoch_error(const history_storage::epoch::Error& err) {
-    using EC = history_storage::epoch::ErrorCode;
+Error retention_error(const history_storage::retention::Error& err) {
+    using EC = history_storage::retention::ErrorCode;
     ErrorCode code = ErrorCode::IntegrityFailure;
     switch (err.code) {
         case EC::InvalidInput:
@@ -402,319 +406,47 @@ Error epoch_error(const history_storage::epoch::Error& err) {
     return make_error(code, err.detail);
 }
 
-std::string hex_encode_bytes(std::span<const std::uint8_t> bytes) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(bytes.size() * 2U);
-    for (const auto byte : bytes) {
-        out.push_back(kHex[(byte >> 4U) & 0x0FU]);
-        out.push_back(kHex[byte & 0x0FU]);
-    }
-    return out;
-}
-
-std::optional<std::vector<std::uint8_t>>
-hex_decode_bytes(std::string_view hex) {
-    if ((hex.size() % 2U) != 0U) {
-        return std::nullopt;
-    }
-    const auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') {
-            return c - '0';
-        }
-        if (c >= 'a' && c <= 'f') {
-            return 10 + (c - 'a');
-        }
-        return -1;
-    };
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(hex.size() / 2U);
-    for (std::size_t i = 0; i < hex.size(); i += 2U) {
-        const int hi = nibble(hex[i]);
-        const int lo = nibble(hex[i + 1U]);
-        if (hi < 0 || lo < 0) {
-            return std::nullopt;
-        }
-        bytes.push_back(static_cast<std::uint8_t>((hi << 4U) | lo));
-    }
-    return bytes;
-}
-
-std::filesystem::path
-pending_gc_epoch_path(const std::filesystem::path& workspace_root) {
-    return workspace_root / ".pending-gc-epoch";
-}
-
-struct PendingGcEpochRecord {
-    std::string identifier;
-    history_storage::epoch::Reference reference;
-    std::string previous_epoch_id;
-    std::vector<std::uint8_t> sealed_bytes;
-};
-
-std::string serialize_pending_gc_epoch(const PendingGcEpochRecord& record) {
-    std::string out;
-    out.reserve(256 + record.identifier.size() +
-                record.sealed_bytes.size() * 2U);
-    out.append("kasumi-pending-gc-epoch-v1\nidentifier=");
-    out.append(record.identifier);
-    out.append("\nsequence=");
-    out.append(std::to_string(record.reference.sequence));
-    out.append("\nepoch_id=");
-    out.append(record.reference.epoch_id);
-    out.append("\nprevious_epoch_id=");
-    out.append(record.previous_epoch_id);
-    out.append("\nsealed_hex=");
-    out.append(hex_encode_bytes(record.sealed_bytes));
-    out.push_back('\n');
-    return out;
-}
-
-std::optional<PendingGcEpochRecord>
-parse_pending_gc_epoch(std::span<const std::uint8_t> bytes) {
-    const std::string_view text{reinterpret_cast<const char*>(bytes.data()),
-                                bytes.size()};
-    if (text.find('\r') != std::string_view::npos) {
-        return std::nullopt;
-    }
-    constexpr std::string_view kHeader = "kasumi-pending-gc-epoch-v1\n";
-    if (!text.starts_with(kHeader)) {
-        return std::nullopt;
-    }
-    PendingGcEpochRecord record;
-    bool seen_id = false;
-    bool seen_seq = false;
-    bool seen_epoch_id = false;
-    bool seen_prev = false;
-    bool seen_sealed = false;
-    std::string_view rest = text.substr(kHeader.size());
-    while (!rest.empty()) {
-        const auto nl = rest.find('\n');
-        const auto line =
-            nl == std::string_view::npos ? rest : rest.substr(0, nl);
-        if (line.empty()) {
-            return std::nullopt;
-        }
-        if (line.starts_with("identifier=")) {
-            if (seen_id) {
-                return std::nullopt;
-            }
-            record.identifier = std::string{line.substr(11)};
-            seen_id = true;
-        } else if (line.starts_with("sequence=")) {
-            if (seen_seq) {
-                return std::nullopt;
-            }
-            const auto val = line.substr(9);
-            std::uint64_t parsed = 0;
-            const auto [ptr, ec] =
-                std::from_chars(val.data(), val.data() + val.size(), parsed);
-            if (ec != std::errc{} || ptr != val.data() + val.size()) {
-                return std::nullopt;
-            }
-            record.reference.sequence = parsed;
-            seen_seq = true;
-        } else if (line.starts_with("epoch_id=")) {
-            if (seen_epoch_id) {
-                return std::nullopt;
-            }
-            record.reference.epoch_id = std::string{line.substr(9)};
-            seen_epoch_id = true;
-        } else if (line.starts_with("previous_epoch_id=")) {
-            if (seen_prev) {
-                return std::nullopt;
-            }
-            record.previous_epoch_id = std::string{line.substr(18)};
-            seen_prev = true;
-        } else if (line.starts_with("sealed_hex=")) {
-            if (seen_sealed) {
-                return std::nullopt;
-            }
-            auto decoded = hex_decode_bytes(line.substr(11));
-            if (!decoded || decoded->empty()) {
-                return std::nullopt;
-            }
-            record.sealed_bytes = std::move(*decoded);
-            seen_sealed = true;
-        } else {
-            return std::nullopt;
-        }
-        if (nl == std::string_view::npos) {
-            break;
-        }
-        rest = rest.substr(nl + 1);
-    }
-    if (!seen_id || !seen_seq || !seen_epoch_id || !seen_prev || !seen_sealed ||
-        record.identifier.empty() || record.reference.sequence == 0 ||
-        !history::valid_commit_id(record.reference.epoch_id) ||
-        !history::valid_commit_id(record.previous_epoch_id)) {
-        return std::nullopt;
-    }
-    return record;
-}
-
-std::expected<void, Error>
-persist_pending_gc_epoch(const std::filesystem::path& workspace_root,
-                         const PendingGcEpochRecord& record) {
-    const auto path = pending_gc_epoch_path(workspace_root);
-    if (auto ensured =
-            platform::private_storage::ensure_directory(path.parent_path());
-        !ensured) {
-        return std::unexpected(
-            make_error(ErrorCode::WorkspaceFailure, ensured.error()));
-    }
-    const auto serialized = serialize_pending_gc_epoch(record);
-    if (auto written =
-            platform::private_storage::write_atomically(path, serialized);
-        !written) {
-        return std::unexpected(
-            make_error(ErrorCode::WorkspaceFailure, written.error()));
-    }
-    return {};
-}
-
-void remove_pending_gc_epoch(
-    const std::filesystem::path& workspace_root) noexcept {
-    std::error_code ec;
-    std::filesystem::remove(pending_gc_epoch_path(workspace_root), ec);
-}
-
-std::expected<void, Error>
-sync_local_epoch_checkpoint(const std::filesystem::path& database_path,
-                            const history_storage::epoch::Reference& ref) {
+std::expected<void, Error> sync_local_retention_checkpoint(
+    const std::filesystem::path& database_path,
+    std::span<const history_storage::retention::VerifiedHead> new_heads) {
     auto local = state_storage::load_state(database_path);
     if (!local) {
         return std::unexpected(
             make_error(ErrorCode::StateFailure, local.error()));
     }
-    if (!*local) {
+    if (!*local || (*local)->commit_id.empty()) {
         return {};
     }
     auto updated = **local;
-    if (!updated.epoch_id.empty() && updated.epoch_sequence >= ref.sequence) {
+    const history_storage::retention::VerifiedHead* best_head = nullptr;
+    for (const auto& h : new_heads) {
+        if (h.certificate.commit_id != updated.commit_id) {
+            continue;
+        }
+        if (best_head == nullptr ||
+            h.retention.reference().sequence >
+                best_head->retention.reference().sequence) {
+            best_head = &h;
+        }
+    }
+    if (best_head == nullptr) {
         return {};
     }
-    updated.epoch_id = ref.epoch_id;
-    updated.epoch_sequence = ref.sequence;
+    const auto ref = best_head->retention.reference();
+    if (!updated.retention_id.empty() &&
+        (updated.retention_sequence > ref.sequence ||
+         (updated.retention_sequence == ref.sequence &&
+          updated.head_object_id == best_head->object_identifier))) {
+        return {};
+    }
+    updated.head_object_id = best_head->object_identifier;
+    updated.retention_id = ref.retention_id;
+    updated.retention_sequence = ref.sequence;
     if (!state_storage::save_state(database_path, updated)) {
         return std::unexpected(
             make_error(ErrorCode::StateFailure,
-                       "failed to persist confirmed Epoch checkpoint"));
+                       "failed to persist confirmed K2 retention checkpoint"));
     }
-    return {};
-}
-
-std::expected<void, Error>
-reconcile_pending_gc_epoch(transport::Transport& storage,
-                           const history_storage::RemoteLayout& layout,
-                           KeySpan key,
-                           const std::filesystem::path& workspace_root,
-                           const std::filesystem::path& database_path,
-                           bool dry_run) {
-    const auto path = pending_gc_epoch_path(workspace_root);
-    std::error_code ec;
-    const auto st = std::filesystem::symlink_status(path, ec);
-    if (ec == std::errc::no_such_file_or_directory ||
-        !std::filesystem::exists(st)) {
-        return {};
-    }
-    if (ec) {
-        return std::unexpected(make_error(
-            ErrorCode::WorkspaceFailure,
-            "failed to inspect pending GC Epoch record: " + ec.message()));
-    }
-    if (std::filesystem::is_symlink(st) ||
-        !std::filesystem::is_regular_file(st)) {
-        return std::unexpected(
-            make_error(ErrorCode::WorkspaceFailure,
-                       "pending GC Epoch record is not a regular file"));
-    }
-    auto raw = history_storage::detail::read_file(path, 65536U);
-    if (!raw) {
-        return std::unexpected(history_error(raw.error()));
-    }
-    auto parsed = parse_pending_gc_epoch(*raw);
-    if (!parsed) {
-        return std::unexpected(
-            make_error(ErrorCode::IntegrityFailure,
-                       "corrupt pending GC Epoch recovery record"));
-    }
-    if (!parsed->identifier.starts_with(layout.epochs_prefix)) {
-        return {};
-    }
-    auto expected_id =
-        history_storage::epoch::object_identifier(layout, parsed->reference);
-    if (!expected_id || *expected_id != parsed->identifier) {
-        return std::unexpected(
-            make_error(ErrorCode::IntegrityFailure,
-                       "pending GC Epoch identifier does not match vault"));
-    }
-    auto opened = history_storage::epoch::open(
-        parsed->sealed_bytes, parsed->reference, key);
-    if (!opened ||
-        opened->value.previous_epoch_id != parsed->previous_epoch_id) {
-        return std::unexpected(
-            make_error(ErrorCode::IntegrityFailure,
-                       "pending GC Epoch failed cryptographic authentication"));
-    }
-
-    auto latest =
-        history_storage::epoch::load_latest(storage, key, workspace_root);
-    if (!latest) {
-        return std::unexpected(epoch_error(latest.error()));
-    }
-    bool confirmed = false;
-    if (*latest) {
-        if ((*latest)->reference == parsed->reference) {
-            confirmed = true;
-        } else if (parsed->reference.sequence < (*latest)->reference.sequence) {
-            auto exact = history_storage::epoch::load_by_id(
-                storage, key, workspace_root, parsed->reference.epoch_id);
-            if (!exact) {
-                return std::unexpected(epoch_error(exact.error()));
-            }
-            if (!*exact || (*exact)->value != opened->value) {
-                return std::unexpected(
-                    make_error(ErrorCode::IntegrityFailure,
-                               "remote Epoch chain diverged from pending "
-                               "GC Epoch publication"));
-            }
-            confirmed = true;
-        }
-    }
-
-    if (dry_run) {
-        if (!confirmed) {
-            return std::unexpected(make_error(
-                ErrorCode::StateFailure,
-                "pending interrupted GC Epoch publication exists; run live "
-                "garbage collection to reconcile"));
-        }
-        return {};
-    }
-
-    if (confirmed) {
-        if (auto synced = sync_local_epoch_checkpoint(database_path,
-                                                      (*latest)->reference);
-            !synced) {
-            return synced;
-        }
-        remove_pending_gc_epoch(workspace_root);
-        return {};
-    }
-
-    auto present = transport::presence(storage, parsed->identifier);
-    if (!present) {
-        return std::unexpected(transport_error(
-            present.error(), "could not verify pending GC Epoch presence"));
-    }
-    if (*present == transport::Presence::Present) {
-        return std::unexpected(
-            make_error(ErrorCode::IntegrityFailure,
-                       "pending GC Epoch is present remotely but omitted "
-                       "from Epoch listing"));
-    }
-    remove_pending_gc_epoch(workspace_root);
     return {};
 }
 
@@ -734,9 +466,9 @@ list_prefixed_objects(transport::Transport& storage, std::string_view prefix) {
     return out;
 }
 
-void simulate_reachability_at_epoch(
+void simulate_reachability_at_retention(
     history_storage::ReachabilityInventory& history,
-    const history_storage::epoch::Epoch& next_epoch) {
+    const history_storage::retention::VerifiedRetention& next_retention) {
     std::unordered_map<std::string_view, history_storage::ReachabilityCommit*>
         by_id;
     by_id.reserve(history.commits.size());
@@ -745,8 +477,8 @@ void simulate_reachability_at_epoch(
         by_id.emplace(commit.commit_id, &commit);
     }
     std::unordered_set<std::string_view> next_anchors;
-    next_anchors.reserve(next_epoch.anchors.size());
-    for (const auto& anchor : next_epoch.anchors) {
+    next_anchors.reserve(next_retention.state.current_frontier.size());
+    for (const auto& anchor : next_retention.state.current_frontier) {
         next_anchors.insert(anchor.commit_id);
     }
     std::vector<std::string_view> pending;
@@ -793,7 +525,7 @@ void simulate_reachability_at_epoch(
 std::expected<ObservePlan, Error>
 observe(transport::Transport& storage,
         KeySpan key,
-        const history_storage::epoch::RetentionPolicy& retention,
+        const history_storage::retention::RetentionPolicy& retention,
         std::chrono::seconds effective_grace,
         std::uint32_t effective_min_age_hours,
         std::optional<std::string_view> barrier_identifier,
@@ -801,7 +533,7 @@ observe(transport::Transport& storage,
         const std::filesystem::path& database_path,
         history_storage::CommitCache* commit_cache,
         ProgressState& progress,
-        bool simulate_epoch_advancement) {
+        bool simulate_retention_advancement) {
     emit_gc_progress(progress,
                      GarbageCollectStage::Analyzing,
                      GarbageCollectSubStage::ListingRemote);
@@ -892,19 +624,26 @@ observe(transport::Transport& storage,
                                "observed retained history",
                                accepted.commit_id));
             }
-            if (!accepted.epoch_id.empty()) {
-                const auto checkpoint = history_storage::epoch_object(
-                    layout, accepted.epoch_sequence, accepted.epoch_id);
-                // select_latest verified the entire chain. The inventory
-                // classifies its predecessors separately from its tip.
-                if (!std::ranges::contains(history->valid_epochs, checkpoint) &&
-                    !std::ranges::contains(history->orphan_epochs,
-                                           checkpoint)) {
+            if (!accepted.history_root.empty() &&
+                accepted.history_root != history->history_root) {
+                return std::unexpected(
+                    make_error(ErrorCode::IntegrityFailure,
+                               "observed history_root does not match locally "
+                               "accepted vault",
+                               accepted.history_root));
+            }
+            if (!accepted.retention_id.empty()) {
+                if (!history->latest_retention ||
+                    !history_storage::retention::matches_checkpoint(
+                        *history->latest_retention,
+                        history->history_root,
+                        {.sequence = accepted.retention_sequence,
+                         .retention_id = accepted.retention_id})) {
                     return std::unexpected(
                         make_error(ErrorCode::IntegrityFailure,
-                                   "observed Epoch chain omits the locally "
+                                   "observed retention chain omits the locally "
                                    "accepted checkpoint",
-                                   checkpoint));
+                                   accepted.retention_id));
                 }
             }
         }
@@ -916,12 +655,6 @@ observe(transport::Transport& storage,
         observed_head_markers.push_back(marker.identifier);
     }
     history_storage::detail::sort_unique(observed_head_markers);
-
-    std::vector<std::string> observed_epoch_objects = history->valid_epochs;
-    observed_epoch_objects.insert(observed_epoch_objects.end(),
-                                  history->orphan_epochs.begin(),
-                                  history->orphan_epochs.end());
-    history_storage::detail::sort_unique(observed_epoch_objects);
 
     const auto now_unix = platform::clock::unix_seconds();
     if (!now_unix) {
@@ -957,34 +690,33 @@ observe(transport::Transport& storage,
     //   under explicit --min-age 0 without list_metadata, fall back to
     //   min(local_now, newest authenticated head timestamp).
     // - Dry-run uses local_now because no remote barrier is published.
-    std::optional<std::int64_t> epoch_now_unix;
+    std::optional<std::int64_t> retention_now_unix;
     if (barrier_identifier.has_value()) {
         if (remote_now_unix.has_value()) {
-            epoch_now_unix = std::min(*now_unix, *remote_now_unix);
+            retention_now_unix = std::min(*now_unix, *remote_now_unix);
         } else if (effective_grace == std::chrono::seconds{0} &&
                    newest_reachable_head_created_at > 0) {
-            epoch_now_unix =
+            retention_now_unix =
                 std::min(*now_unix, newest_reachable_head_created_at);
         }
     } else {
-        epoch_now_unix = *now_unix;
+        retention_now_unix = *now_unix;
     }
 
-    std::optional<history_storage::epoch::Epoch> planned_next_epoch;
-    std::optional<history_storage::epoch::SealedEpoch> planned_sealed_epoch;
-    std::size_t planned_pruned_commits = 0;
-    if (history->latest_epoch.has_value() && epoch_now_unix.has_value() &&
-        *epoch_now_unix > 0 &&
-        history->latest_epoch->reference.sequence <
-            std::numeric_limits<std::uint64_t>::max()) {
-        std::vector<history::LoadedCommit> reachable_loaded;
-        reachable_loaded.reserve(history->reachable_commits.size());
-        for (const auto& commit : history->commits) {
-            if (commit.reachable && commit.valid && commit.tree.has_value()) {
-                reachable_loaded.push_back(history::LoadedCommit{
-                    .id = commit.commit_id, .commit = *commit.tree});
-            }
+    std::vector<history::LoadedCommit> reachable_loaded;
+    reachable_loaded.reserve(history->reachable_commits.size());
+    for (const auto& commit : history->commits) {
+        if (commit.reachable && commit.valid && commit.tree.has_value()) {
+            reachable_loaded.push_back(history::LoadedCommit{
+                .id = commit.commit_id, .commit = *commit.tree});
         }
+    }
+
+    std::optional<history_storage::retention::VerifiedRetention>
+        planned_next_retention;
+    std::size_t planned_pruned_commits = 0;
+    if (history->latest_retention.has_value() &&
+        retention_now_unix.has_value() && *retention_now_unix > 0) {
         std::vector<std::string> marked_commit_ids;
         marked_commit_ids.reserve(history->markers.size());
         for (const auto& marker : history->markers) {
@@ -999,34 +731,25 @@ observe(transport::Transport& storage,
         if (local_accepted && !local_accepted->commit_id.empty()) {
             protected_commit_ids.push_back(local_accepted->commit_id);
         }
-        const auto plan = history_storage::epoch::plan_pruning(
+        const auto plan = history_storage::retention::plan_pruning(
             reachable_loaded,
-            history->latest_epoch->value.policy,
-            {.reference_now_unix = *epoch_now_unix,
+            history->latest_retention->state.policy,
+            {.reference_now_unix = *retention_now_unix,
              .marked_commit_ids = marked_commit_ids,
-             .current_anchors = history->latest_epoch->value.anchors,
+             .current_anchors = history->latest_retention->state.current_frontier,
              .protected_commit_ids = protected_commit_ids});
         if (plan.has_value() && !plan->prunable_commits.empty() &&
-            plan->anchors != history->latest_epoch->value.anchors) {
-            history_storage::epoch::Epoch candidate{
-                .vault_id = history->latest_epoch->value.vault_id,
-                .sequence = history->latest_epoch->reference.sequence + 1,
-                .issued_at =
-                    std::max(history->latest_epoch->value.issued_at + 1,
-                             *epoch_now_unix),
-                .policy = history->latest_epoch->value.policy,
-                .anchors = plan->anchors,
-                .previous_epoch_id = history->latest_epoch->reference.epoch_id,
-            };
-            auto sealed = history_storage::epoch::seal(candidate, key);
-            if (!sealed) {
-                return std::unexpected(epoch_error(sealed.error()));
+            plan->anchors != history->latest_retention->state.current_frontier) {
+            auto advanced = history_storage::retention::advance_retention(
+                *history->latest_retention, plan->anchors, key);
+            if (!advanced) {
+                return std::unexpected(retention_error(advanced.error()));
             }
-            planned_next_epoch = std::move(candidate);
-            planned_sealed_epoch = std::move(*sealed);
+            planned_next_retention = std::move(*advanced);
             planned_pruned_commits = plan->prunable_commits.size();
-            if (simulate_epoch_advancement) {
-                simulate_reachability_at_epoch(*history, *planned_next_epoch);
+            if (simulate_retention_advancement) {
+                simulate_reachability_at_retention(*history,
+                                                   *planned_next_retention);
             }
         }
     }
@@ -1128,12 +851,6 @@ observe(transport::Transport& storage,
     protected_objects.insert(protected_objects.end(),
                              content->reachable_content_ids.begin(),
                              content->reachable_content_ids.end());
-    protected_objects.insert(protected_objects.end(),
-                             history->valid_epochs.begin(),
-                             history->valid_epochs.end());
-    protected_objects.insert(protected_objects.end(),
-                             history->orphan_epochs.begin(),
-                             history->orphan_epochs.end());
     for (const auto& entry : activities->valid) {
         if (!std::ranges::binary_search(planned_activities, entry.identifier)) {
             kept_activities.push_back(entry);
@@ -1259,12 +976,13 @@ observe(transport::Transport& storage,
         .deferred_recent_objects = deferred_recent_objects,
         .candidate_bytes = candidate_bytes,
         .pruned_activities = candidate_activities,
-        .latest_epoch = std::move(history->latest_epoch),
-        .planned_next_epoch = std::move(planned_next_epoch),
-        .planned_sealed_epoch = std::move(planned_sealed_epoch),
+        .consensus_retention = std::move(history->latest_retention),
+        .planned_next_retention = std::move(planned_next_retention),
+        .observed_verified_heads = std::move(history->verified_heads),
+        .surviving_active_commits = std::move(history->logical_heads),
+        .reachable_loaded_commits = std::move(reachable_loaded),
         .planned_pruned_commits = planned_pruned_commits,
         .observed_head_markers = std::move(observed_head_markers),
-        .observed_epoch_objects = std::move(observed_epoch_objects),
     };
 }
 
@@ -1362,21 +1080,6 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
         err.garbage_collection = failure_diagnostic;
         return std::unexpected(std::move(err));
     }
-    if (auto pending_epoch =
-            reconcile_pending_gc_epoch(storage,
-                                       layout,
-                                       key,
-                                       workspace_root,
-                                       runtime_data.database_path,
-                                       options.dry_run);
-        !pending_epoch) {
-        auto err = pending_epoch.error();
-        if (!failure_diagnostic.transport_error.has_value()) {
-            failure_diagnostic.transport_error = err.transport_failure;
-        }
-        err.garbage_collection = failure_diagnostic;
-        return std::unexpected(std::move(err));
-    }
     if (auto controls =
             check_pre_barrier_controls(storage, layout, workspace_root);
         !controls) {
@@ -1388,7 +1091,7 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
         return std::unexpected(std::move(err));
     }
 
-    const history_storage::epoch::RetentionPolicy retention{
+    const history_storage::retention::RetentionPolicy retention{
         .min_history_depth = runtime_data.min_history_depth,
         .min_history_age_hours = runtime_data.min_history_age_hours,
     };
@@ -1405,7 +1108,7 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                                      runtime_data.database_path,
                                      options.commit_cache,
                                      progress,
-                                     /*simulate_epoch_advancement=*/true);
+                                     /*simulate_retention_advancement=*/true);
         if (!observed_plan) {
             auto err = observed_plan.error();
             if (!failure_diagnostic.transport_error.has_value()) {
@@ -1432,6 +1135,10 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                          GarbageCollectStage::Analyzing,
                          GarbageCollectSubStage::None);
 
+        const auto planned_ref =
+            observed_plan->planned_next_retention
+                ? std::optional{observed_plan->planned_next_retention->reference()}
+                : std::nullopt;
         failure_diagnostic.stage = GarbageCollectStage::Finalizing;
         emit_gc_progress(progress,
                          GarbageCollectStage::Finalizing,
@@ -1452,19 +1159,13 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             .candidate_bytes = observed_plan->candidate_bytes,
             .removed_bytes = 0,
             .effective_min_age_hours = effective_min_age_hours,
-            .epoch_advanced = false,
-            .epoch_advancement_planned =
-                observed_plan->planned_next_epoch.has_value(),
-            .target_epoch_sequence =
-                observed_plan->planned_sealed_epoch
-                    ? std::optional{observed_plan->planned_sealed_epoch
-                                        ->reference.sequence}
-                    : std::nullopt,
-            .target_epoch_id =
-                observed_plan->planned_sealed_epoch
-                    ? std::optional{observed_plan->planned_sealed_epoch
-                                        ->reference.epoch_id}
-                    : std::nullopt,
+            .retention_advanced = false,
+            .retention_advancement_planned = planned_ref.has_value(),
+            .target_retention_sequence =
+                planned_ref ? std::optional{planned_ref->sequence} : std::nullopt,
+            .target_retention_id =
+                planned_ref ? std::optional{planned_ref->retention_id}
+                            : std::nullopt,
             .planned_pruned_commits = observed_plan->planned_pruned_commits,
             .pruned_activities = observed_plan->pruned_activities,
             .kept_activities = std::move(observed_plan->kept_activities),
@@ -1587,22 +1288,18 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             return finish(std::unexpected(observed_plan.error()));
         }
 
-        bool epoch_advanced = false;
+        bool retention_advanced = false;
         bool consistency_probed = false;
-        std::optional<std::uint64_t> target_epoch_sequence;
-        std::optional<std::string> target_epoch_id;
+        std::optional<std::uint64_t> target_retention_sequence;
+        std::optional<std::string> target_retention_id;
         std::size_t planned_pruned_commits =
             observed_plan->planned_pruned_commits;
 
-        if (observed_plan->planned_next_epoch.has_value() &&
-            observed_plan->planned_sealed_epoch.has_value() &&
-            observed_plan->latest_epoch.has_value()) {
-            const auto planned_epoch = *observed_plan->planned_next_epoch;
-            const auto sealed_epoch = *observed_plan->planned_sealed_epoch;
-            const auto previous_epoch_ref =
-                observed_plan->latest_epoch->reference;
-            target_epoch_sequence = sealed_epoch.reference.sequence;
-            target_epoch_id = sealed_epoch.reference.epoch_id;
+        if (observed_plan->planned_next_retention.has_value()) {
+            const auto next_retention = *observed_plan->planned_next_retention;
+            const auto target_ref = next_retention.reference();
+            target_retention_sequence = target_ref.sequence;
+            target_retention_id = target_ref.retention_id;
 
             emit_gc_progress(progress,
                              GarbageCollectStage::Analyzing,
@@ -1635,10 +1332,10 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                     .candidate_bytes = observed_plan->candidate_bytes,
                     .removed_bytes = 0,
                     .effective_min_age_hours = effective_min_age_hours,
-                    .epoch_advanced = false,
-                    .epoch_advancement_planned = true,
-                    .target_epoch_sequence = target_epoch_sequence,
-                    .target_epoch_id = target_epoch_id,
+                    .retention_advanced = false,
+                    .retention_advancement_planned = true,
+                    .target_retention_sequence = target_retention_sequence,
+                    .target_retention_id = target_retention_id,
                     .planned_pruned_commits = planned_pruned_commits,
                     .pruned_activities = observed_plan->pruned_activities,
                     .kept_activities =
@@ -1651,95 +1348,109 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 !verified) {
                 return finish(std::unexpected(verified.error()));
             }
-            auto current_epochs =
-                list_prefixed_objects(storage, layout.epochs_prefix);
-            if (!current_epochs) {
-                return finish(std::unexpected(current_epochs.error()));
-            }
-            if (*current_epochs != observed_plan->observed_epoch_objects) {
-                return finish(std::unexpected(make_error(
-                    ErrorCode::ConcurrentChange,
-                    "remote Epoch inventory changed before publishing "
-                    "retention Epoch")));
-            }
             auto current_heads =
                 list_prefixed_objects(storage, layout.heads_prefix);
             if (!current_heads) {
                 return finish(std::unexpected(current_heads.error()));
             }
             if (*current_heads != observed_plan->observed_head_markers) {
-                return finish(std::unexpected(
-                    make_error(ErrorCode::ConcurrentChange,
-                               "remote HEAD markers changed before publishing "
-                               "retention Epoch")));
+                return finish(std::unexpected(make_error(
+                    ErrorCode::ConcurrentChange,
+                    "remote HEAD objects changed before publishing K2 "
+                    "retention")));
             }
 
-            auto epoch_identifier = history_storage::epoch::object_identifier(
-                layout, sealed_epoch.reference);
-            if (!epoch_identifier) {
-                return finish(
-                    std::unexpected(epoch_error(epoch_identifier.error())));
-            }
-            if (auto persisted = persist_pending_gc_epoch(
-                    workspace_root,
-                    PendingGcEpochRecord{.identifier = *epoch_identifier,
-                                         .reference = sealed_epoch.reference,
-                                         .previous_epoch_id =
-                                             previous_epoch_ref.epoch_id,
-                                         .sealed_bytes = sealed_epoch.bytes});
-                !persisted) {
-                return finish(std::unexpected(persisted.error()));
-            }
-
-            failure_diagnostic.failed_identifier = *epoch_identifier;
-            mutation_in_flight = true;
-            auto published = history_storage::epoch::publish(
-                storage, layout, sealed_epoch, workspace_root);
-            mutation_in_flight = false;
-            if (!published) {
-                failure_diagnostic.mutation_state =
-                    GarbageCollectMutationState::Uncertain;
-                return finish(std::unexpected(epoch_error(published.error())));
-            }
-
-            auto verified_epoch =
-                history_storage::epoch::verify(storage,
-                                               planned_epoch,
-                                               sealed_epoch.reference,
-                                               key,
-                                               workspace_root);
-            if (!verified_epoch) {
-                failure_diagnostic.mutation_state =
-                    GarbageCollectMutationState::Uncertain;
-                return finish(
-                    std::unexpected(epoch_error(verified_epoch.error())));
-            }
-            auto confirmed_latest = history_storage::epoch::load_latest(
-                storage, key, workspace_root, previous_epoch_ref);
-            if (!confirmed_latest) {
-                if (confirmed_latest.error().code !=
-                    history_storage::epoch::ErrorCode::Conflict) {
+            std::vector<history_storage::retention::VerifiedHead> new_heads;
+            new_heads.reserve(observed_plan->surviving_active_commits.size());
+            for (const auto& active_commit_id :
+                 observed_plan->surviving_active_commits) {
+                const auto existing_head_it = std::ranges::find_if(
+                    observed_plan->observed_verified_heads,
+                    [&](const history_storage::retention::VerifiedHead& h) {
+                        return h.certificate.commit_id == active_commit_id;
+                    });
+                if (existing_head_it ==
+                    observed_plan->observed_verified_heads.end()) {
+                    return finish(std::unexpected(make_error(
+                        ErrorCode::IntegrityFailure,
+                        "surviving active commit is missing an authenticated "
+                        "HEAD reference",
+                        active_commit_id)));
+                }
+                const history_storage::retention::HeadCertificate cert{
+                    .commit_id = existing_head_it->certificate.commit_id,
+                    .ciphertext_id = existing_head_it->certificate.ciphertext_id,
+                    .retention = next_retention.state,
+                };
+                auto sealed =
+                    history_storage::retention::seal_head(cert, key);
+                if (!sealed) {
+                    return finish(
+                        std::unexpected(retention_error(sealed.error())));
+                }
+                const auto next_head_id =
+                    history_storage::head_object(layout, sealed->reference);
+                failure_diagnostic.failed_identifier = next_head_id;
+                mutation_in_flight = true;
+                auto published = history_storage::publish_head_scoped(
+                    storage, layout, key, *sealed, workspace_root);
+                mutation_in_flight = false;
+                if (!published) {
                     failure_diagnostic.mutation_state =
                         GarbageCollectMutationState::Uncertain;
+                    return finish(
+                        std::unexpected(history_error(published.error())));
                 }
-                return finish(
-                    std::unexpected(epoch_error(confirmed_latest.error())));
+                auto verified_head = history_storage::verify_head(
+                    storage,
+                    layout,
+                    key,
+                    cert,
+                    sealed->reference,
+                    workspace_root,
+                    published->physical_hash);
+                if (!verified_head) {
+                    failure_diagnostic.mutation_state =
+                        GarbageCollectMutationState::Uncertain;
+                    return finish(
+                        std::unexpected(history_error(verified_head.error())));
+                }
+                new_heads.push_back(history_storage::retention::VerifiedHead{
+                    .object_identifier = next_head_id,
+                    .physical = sealed->reference,
+                    .certificate = cert,
+                    .retention = next_retention,
+                });
             }
-            if (!*confirmed_latest ||
-                (*confirmed_latest)->reference != sealed_epoch.reference) {
-                failure_diagnostic.mutation_state =
-                    GarbageCollectMutationState::Uncertain;
-                return finish(std::unexpected(make_error(
-                    ErrorCode::IntegrityFailure,
-                    "published Epoch is not the authenticated chain tip")));
-            }
-
-            remove_pending_gc_epoch(workspace_root);
             failure_diagnostic.failed_identifier.reset();
-            if (auto synced = sync_local_epoch_checkpoint(
-                    runtime_data.database_path, sealed_epoch.reference);
+
+            if (auto synced = sync_local_retention_checkpoint(
+                    runtime_data.database_path, new_heads);
                 !synced) {
                 return finish(std::unexpected(synced.error()));
+            }
+
+            std::vector<history_storage::retention::VerifiedHead> all_heads =
+                observed_plan->observed_verified_heads;
+            for (const auto& nh : new_heads) {
+                if (std::ranges::find(
+                        all_heads,
+                        nh.object_identifier,
+                        &history_storage::retention::VerifiedHead::
+                            object_identifier) == all_heads.end()) {
+                    all_heads.push_back(nh);
+                }
+            }
+            auto cleaned_heads = sync::publication::prune_obsolete_heads(
+                storage,
+                layout,
+                all_heads,
+                next_retention,
+                observed_plan->surviving_active_commits,
+                observed_plan->reachable_loaded_commits);
+            if (!cleaned_heads) {
+                return finish(
+                    std::unexpected(history_error(cleaned_heads.error())));
             }
 
             if (auto verified =
@@ -1748,9 +1459,9 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 return finish(std::unexpected(verified.error()));
             }
 
-            // Mandatory Observation #2 after confirmed Epoch advancement:
+            // Mandatory Observation #2 after confirmed retention advancement:
             // build the physical deletion plan strictly from authenticated
-            // remote storage under the newly confirmed Epoch.
+            // remote storage under the newly confirmed HEAD retention state.
             observed_plan = observe(storage,
                                     key,
                                     retention,
@@ -1761,19 +1472,18 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                                     runtime_data.database_path,
                                     options.commit_cache,
                                     progress,
-                                    /*simulate_epoch_advancement=*/false);
+                                    /*simulate_retention_advancement=*/false);
             if (!observed_plan) {
                 return finish(std::unexpected(observed_plan.error()));
             }
-            if (!observed_plan->latest_epoch ||
-                observed_plan->latest_epoch->reference !=
-                    sealed_epoch.reference) {
+            if (!observed_plan->consensus_retention ||
+                observed_plan->consensus_retention->reference() != target_ref) {
                 return finish(std::unexpected(make_error(
                     ErrorCode::IntegrityFailure,
-                    "post-Epoch re-observation did not observe the confirmed "
-                    "Epoch")));
+                    "post-retention re-observation did not observe the "
+                    "confirmed K2 retention state")));
             }
-            epoch_advanced = true;
+            retention_advanced = true;
         }
 
         const auto& candidates = observed_plan->candidates;
@@ -1819,10 +1529,10 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                 .candidate_bytes = observed_plan->candidate_bytes,
                 .removed_bytes = 0,
                 .effective_min_age_hours = effective_min_age_hours,
-                .epoch_advanced = epoch_advanced,
-                .epoch_advancement_planned = epoch_advanced,
-                .target_epoch_sequence = target_epoch_sequence,
-                .target_epoch_id = target_epoch_id,
+                .retention_advanced = retention_advanced,
+                .retention_advancement_planned = retention_advanced,
+                .target_retention_sequence = target_retention_sequence,
+                .target_retention_id = target_retention_id,
                 .planned_pruned_commits = planned_pruned_commits,
                 .pruned_activities = observed_plan->pruned_activities,
                 .kept_activities = std::move(observed_plan->kept_activities),
@@ -1861,15 +1571,24 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
                     .candidate_bytes = observed_plan->candidate_bytes,
                     .removed_bytes = 0,
                     .effective_min_age_hours = effective_min_age_hours,
-                    .epoch_advanced = epoch_advanced,
-                    .epoch_advancement_planned = epoch_advanced,
-                    .target_epoch_sequence = target_epoch_sequence,
-                    .target_epoch_id = target_epoch_id,
+                    .retention_advanced = retention_advanced,
+                    .retention_advancement_planned = retention_advanced,
+                    .target_retention_sequence = target_retention_sequence,
+                    .target_retention_id = target_retention_id,
                     .planned_pruned_commits = planned_pruned_commits,
                     .pruned_activities = observed_plan->pruned_activities,
                     .kept_activities =
                         std::move(observed_plan->kept_activities),
                 });
+            }
+        }
+
+        if (!observed_plan->observed_verified_heads.empty()) {
+            if (auto synced = sync_local_retention_checkpoint(
+                    runtime_data.database_path,
+                    observed_plan->observed_verified_heads);
+                !synced) {
+                return finish(std::unexpected(synced.error()));
             }
         }
 
@@ -2091,10 +1810,10 @@ garbage_collect_impl(const runtime::RuntimeData& runtime_data,
             .removed_bytes = progress.removed_bytes,
             .effective_min_age_hours = effective_min_age_hours,
             .removal_elapsed = removal_elapsed,
-            .epoch_advanced = epoch_advanced,
-            .epoch_advancement_planned = epoch_advanced,
-            .target_epoch_sequence = target_epoch_sequence,
-            .target_epoch_id = target_epoch_id,
+            .retention_advanced = retention_advanced,
+            .retention_advancement_planned = retention_advanced,
+            .target_retention_sequence = target_retention_sequence,
+            .target_retention_id = target_retention_id,
             .planned_pruned_commits = planned_pruned_commits,
             .pruned_activities = observed_plan->pruned_activities,
             .kept_activities = std::move(observed_plan->kept_activities),

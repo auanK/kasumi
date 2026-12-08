@@ -198,29 +198,28 @@ struct RemoteFileReport {
     std::uint64_t size = 0;
 };
 
-struct RemoteEpochAnchorInfo {
+struct RemoteRetentionAnchorInfo {
     std::string commit_id;
     std::uint64_t height = 0;
 };
 
-struct RemoteEpochInfo {
-    std::string vault_id;
+struct RemoteRetentionStepInfo {
     std::uint64_t sequence = 0;
-    std::string epoch_id;
-    std::int64_t issued_at = 0;
+    std::string retention_id;
     std::uint32_t min_history_depth = 0;
     std::uint32_t min_history_age_hours = 0;
-    std::vector<RemoteEpochAnchorInfo> anchors;
-    std::string previous_epoch_id;
-    std::string next_epoch_id;
+    std::string anchor_commitment;
 };
 
-struct RemoteEpochsReport {
-    std::vector<RemoteEpochInfo> epochs;
-};
-
-struct RemoteEpochReport {
-    RemoteEpochInfo epoch;
+struct RemoteRetentionReport {
+    std::string history_root;
+    std::uint64_t sequence = 0;
+    std::string retention_id;
+    std::uint32_t min_history_depth = 0;
+    std::uint32_t min_history_age_hours = 0;
+    std::size_t head_count = 0;
+    std::vector<RemoteRetentionAnchorInfo> anchors;
+    std::vector<RemoteRetentionStepInfo> steps;
 };
 
 enum class RemoteContentState : std::uint8_t {
@@ -287,7 +286,6 @@ enum class RemoteObjectCategory : std::uint8_t {
     Content,
     CommitVariant,
     HeadMarker,
-    Epoch,
     Writer,
     Barrier,
     Protocol,
@@ -313,7 +311,6 @@ enum class RemoteOrphanKind : std::uint8_t {
     RedundantVariant,
     InvalidVariant,
     Content,
-    ProtectedEpoch,
     Unknown,
 };
 
@@ -434,8 +431,7 @@ using InspectionPayload = std::variant<RemoteHeadsReport,
                                        RemoteStatReport,
                                        RemoteCommitReport,
                                        RemoteFileReport,
-                                       RemoteEpochsReport,
-                                       RemoteEpochReport,
+                                       RemoteRetentionReport,
                                        RemoteContentsReport,
                                        RemoteContentReport,
                                        RemoteMarkersReport,
@@ -467,7 +463,6 @@ enum class InspectionErrorCode {
     RemoteContentNotFound,
     RemoteContentInvalid,
     DestinationFailure,
-    RemoteEpochNotFound,
 };
 
 struct InspectionError {

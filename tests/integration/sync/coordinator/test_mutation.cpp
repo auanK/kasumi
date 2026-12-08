@@ -1,8 +1,8 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -780,19 +780,27 @@ void run_sync_mutation_interruption(
     auto storage = make_initialized_ambiguous_storage(state);
     auto runtime = make_runtime(profile, local, root / "storage");
     const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
-    const auto base_commit =
-        sync::publication::prepare_commit(*base_tree, false, 0, {}, 100, key);
+    const auto hroot = test_history_root(key);
+    const auto base_commit = sync::publication::prepare_commit(
+        *base_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(base_commit.has_value()) << base_commit.error().detail;
-    const auto base =
-        sync::publication::publish_commit(storage, key, *base_commit, profile);
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, base_commit->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
+    const auto base = sync::publication::publish_commit(
+        storage, key, *base_commit, g0->state, profile);
     ASSERT_TRUE(base.has_value()) << base.error().detail;
-    ASSERT_TRUE(
-        init_and_save_state(runtime.database_path,
-                            kasumi::state_storage::StoredState{
-                                .tree = *base_tree,
-                                .height = base_commit->commit.height,
-                                .commit_id = base->head.commit_id,
-                                .ciphertext_id = base->head.ciphertext_id}));
+    ASSERT_TRUE(init_and_save_state(
+        runtime.database_path,
+        kasumi::state_storage::StoredState{
+            .tree = *base_tree,
+            .height = base_commit->commit.height,
+            .commit_id = base->head.commit_id,
+            .ciphertext_id = base->head.ciphertext_id,
+            .history_root = hroot,
+            .head_object_id = base->head_object_id,
+            .retention_id = g0->reference().retention_id,
+            .retention_sequence = 0}));
 
     auto remote_tree = *base_tree;
     if (deleting) {
@@ -813,10 +821,10 @@ void run_sync_mutation_interruption(
     kasumi::finalize_snapshot(remote_tree);
     const std::array parents{base->head.commit_id};
     const auto remote_commit = sync::publication::prepare_commit(
-        remote_tree, true, base_commit->commit.height, parents, 101, key);
+        remote_tree, true, hroot, base_commit->commit.height, parents, 101, key);
     ASSERT_TRUE(remote_commit.has_value()) << remote_commit.error().detail;
     const auto published = sync::publication::publish_commit(
-        storage, key, *remote_commit, profile);
+        storage, key, *remote_commit, g0->state, profile);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
     kasumi::test::write_text(root / "remote-source", remote);
     add_storage_object(storage, root / "remote-source", remote_hash);
@@ -1997,19 +2005,27 @@ void check_mutation_plan_sequence(bool directory,
     AmbiguousPublicationState* state = nullptr;
     auto storage = make_initialized_ambiguous_storage(state);
     const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
-    const auto base_commit =
-        sync::publication::prepare_commit(*base_tree, false, 0, {}, 100, key);
+    const auto hroot = test_history_root(key);
+    const auto base_commit = sync::publication::prepare_commit(
+        *base_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(base_commit.has_value());
-    const auto base =
-        sync::publication::publish_commit(storage, key, *base_commit, profile);
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, base_commit->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
+    const auto base = sync::publication::publish_commit(
+        storage, key, *base_commit, g0->state, profile);
     ASSERT_TRUE(base.has_value());
     const auto runtime = make_runtime(profile, local, root / "storage");
-    ASSERT_TRUE(
-        init_and_save_state(runtime.database_path,
-                            {.tree = *base_tree,
-                             .height = base_commit->commit.height,
-                             .commit_id = base->head.commit_id,
-                             .ciphertext_id = base->head.ciphertext_id}));
+    ASSERT_TRUE(init_and_save_state(
+        runtime.database_path,
+        {.tree = *base_tree,
+         .height = base_commit->commit.height,
+         .commit_id = base->head.commit_id,
+         .ciphertext_id = base->head.ciphertext_id,
+         .history_root = hroot,
+         .head_object_id = base->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
     kasumi::test::write_text(local / "file.txt", "B-V2");
     const auto timestamp = std::filesystem::file_time_type::clock::now();
     ASSERT_TRUE(kasumi::platform::metadata::set_last_write_time(
@@ -2044,13 +2060,14 @@ void check_mutation_plan_sequence(bool directory,
     const auto remote_commit = sync::publication::prepare_commit(
         remote_tree,
         true,
+        hroot,
         base_commit->commit.height,
         std::vector<std::string>{base->head.commit_id},
         101,
         key);
     ASSERT_TRUE(remote_commit.has_value());
     ASSERT_TRUE(sync::publication::publish_commit(
-        storage, key, *remote_commit, profile));
+        storage, key, *remote_commit, g0->state, profile));
     kasumi::test::write_text(root / "remote-source", "A-V2");
     add_storage_object(storage, root / "remote-source", remote_hash);
     if (directory) {

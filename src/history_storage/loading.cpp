@@ -887,13 +887,6 @@ LoadResult load_impl(transport::Transport& storage,
     }
 
     if (inventory->head_objects.empty()) {
-        if (frontier != nullptr &&
-            (!frontier->history_root.empty() ||
-             frontier->accepted_retention.has_value())) {
-            return std::unexpected(error(
-                ErrorCode::InconsistentInventory,
-                "remote HEADs disappeared while local vault checkpoint exists"));
-        }
         return LoadedHistory{};
     }
 
@@ -1128,11 +1121,13 @@ LoadResult load_impl(transport::Transport& storage,
         cached_anchor = nullptr;
     }
 
+    std::map<std::string, std::uint64_t> frontier_anchors;
+    for (const auto& anchor : consensus->state.current_frontier) {
+        frontier_anchors.emplace(anchor.commit_id, anchor.height);
+    }
     std::map<std::string, std::uint64_t> retention_anchors;
     if (!use_cached_anchor) {
-        for (const auto& anchor : consensus->state.current_frontier) {
-            retention_anchors.emplace(anchor.commit_id, anchor.height);
-        }
+        retention_anchors = frontier_anchors;
     }
 
     std::map<std::string, std::size_t> read_positions;
@@ -1310,10 +1305,14 @@ LoadResult load_impl(transport::Transport& storage,
             }
             commit->commit.parents.clear();
         }
+        const bool stop_at_frontier =
+            is_anchor ||
+            (frontier_anchors.contains(commit_id) &&
+             (!cached_anchor || commit_id != cached_anchor->commit_id));
         loaded.emplace(commit_id, std::move(*commit));
         authenticated_commit_variants.push_back(
             std::move(authenticated_reference));
-        if (is_anchor) {
+        if (stop_at_frontier) {
             continue;
         }
         for (const auto& parent : parents) {

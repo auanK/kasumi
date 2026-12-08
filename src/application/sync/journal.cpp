@@ -74,7 +74,7 @@ enum DeltaFlag : std::uint8_t {
     HasPhase = 0x01,
     HasProgress = 0x02,
     HasPublication = 0x04,
-    HasEpoch = 0x08,
+    HasRetention = 0x08,
     HasPendingPaths = 0x10,
 };
 
@@ -244,30 +244,37 @@ validate_record_semantics(const transaction::Record& record,
             record.phase == transaction::Phase::CommitUploaded ||
             record.phase == transaction::Phase::CommitVerified ||
             record.phase == transaction::Phase::HeadPublished ||
-            record.phase == transaction::Phase::HeadVerified ||
-            record.phase == transaction::Phase::EpochPrepared ||
-            record.phase == transaction::Phase::EpochUploaded ||
-            record.phase == transaction::Phase::EpochVerified) {
+            record.phase == transaction::Phase::HeadVerified) {
             return std::unexpected(
                 "invalid publication phase for local-only journal");
         }
         return {};
     }
-    if (record.phase < transaction::Phase::CommitUploaded) {
+    if (record.phase < transaction::Phase::HeadPublished &&
+        record.head_object_id.empty()) {
         return {};
     }
-    const history_storage::HeadReference reference{
-        .commit_id = record.commit_id, .ciphertext_id = record.ciphertext_id};
-    const auto expected_stem =
-        reference.commit_id + "-" + reference.ciphertext_id;
-    const bool is_prefixed_marker =
-        record.marker_id.ends_with(expected_stem) &&
-        record.marker_id.size() > expected_stem.size() &&
-        record.marker_id[record.marker_id.size() - expected_stem.size() - 1] ==
-            '/' &&
-        record.marker_id.find("..") == std::string::npos;
-    if (!is_prefixed_marker) {
-        return std::unexpected("marker ID incompatible with publication");
+    const auto heads_pos = record.head_object_id.find("/heads/");
+    const bool valid_head_path =
+        heads_pos != std::string::npos && heads_pos > 0 &&
+        record.head_object_id.find("..") == std::string::npos &&
+        record.head_object_id.size() > heads_pos + 7;
+    if (!valid_head_path) {
+        return std::unexpected("head object ID incompatible with publication");
+    }
+    const auto stem = std::string_view{record.head_object_id}.substr(heads_pos + 7);
+    const auto dash_pos = stem.find('-');
+    constexpr std::size_t commit_hex_size = kasumi::HASH_SIZE * 2U;
+    if (dash_pos != commit_hex_size ||
+        !history::valid_commit_id(stem.substr(0, dash_pos)) ||
+        stem.size() != commit_hex_size + 1 + 16) {
+        return std::unexpected("head object ID incompatible with publication");
+    }
+    const auto tag = stem.substr(dash_pos + 1);
+    for (const char ch : tag) {
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            return std::unexpected("head object ID has invalid ciphertext tag");
+        }
     }
     return {};
 }
@@ -295,14 +302,16 @@ std::uint8_t compute_delta_flags(const transaction::Record& prev,
         flags |= HasProgress;
     if (curr.commit_id != prev.commit_id ||
         curr.ciphertext_id != prev.ciphertext_id ||
-        curr.marker_id != prev.marker_id || curr.parent_ids != prev.parent_ids)
+        curr.head_object_id != prev.head_object_id ||
+        curr.parent_ids != prev.parent_ids)
         flags |= HasPublication;
-    if (curr.epoch_vault_id != prev.epoch_vault_id ||
-        curr.epoch_id != prev.epoch_id ||
-        curr.epoch_issued_at != prev.epoch_issued_at ||
-        curr.epoch_min_history_depth != prev.epoch_min_history_depth ||
-        curr.epoch_min_history_age_hours != prev.epoch_min_history_age_hours)
-        flags |= HasEpoch;
+    if (curr.history_root != prev.history_root ||
+        curr.retention_id != prev.retention_id ||
+        curr.retention_sequence != prev.retention_sequence ||
+        curr.retention_min_history_depth != prev.retention_min_history_depth ||
+        curr.retention_min_history_age_hours !=
+            prev.retention_min_history_age_hours)
+        flags |= HasRetention;
     if (curr.observed_pending_paths != prev.observed_pending_paths ||
         curr.pending_paths != prev.pending_paths)
         flags |= HasPendingPaths;
@@ -315,13 +324,13 @@ void assign_mutable_fields(transaction::Record& dst,
     dst.progress = src.progress;
     dst.commit_id = src.commit_id;
     dst.ciphertext_id = src.ciphertext_id;
-    dst.marker_id = src.marker_id;
+    dst.head_object_id = src.head_object_id;
     dst.parent_ids = src.parent_ids;
-    dst.epoch_vault_id = src.epoch_vault_id;
-    dst.epoch_id = src.epoch_id;
-    dst.epoch_issued_at = src.epoch_issued_at;
-    dst.epoch_min_history_depth = src.epoch_min_history_depth;
-    dst.epoch_min_history_age_hours = src.epoch_min_history_age_hours;
+    dst.history_root = src.history_root;
+    dst.retention_id = src.retention_id;
+    dst.retention_sequence = src.retention_sequence;
+    dst.retention_min_history_depth = src.retention_min_history_depth;
+    dst.retention_min_history_age_hours = src.retention_min_history_age_hours;
     dst.observed_pending_paths = src.observed_pending_paths;
     dst.pending_paths = src.pending_paths;
 }
@@ -378,15 +387,16 @@ encode_delta(std::uint8_t flags,
     if (flags & HasPublication) {
         wire::write_string(writer, record.commit_id);
         wire::write_string(writer, record.ciphertext_id);
-        wire::write_string(writer, record.marker_id);
+        wire::write_string(writer, record.head_object_id);
         wire::write_strings(writer, record.parent_ids);
     }
-    if (flags & HasEpoch) {
-        wire::write_string(writer, record.epoch_vault_id);
-        wire::write_string(writer, record.epoch_id);
-        wire::write<std::int64_t>(writer, record.epoch_issued_at);
-        wire::write<std::uint32_t>(writer, record.epoch_min_history_depth);
-        wire::write<std::uint32_t>(writer, record.epoch_min_history_age_hours);
+    if (flags & HasRetention) {
+        wire::write_string(writer, record.history_root);
+        wire::write_string(writer, record.retention_id);
+        wire::write<std::uint64_t>(writer, record.retention_sequence);
+        wire::write<std::uint32_t>(writer, record.retention_min_history_depth);
+        wire::write<std::uint32_t>(writer,
+                                   record.retention_min_history_age_hours);
     }
     if (flags & HasPendingPaths) {
         wire::write_strings(writer, record.observed_pending_paths);
@@ -454,32 +464,32 @@ std::expected<void, std::string> apply_delta(transaction::Record& record,
     if (flags & HasPublication) {
         auto commit_id = wire::read_string(reader, 4096);
         auto ciphertext_id = wire::read_string(reader, 4096);
-        auto marker_id = wire::read_string(reader, 4096);
+        auto head_object_id = wire::read_string(reader, 4096);
         std::vector<std::string> parent_ids;
-        if (!commit_id || !ciphertext_id || !marker_id ||
+        if (!commit_id || !ciphertext_id || !head_object_id ||
             !wire::read_strings(
                 reader, parent_ids, history::maximum_parent_count)) {
             return std::unexpected("truncated publication fields in delta");
         }
         record.commit_id = std::move(*commit_id);
         record.ciphertext_id = std::move(*ciphertext_id);
-        record.marker_id = std::move(*marker_id);
+        record.head_object_id = std::move(*head_object_id);
         record.parent_ids = std::move(parent_ids);
     }
-    if (flags & HasEpoch) {
-        auto vault_id = wire::read_string(reader, 4096);
-        auto epoch_id = wire::read_string(reader, 4096);
-        auto issued_at = wire::read<std::int64_t>(reader);
+    if (flags & HasRetention) {
+        auto history_root = wire::read_string(reader, 4096);
+        auto retention_id = wire::read_string(reader, 4096);
+        auto sequence = wire::read<std::uint64_t>(reader);
         auto depth = wire::read<std::uint32_t>(reader);
         auto age = wire::read<std::uint32_t>(reader);
-        if (!vault_id || !epoch_id || !issued_at || !depth || !age) {
-            return std::unexpected("truncated epoch fields in delta");
+        if (!history_root || !retention_id || !sequence || !depth || !age) {
+            return std::unexpected("truncated retention fields in delta");
         }
-        record.epoch_vault_id = std::move(*vault_id);
-        record.epoch_id = std::move(*epoch_id);
-        record.epoch_issued_at = *issued_at;
-        record.epoch_min_history_depth = *depth;
-        record.epoch_min_history_age_hours = *age;
+        record.history_root = std::move(*history_root);
+        record.retention_id = std::move(*retention_id);
+        record.retention_sequence = *sequence;
+        record.retention_min_history_depth = *depth;
+        record.retention_min_history_age_hours = *age;
     }
     if (flags & HasPendingPaths) {
         if (!wire::read_strings(reader,
@@ -836,12 +846,13 @@ transaction::Record metadata_record(const transaction::Record& record,
             .commit_id = record.commit_id,
             .ciphertext_id = record.ciphertext_id,
             .parent_ids = record.parent_ids,
-            .marker_id = record.marker_id,
-            .epoch_vault_id = record.epoch_vault_id,
-            .epoch_id = record.epoch_id,
-            .epoch_issued_at = record.epoch_issued_at,
-            .epoch_min_history_depth = record.epoch_min_history_depth,
-            .epoch_min_history_age_hours = record.epoch_min_history_age_hours,
+            .head_object_id = record.head_object_id,
+            .history_root = record.history_root,
+            .retention_id = record.retention_id,
+            .retention_sequence = record.retention_sequence,
+            .retention_min_history_depth = record.retention_min_history_depth,
+            .retention_min_history_age_hours =
+                record.retention_min_history_age_hours,
             .plan = make_sync_plan({}, record.plan.target_generation),
             .progress = {}};
 }

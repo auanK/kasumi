@@ -151,7 +151,7 @@ FastPollReport try_fast_remote_noop_poll(
                     .reason = "no accepted local commit yet"};
         }
         auto& state = **persisted;
-        if (state.commit_id.empty() || state.ciphertext_id.empty() ||
+        if (state.commit_id.empty() || state.head_object_id.empty() ||
             !state.pending_materializations.empty()) {
             return {.verdict = FastPollVerdict::FullSyncRequired,
                     .reason = "incomplete local accepted state"};
@@ -163,12 +163,12 @@ FastPollReport try_fast_remote_noop_poll(
         }
 
         observation::AcceptedFrontier frontier{
-            .head = {.commit_id = std::move(state.commit_id),
-                     .ciphertext_id = std::move(state.ciphertext_id)}};
-        if (!state.epoch_id.empty()) {
-            frontier.epoch = history_storage::epoch::Reference{
-                .sequence = state.epoch_sequence,
-                .epoch_id = std::move(state.epoch_id)};
+            .head_object_id = std::move(state.head_object_id),
+            .history_root = std::move(state.history_root)};
+        if (!state.retention_id.empty()) {
+            frontier.retention = history_storage::retention::RetentionReference{
+                .sequence = state.retention_sequence,
+                .retention_id = std::move(state.retention_id)};
         }
         warm_observation.accepted_frontier = std::move(frontier);
     }
@@ -176,8 +176,7 @@ FastPollReport try_fast_remote_noop_poll(
     auto comparison = history_storage::compare_remote_frontier(
         borrowed_transport,
         history_storage::derive_remote_layout(master_key),
-        frontier.head,
-        frontier.epoch);
+        frontier.head_object_id);
     if (!comparison) {
         return {.verdict = FastPollVerdict::FullSyncRequired,
                 .reason = std::move(comparison.error().detail),
@@ -192,15 +191,6 @@ FastPollReport try_fast_remote_noop_poll(
         case C::HeadsChanged:
             return {.verdict = FastPollVerdict::FullSyncRequired,
                     .reason = "remote head markers changed"};
-        case C::UnrecognizedEpoch:
-            return {.verdict = FastPollVerdict::FullSyncRequired,
-                    .reason = "unrecognized remote epoch object"};
-        case C::NewEpoch:
-            return {.verdict = FastPollVerdict::FullSyncRequired,
-                    .reason = "new remote epoch created"};
-        case C::EpochDiverged:
-            return {.verdict = FastPollVerdict::FullSyncRequired,
-                    .reason = "remote epoch advanced or diverged"};
     }
     std::unreachable();
 }

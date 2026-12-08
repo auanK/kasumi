@@ -136,7 +136,7 @@ initialize_sync_storage(OperationContext& context,
     const auto layout = history_storage::derive_remote_layout(context.key);
     const bool has_remote_history =
         std::ranges::any_of(*identifiers, [&](const std::string& id) {
-            return id.starts_with(layout.history_prefix);
+            return history_storage::is_history_object(layout, id);
         });
     if (has_remote_history) {
         const auto profile_dir = context.runtime.database_path.parent_path();

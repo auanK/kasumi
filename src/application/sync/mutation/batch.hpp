@@ -29,7 +29,7 @@ struct StagedUploadObject {
     std::uint64_t plaintext_size = 0;
     crypto::physical::Digest ciphertext_digest;
     std::vector<std::size_t> operation_indices;
-    bool is_pack = false;
+    crypto::FilePurpose purpose = crypto::FilePurpose::LooseFile;
     std::optional<crypto::physical::Digest> readback_sha256 = std::nullopt;
 };
 

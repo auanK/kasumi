@@ -56,8 +56,10 @@ bool save_height(const std::filesystem::path& database_path,
         .commit_id =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         .ciphertext_id = {},
-        .epoch_id = {},
-        .epoch_sequence = 0,
+        .history_root = {},
+        .head_object_id = {},
+        .retention_id = {},
+        .retention_sequence = 0,
         .pending_materializations = {},
     };
     if (pending) {

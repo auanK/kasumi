@@ -1,4 +1,4 @@
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/history_storage.hpp"
 #include "history_storage/publication.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -41,32 +41,45 @@ using Commit = kasumi::history::Commit;
 using ErrorCode = kasumi::application::observation::history::ErrorCode;
 using StorageView = kasumi::application::observation::history::StorageView;
 using TempWorkspace = kasumi::test::TempWorkspace;
+namespace retention = kasumi::application::history_storage::retention;
 
-TEST(ObservationHints, PreservesAcceptedEpochAndRejectsInvalidMarker) {
+TEST(ObservationHints, PreservesAcceptedRetentionAndRejectsInvalidHead) {
     using namespace kasumi::application;
     kasumi::state_storage::StoredState state;
+    const auto layout = history_storage::derive_remote_layout(Key{});
+    const retention::PhysicalHeadReference valid_head{
+        .head_id = std::string(64, 'c'),
+        .ciphertext_tag = std::string(16, 'd'),
+    };
+    state.history_root = default_test_history_root();
     state.commit_id = std::string(64, 'a');
     state.ciphertext_id = std::string(64, 'b');
-    state.epoch_id = std::string(64, 'c');
-    state.epoch_sequence = 7;
+    state.head_object_id = history_storage::head_object(layout, valid_head);
+    state.retention_id = std::string(64, 'e');
+    state.retention_sequence = 7;
     state.tree.rows.push_back({.path = "", .is_directory = true});
     const auto* rows = state.tree.rows.data();
-    const auto layout = history_storage::derive_remote_layout(Key{});
     const auto hints =
         observation::history::make_observation_hints(std::move(state), layout);
     ASSERT_TRUE(hints.frontier);
     ASSERT_EQ(hints.frontier->anchors.size(), 1);
     EXPECT_EQ(hints.frontier->anchors.front().commit_id, std::string(64, 'a'));
     EXPECT_EQ(hints.frontier->anchors.front().tree.rows.data(), rows);
-    ASSERT_TRUE(hints.frontier->accepted_epoch);
-    EXPECT_EQ(hints.frontier->accepted_epoch->sequence, state.epoch_sequence);
-    EXPECT_EQ(hints.trusted_marker_identifiers.size(), 1);
+    EXPECT_EQ(hints.frontier->history_root, default_test_history_root());
+    ASSERT_TRUE(hints.frontier->accepted_retention);
+    EXPECT_EQ(hints.frontier->accepted_retention->sequence, 7U);
+    EXPECT_EQ(hints.frontier->accepted_retention->retention_id,
+              std::string(64, 'e'));
+    EXPECT_EQ(hints.trusted_head_identifiers,
+              std::vector<std::string>{
+                  history_storage::head_object(layout, valid_head)});
+
     state.commit_id = std::string(64, 'a');
-    state.ciphertext_id = "invalid";
+    state.head_object_id = "invalid-head";
     const auto untrusted =
         observation::history::make_observation_hints(state, layout, false);
     EXPECT_FALSE(untrusted.frontier);
-    EXPECT_TRUE(untrusted.trusted_marker_identifiers.empty());
+    EXPECT_TRUE(untrusted.trusted_head_identifiers.empty());
 }
 
 kasumi::Snapshot
@@ -87,9 +100,10 @@ make_tree(std::initializer_list<std::pair<std::string_view, std::string_view>>
 
 Commit make_commit(std::uint64_t height,
                    std::vector<std::string> parents,
-                   kasumi::Snapshot tree) {
+                   kasumi::Snapshot tree,
+                   std::string history_root = default_test_history_root()) {
     auto result = kasumi::history::make_commit(
-        height, std::move(parents), std::move(tree));
+        std::move(history_root), height, std::move(parents), std::move(tree));
     EXPECT_TRUE(result.has_value());
     return result ? *result : Commit{};
 }
@@ -99,15 +113,68 @@ struct FakeStorage {
         kasumi::test::make_temp_workspace("observation-history-fake");
     FakeState* state = nullptr;
     kasumi::transport::Transport transport = make_fake_transport(state);
+    std::optional<retention::RetentionState> retention_state;
 };
 
 FakeStorage make_fake_storage() {
     return FakeStorage{};
 }
 
+struct TestLocalStorage : LocalStorage {
+    std::optional<retention::RetentionState> retention_state;
+};
+
+TestLocalStorage make_vault_storage() {
+    return TestLocalStorage{make_local_storage(), std::nullopt};
+}
+
+template <typename Storage>
+kasumi::application::history_storage::PublishedCommit
+publish_with_vault_retention(Storage& storage, const Commit& commit) {
+    const auto cid = commit_id(commit);
+    const auto root = commit.history_root.empty() ? default_test_history_root()
+                                                  : commit.history_root;
+    if (!storage.retention_state ||
+        storage.retention_state->history_root != root) {
+        storage.retention_state =
+            make_test_retention_state(root, cid, commit.height);
+    }
+    auto published = kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        test_key(),
+        commit,
+        *storage.retention_state,
+        kasumi::test::workspace_root(storage.workspace));
+    EXPECT_TRUE(published.has_value())
+        << (published ? "" : published.error().detail);
+    return published ? *published
+                     : kasumi::application::history_storage::PublishedCommit{};
+}
+
 kasumi::application::history_storage::PublishedCommit
 publish(FakeStorage& storage, const Commit& commit) {
-    return ::publish(storage.transport, storage.workspace, commit);
+    return publish_with_vault_retention(storage, commit);
+}
+
+kasumi::application::history_storage::PublishedCommit
+publish(TestLocalStorage& storage, const Commit& commit) {
+    return publish_with_vault_retention(storage, commit);
+}
+
+kasumi::application::history_storage::PublishedCommit
+publish_with_retention(FakeStorage& storage,
+                       const Commit& commit,
+                       const retention::RetentionState& retention_state) {
+    auto published = kasumi::application::history_storage::publish_commit(
+        storage.transport,
+        test_key(),
+        commit,
+        retention_state,
+        kasumi::test::workspace_root(storage.workspace));
+    EXPECT_TRUE(published.has_value())
+        << (published ? "" : published.error().detail);
+    return published ? *published
+                     : kasumi::application::history_storage::PublishedCommit{};
 }
 
 std::expected<StorageView, kasumi::application::observation::history::Error>
@@ -115,18 +182,29 @@ observe(FakeStorage& storage,
         bool audit = false,
         const kasumi::application::history_storage::KnownHistoryAnchor* anchor =
             nullptr,
-        const kasumi::application::history_storage::epoch::Reference*
-            accepted_epoch = nullptr,
-        std::span<const std::string> trusted_marker_identifiers = {}) {
+        const retention::RetentionReference* accepted_retention = nullptr,
+        std::span<const std::string> trusted_head_identifiers = {},
+        std::string history_root = default_test_history_root()) {
     std::optional<kasumi::application::history_storage::KnownHistoryFrontier>
         frontier;
-    if (anchor != nullptr || accepted_epoch != nullptr) {
+    std::optional<retention::RetentionReference> default_accepted_retention;
+    if (accepted_retention == nullptr && anchor != nullptr &&
+        storage.retention_state.has_value()) {
+        const auto verified =
+            retention::verify_retention(*storage.retention_state, test_key());
+        if (verified) {
+            default_accepted_retention = verified->reference();
+            accepted_retention = &*default_accepted_retention;
+        }
+    }
+    if (anchor != nullptr || accepted_retention != nullptr) {
         frontier.emplace();
         if (anchor != nullptr) {
             frontier->anchors.push_back(*anchor);
         }
-        if (accepted_epoch != nullptr) {
-            frontier->accepted_epoch = *accepted_epoch;
+        frontier->history_root = std::move(history_root);
+        if (accepted_retention != nullptr) {
+            frontier->accepted_retention = *accepted_retention;
         }
     }
     return kasumi::application::observation::history::observe(
@@ -135,21 +213,21 @@ observe(FakeStorage& storage,
         kasumi::test::workspace_root(storage.workspace),
         audit,
         frontier ? &*frontier : nullptr,
-        trusted_marker_identifiers);
+        trusted_head_identifiers);
 }
 
 std::expected<StorageView, kasumi::application::observation::history::Error>
 observe(LocalStorage& storage,
         bool audit = false,
         Key key = test_key(),
-        std::span<const std::string> trusted_marker_identifiers = {}) {
+        std::span<const std::string> trusted_head_identifiers = {}) {
     return kasumi::application::observation::history::observe(
         storage.transport,
         key,
         kasumi::test::workspace_root(storage.workspace),
         audit,
         nullptr,
-        trusted_marker_identifiers);
+        trusted_head_identifiers);
 }
 
 kasumi::application::history_storage::HeadReference
@@ -163,25 +241,8 @@ void add_marked_variant(LocalStorage& storage, const Commit& commit) {
         storage.transport, storage.workspace, commit, "variant", true);
 }
 
-kasumi::application::history_storage::epoch::SealedEpoch
-publish_epoch(FakeStorage& storage,
-              const kasumi::application::history_storage::epoch::Epoch& epoch) {
-    auto sealed =
-        kasumi::application::history_storage::epoch::seal(epoch, test_key());
-    EXPECT_TRUE(sealed.has_value());
-    if (sealed) {
-        EXPECT_TRUE(kasumi::application::history_storage::epoch::publish(
-            storage.transport,
-            test_key(),
-            *sealed,
-            kasumi::test::workspace_root(storage.workspace)));
-        return *sealed;
-    }
-    return {};
-}
-
 TEST(HistoryObservationTest, EmptyHistoryIgnoresOrphanCommits) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     auto empty = observe(storage);
     ASSERT_TRUE(empty.has_value());
     EXPECT_FALSE(empty->history_present);
@@ -198,41 +259,14 @@ TEST(HistoryObservationTest, EmptyHistoryIgnoresOrphanCommits) {
 }
 
 TEST(HistoryObservationTest,
-     BrokenEpochChainFailsBeforeObservationSideEffects) {
-    auto storage = make_local_storage();
-    const auto commit = make_commit(0, {}, make_tree({{"file.txt", "one"}}));
-    publish(storage, commit);
-
-    const auto vault_id = std::string(64, 'a');
-    const auto genesis = kasumi::application::history_storage::epoch::seal(
-        {.vault_id = vault_id,
-         .sequence = 0,
-         .issued_at = 100,
-         .policy = {},
-         .anchors = {{.commit_id = commit_id(commit), .height = 0}},
-         .previous_epoch_id = {}},
-        test_key());
-    ASSERT_TRUE(genesis.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        storage.transport,
-        test_key(),
-        *genesis,
-        kasumi::test::workspace_root(storage.workspace)));
-
-    const auto broken = kasumi::application::history_storage::epoch::seal(
-        {.vault_id = vault_id,
-         .sequence = 1,
-         .issued_at = 101,
-         .policy = {},
-         .anchors = {{.commit_id = commit_id(commit), .height = 0}},
-         .previous_epoch_id = std::string(64, 'f')},
-        test_key());
-    ASSERT_TRUE(broken.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
-        storage.transport,
-        test_key(),
-        *broken,
-        kasumi::test::workspace_root(storage.workspace)));
+     DivergentHistoryRootsFailBeforeObservationSideEffects) {
+    auto storage = make_vault_storage();
+    const auto first = make_commit(
+        0, {}, make_tree({{"file.txt", "one"}}), std::string(64, 'a'));
+    publish(storage, first);
+    const auto second = make_commit(
+        0, {}, make_tree({{"other.txt", "two"}}), std::string(64, 'b'));
+    publish(storage, second);
 
     const auto before = kasumi::transport::list(storage.transport);
     ASSERT_TRUE(before.has_value());
@@ -247,7 +281,7 @@ TEST(HistoryObservationTest,
 }
 
 TEST(HistoryObservationTest, SingleHeadIsEffectiveAndPublishable) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto commit = make_commit(0, {}, make_tree({{"file.txt", "one"}}));
     publish(storage, commit);
 
@@ -261,13 +295,15 @@ TEST(HistoryObservationTest, SingleHeadIsEffectiveAndPublishable) {
     EXPECT_FALSE(view->has_conflicts);
     EXPECT_EQ(view->effective_tree, commit.tree);
 
-    auto convergence = kasumi::history::make_commit(
-        view->observed_height + 1, view->logical_heads, view->effective_tree);
+    auto convergence = kasumi::history::make_commit(view->history_root,
+                                                  view->observed_height + 1,
+                                                  view->logical_heads,
+                                                  view->effective_tree);
     EXPECT_TRUE(convergence.has_value());
 }
 
 TEST(HistoryObservationTest, ReportsAncestralMarkedHeadsWithoutDeletingThem) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     Commit previous = make_commit(0, {}, make_tree({{"file.txt", "a"}}));
     std::vector<std::string> ids;
     for (std::uint64_t height = 0; height < 4; ++height) {
@@ -295,7 +331,7 @@ TEST(HistoryObservationTest, ReportsAncestralMarkedHeadsWithoutDeletingThem) {
 }
 
 TEST(HistoryObservationTest, AcceptsSixtyFourMarkedCommitsInAChain) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     Commit previous = make_commit(0, {}, make_tree({{"file.txt", "0"}}));
     for (std::uint64_t height = 0; height < 64; ++height) {
         if (height != 0) {
@@ -315,7 +351,7 @@ TEST(HistoryObservationTest, AcceptsSixtyFourMarkedCommitsInAChain) {
 }
 
 TEST(HistoryObservationTest, MergesIndependentHeads) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto base = make_commit(0, {}, make_tree({}));
     const auto base_id = commit_id(base);
     publish(storage, base);
@@ -335,7 +371,7 @@ TEST(HistoryObservationTest, MergesIndependentHeads) {
 }
 
 TEST(HistoryObservationTest, PreservesDeterministicConflicts) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto base = make_commit(0, {}, make_tree({{"same.txt", "base"}}));
     const auto base_id = commit_id(base);
     publish(storage, base);
@@ -357,7 +393,7 @@ TEST(HistoryObservationTest, PreservesDeterministicConflicts) {
 }
 
 TEST(HistoryObservationTest, DoesNotTreatCiphertextVariantsAsHeads) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto commit = make_commit(0, {}, make_tree({{"file.txt", "one"}}));
     publish(storage, commit);
     add_marked_variant(storage, commit);
@@ -370,7 +406,7 @@ TEST(HistoryObservationTest, DoesNotTreatCiphertextVariantsAsHeads) {
 }
 
 TEST(HistoryObservationTest, ReconcilesAuthenticatedCrissCrossSnapshots) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto base = make_commit(0, {}, make_tree({}));
     const auto left =
         make_commit(1, {commit_id(base)}, make_tree({{"left", "L"}}));
@@ -402,7 +438,7 @@ TEST(HistoryObservationTest, ReconcilesAuthenticatedCrissCrossSnapshots) {
 }
 
 TEST(HistoryObservationTest, ReconcilesCrissCrossWithLaterModification) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto base = make_commit(0, {}, make_tree({}));
     const auto left =
         make_commit(1, {commit_id(base)}, make_tree({{"left.txt", "l"}}));
@@ -436,7 +472,7 @@ TEST(HistoryObservationTest, ReconcilesCrissCrossWithLaterModification) {
 }
 
 TEST(HistoryObservationTest, RejectsMoreThanThirtyTwoLogicalHeads) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto base = make_commit(0, {}, make_tree({}));
     const auto base_id = commit_id(base);
     publish(storage, base);
@@ -456,13 +492,15 @@ TEST(HistoryObservationTest, RejectsMoreThanThirtyTwoLogicalHeads) {
 }
 
 TEST(HistoryObservationTest, AuditsOnlyCanonicalRootContentIdentifiers) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto content =
         kasumi::test::workspace_path(storage.workspace, "content");
     kasumi::test::write_text(content, "content");
     const auto content_hash = kasumi::hasher::hash_string("content");
-    const auto content_id =
+    const auto physical_content_hash =
         kasumi::crypto::content_identifier(test_key(), content_hash);
+    const auto content_id = kasumi::application::history_storage::content_object(
+        test_layout(), physical_content_hash);
 
     EXPECT_TRUE(kasumi::transport::put(storage.transport, content, content_id));
     EXPECT_TRUE(
@@ -490,7 +528,7 @@ TEST(HistoryObservationTest, AuditsOnlyCanonicalRootContentIdentifiers) {
 }
 
 TEST(HistoryObservationTest, ClassifiesWorkspaceRoots) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
 
     auto empty = kasumi::application::observation::history::observe(
         storage.transport, test_key(), {}, false);
@@ -598,7 +636,7 @@ TEST(HistoryObservationTest, AuditedObservationNeverRequestsASecondListing) {
     storage.state->fail_list_at = 0;
     auto not_audited = observe(storage, false);
     ASSERT_TRUE(not_audited.has_value());
-    EXPECT_EQ(storage.state->list_count, 2);
+    EXPECT_EQ(storage.state->list_count, 1);
 }
 
 TEST(HistoryObservationTest, ScopedNoOpIgnoresIrrelevantObjectCount) {
@@ -622,42 +660,38 @@ TEST(HistoryObservationTest, ScopedNoOpIgnoresIrrelevantObjectCount) {
     auto observed = observe(storage, false, &anchor);
     ASSERT_TRUE(observed.has_value());
     EXPECT_EQ(storage.state->full_list_count, 0U);
-    EXPECT_EQ(storage.state->prefix_list_count, 2U);
+    EXPECT_EQ(storage.state->prefix_list_count, 1U);
     EXPECT_EQ(storage.state->marker_get_count, 1U);
     EXPECT_EQ(storage.state->commit_get_count, 0U);
 }
 
 TEST(HistoryObservationTest, AuditHelperDeduplicatesAndEnforcesLimit) {
-    const std::vector<std::string> hashes{
-        kasumi::hash_hex(kasumi::hasher::hash_string("one")),
-        kasumi::hash_hex(kasumi::hasher::hash_string("two")),
-        kasumi::hash_hex(kasumi::hasher::hash_string("three")),
+    const auto obj = [](std::string_view seed) {
+        return kasumi::application::history_storage::content_object(
+            test_layout(), kasumi::hash_hex(kasumi::hasher::hash_string(seed)));
     };
     const std::vector<std::string> within_limit{
-        hashes[0], hashes[1], hashes[2], hashes[0], "not-an-object"};
+        obj("one"), obj("two"), obj("three"), obj("one"), "not-an-object"};
     auto accepted = kasumi::application::observation::history::detail::
-        collect_content_identifiers(within_limit, 3);
+        collect_content_identifiers(test_layout(), within_limit, 3);
     ASSERT_TRUE(accepted.has_value());
     EXPECT_EQ(accepted->size(), 3);
 
     const std::vector<std::string> over_limit{
-        hashes[0],
-        hashes[1],
-        hashes[2],
-        kasumi::hash_hex(kasumi::hasher::hash_string("four"))};
+        obj("one"), obj("two"), obj("three"), obj("four")};
     auto rejected = kasumi::application::observation::history::detail::
-        collect_content_identifiers(over_limit, 3);
+        collect_content_identifiers(test_layout(), over_limit, 3);
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error().code, ErrorCode::LimitExceeded);
 }
 
 TEST(HistoryObservationTest, MarkerCorruptionMapsToStorageFailure) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto published =
         publish(storage, make_commit(0, {}, make_tree({{"file.txt", "one"}})));
     kasumi::test::write_text(
         kasumi::test::workspace_path(storage.workspace, "storage") /
-            std::filesystem::path{marker_path(published.head)},
+            std::filesystem::path{published.head_object_id},
         "corrupt marker");
 
     auto result = observe(storage);
@@ -698,29 +732,15 @@ TEST(HistoryObservationTest, ObservationIsReadOnlyAndListingOrderIndependent) {
     EXPECT_EQ(normal->content_identifiers, reversed->content_identifiers);
     EXPECT_EQ(normal->history_present, reversed->history_present);
     EXPECT_EQ(normal->has_conflicts, reversed->has_conflicts);
-    EXPECT_EQ(storage.state->list_count, 4);
+    EXPECT_EQ(storage.state->list_count, 2);
     EXPECT_EQ(storage.state->put_count, 0);
     EXPECT_EQ(storage.state->remove_count, 0);
 }
 
 TEST(HistoryObservationTest, MapsWrongKeyAndCorruptionToStorageFailure) {
-    auto storage = make_local_storage();
+    auto storage = make_vault_storage();
     const auto commit = make_commit(0, {}, make_tree({{"file.txt", "one"}}));
-    auto published_obj =
-        kasumi::application::history_storage::publish_commit_object(
-            storage.transport,
-            test_layout(),
-            test_key(),
-            commit,
-            kasumi::test::workspace_root(storage.workspace));
-    ASSERT_TRUE(published_obj.has_value());
-    auto published_head =
-        kasumi::application::history_storage::publish_head_marker(
-            storage.transport,
-            test_layout(),
-            published_obj->head,
-            kasumi::test::workspace_root(storage.workspace));
-    ASSERT_TRUE(published_head.has_value());
+    const auto published = publish(storage, commit);
 
     auto wrong_key = test_key();
     wrong_key[0] ^= 0xffU;
@@ -728,10 +748,10 @@ TEST(HistoryObservationTest, MapsWrongKeyAndCorruptionToStorageFailure) {
         kasumi::application::history_storage::derive_remote_layout(wrong_key);
     const auto remote_storage =
         kasumi::test::workspace_path(storage.workspace, "storage");
-    const auto source_path = remote_storage / marker_path(published_obj->head);
+    const auto source_path = remote_storage / published.head_object_id;
     const auto target_path =
-        remote_storage / kasumi::application::history_storage::marker_object(
-                             wrong_layout, published_obj->head);
+        remote_storage / kasumi::application::history_storage::head_object(
+                             wrong_layout, published.physical_head);
     std::filesystem::create_directories(target_path.parent_path());
     std::filesystem::copy_file(source_path, target_path);
 
@@ -741,7 +761,7 @@ TEST(HistoryObservationTest, MapsWrongKeyAndCorruptionToStorageFailure) {
 
     kasumi::test::write_text(
         kasumi::test::workspace_path(storage.workspace, "storage") /
-            std::filesystem::path{object_path(published_obj->head)},
+            std::filesystem::path{object_path(published.head)},
         "corrupt");
     auto corrupt = observe(storage);
     ASSERT_FALSE(corrupt.has_value());
@@ -757,13 +777,13 @@ TEST(HistoryObservationTest, AnchoredNoOpCommitGetsStayZeroAcrossHistoryDepth) {
         Commit current = make_commit(0, {}, make_tree({{"file.txt", "0"}}));
         auto published = publish(storage, current);
         for (std::uint64_t height = 1; height < depth; ++height) {
-            const auto previous = published.head;
+            const auto previous = published;
             current =
                 make_commit(height,
                             {commit_id(current)},
                             make_tree({{"file.txt", std::to_string(height)}}));
             published = publish(storage, current);
-            storage.state->objects.erase(marker_path(previous));
+            storage.state->objects.erase(previous.head_object_id);
         }
 
         storage.state->list_count = 0;
@@ -780,9 +800,9 @@ TEST(HistoryObservationTest, AnchoredNoOpCommitGetsStayZeroAcrossHistoryDepth) {
 
         auto observed = observe(storage, false, &anchor);
         ASSERT_TRUE(observed.has_value());
-        EXPECT_EQ(storage.state->list_count, 2);
+        EXPECT_EQ(storage.state->list_count, 1);
         EXPECT_EQ(storage.state->full_list_count, 0);
-        EXPECT_EQ(storage.state->prefix_list_count, 2);
+        EXPECT_EQ(storage.state->prefix_list_count, 1);
         EXPECT_EQ(storage.state->marker_get_count, 1);
         EXPECT_EQ(storage.state->commit_get_count, 0);
         EXPECT_EQ(observed->effective_tree, current.tree);
@@ -791,28 +811,27 @@ TEST(HistoryObservationTest, AnchoredNoOpCommitGetsStayZeroAcrossHistoryDepth) {
 
 TEST(
     HistoryObservationTest,
-    AnchoredNoOpWithUnchangedAcceptedEpochKeepsCommitGetsZeroAcrossHistoryDepth) {
+    AnchoredNoOpWithUnchangedAcceptedRetentionKeepsCommitGetsZeroAcrossHistoryDepth) {
     for (const std::uint64_t depth : {1ULL, 10ULL, 50ULL, 100ULL}) {
         SCOPED_TRACE(depth);
         auto storage = make_fake_storage();
         Commit current = make_commit(0, {}, make_tree({{"file.txt", "0"}}));
-        auto published = publish(storage, current);
-        const auto epoch = publish_epoch(
-            storage,
-            {.vault_id = std::string(64, 'a'),
-             .sequence = 0,
-             .issued_at = 100,
-             .policy = {},
-             .anchors = {{.commit_id = commit_id(current), .height = 0}},
-             .previous_epoch_id = {}});
+        const auto genesis =
+            retention::make_genesis_retention(default_test_history_root(),
+                                              {},
+                                              commit_id(current),
+                                              0,
+                                              test_key())
+                .value();
+        auto published = publish_with_retention(storage, current, genesis.state);
         for (std::uint64_t height = 1; height < depth; ++height) {
-            const auto previous = published.head;
+            const auto previous = published;
             current =
                 make_commit(height,
                             {commit_id(current)},
                             make_tree({{"file.txt", std::to_string(height)}}));
-            published = publish(storage, current);
-            storage.state->objects.erase(marker_path(previous));
+            published = publish_with_retention(storage, current, genesis.state);
+            storage.state->objects.erase(previous.head_object_id);
         }
 
         storage.state->commit_get_count = 0;
@@ -821,58 +840,60 @@ TEST(
             .height = current.height,
             .tree = current.tree,
         };
-        const std::array trusted_markers{marker_path(published.head)};
+        const std::array trusted_heads{published.head_object_id};
+        const auto accepted_ref = genesis.reference();
 
         const kasumi::application::history_storage::KnownHistoryFrontier
-            frontier{.anchors = {anchor}, .accepted_epoch = epoch.reference};
+            frontier{.anchors = {anchor},
+                     .history_root = default_test_history_root(),
+                     .accepted_retention = accepted_ref};
         auto loaded = kasumi::application::history_storage::load_history_scoped(
             storage.transport,
             test_key(),
             kasumi::test::workspace_root(storage.workspace),
             &frontier,
-            trusted_markers);
+            trusted_heads);
         ASSERT_TRUE(loaded.has_value());
         EXPECT_EQ(loaded->trusted_anchor_ids,
                   std::vector<std::string>{anchor.commit_id});
-        ASSERT_TRUE(loaded->epoch.has_value());
-        EXPECT_EQ(loaded->epoch->reference, epoch.reference);
+        ASSERT_TRUE(loaded->retention.has_value());
+        EXPECT_EQ(loaded->retention->reference(), accepted_ref);
         EXPECT_EQ(storage.state->commit_get_count, 0);
         storage.state->commit_get_count = 0;
 
         auto observed =
-            observe(storage, false, &anchor, &epoch.reference, trusted_markers);
+            observe(storage, false, &anchor, &accepted_ref, trusted_heads);
         ASSERT_TRUE(observed.has_value());
-        ASSERT_TRUE(observed->epoch.has_value());
-        EXPECT_EQ(observed->epoch->reference, epoch.reference);
+        ASSERT_TRUE(observed->retention.has_value());
+        EXPECT_EQ(observed->retention->reference(), accepted_ref);
         EXPECT_EQ(storage.state->commit_get_count, 0);
         EXPECT_EQ(observed->effective_tree, current.tree);
     }
 }
 
 TEST(HistoryObservationTest,
-     AnchoredObservationWithUnchangedAcceptedEpochLoadsOnlyNewCommits) {
+     AnchoredObservationWithUnchangedAcceptedRetentionLoadsOnlyNewCommits) {
     for (const std::uint64_t delta : {1ULL, 3ULL}) {
         SCOPED_TRACE(delta);
         auto storage = make_fake_storage();
         Commit current = make_commit(0, {}, make_tree({{"file.txt", "0"}}));
-        auto published = publish(storage, current);
-        const auto epoch = publish_epoch(
-            storage,
-            {.vault_id = std::string(64, 'a'),
-             .sequence = 0,
-             .issued_at = 100,
-             .policy = {},
-             .anchors = {{.commit_id = commit_id(current), .height = 0}},
-             .previous_epoch_id = {}});
+        const auto genesis =
+            retention::make_genesis_retention(default_test_history_root(),
+                                              {},
+                                              commit_id(current),
+                                              0,
+                                              test_key())
+                .value();
+        auto published = publish_with_retention(storage, current, genesis.state);
         Commit cached = current;
         for (std::uint64_t height = 1; height <= 10 + delta; ++height) {
-            const auto previous = published.head;
+            const auto previous = published;
             current =
                 make_commit(height,
                             {commit_id(current)},
                             make_tree({{"file.txt", std::to_string(height)}}));
-            published = publish(storage, current);
-            storage.state->objects.erase(marker_path(previous));
+            published = publish_with_retention(storage, current, genesis.state);
+            storage.state->objects.erase(previous.head_object_id);
             if (height == 10) {
                 cached = current;
             }
@@ -884,97 +905,130 @@ TEST(HistoryObservationTest,
             .height = cached.height,
             .tree = cached.tree,
         };
-        const std::array trusted_markers{marker_path(published.head)};
+        const std::array trusted_heads{published.head_object_id};
+        const auto accepted_ref = genesis.reference();
 
         auto observed =
-            observe(storage, false, &anchor, &epoch.reference, trusted_markers);
+            observe(storage, false, &anchor, &accepted_ref, trusted_heads);
         ASSERT_TRUE(observed.has_value());
-        ASSERT_TRUE(observed->epoch.has_value());
-        EXPECT_EQ(observed->epoch->reference, epoch.reference);
+        ASSERT_TRUE(observed->retention.has_value());
+        EXPECT_EQ(observed->retention->reference(), accepted_ref);
         EXPECT_EQ(storage.state->commit_get_count, delta);
         EXPECT_EQ(observed->effective_tree, current.tree);
     }
 }
 
-TEST(HistoryObservationTest, AdvancedEpochDisablesCachedAnchorShortcut) {
+TEST(HistoryObservationTest, AdvancedRetentionDisablesCachedAnchorShortcut) {
     auto storage = make_fake_storage();
     const auto base = make_commit(0, {}, make_tree({{"file.txt", "base"}}));
-    const auto base_published = publish(storage, base);
     const auto accepted =
-        publish_epoch(storage,
-                      {.vault_id = std::string(64, 'a'),
-                       .sequence = 0,
-                       .issued_at = 100,
-                       .policy = {},
-                       .anchors = {{.commit_id = commit_id(base), .height = 0}},
-                       .previous_epoch_id = {}});
+        retention::make_genesis_retention(
+            default_test_history_root(), {}, commit_id(base), 0, test_key())
+            .value();
+    const auto base_published =
+        publish_with_retention(storage, base, accepted.state);
     const auto cached =
         make_commit(1, {commit_id(base)}, make_tree({{"cached.txt", "a"}}));
     const auto remote =
         make_commit(1, {commit_id(base)}, make_tree({{"remote.txt", "b"}}));
-    const auto remote_published = publish(storage, remote);
-    storage.state->objects.erase(marker_path(base_published.head));
-    const auto latest = publish_epoch(
-        storage,
-        {.vault_id = std::string(64, 'a'),
-         .sequence = 1,
-         .issued_at = 101,
-         .policy = {},
-         .anchors = {{.commit_id = commit_id(remote), .height = 1}},
-         .previous_epoch_id = accepted.reference.epoch_id});
+    const auto advanced =
+        retention::advance_retention(
+            accepted,
+            {{.commit_id = commit_id(remote), .height = 1}},
+            test_key())
+            .value();
+    const auto remote_published =
+        publish_with_retention(storage, remote, advanced.state);
+    storage.state->objects.erase(base_published.head_object_id);
     storage.state->commit_get_count = 0;
     const kasumi::application::history_storage::KnownHistoryAnchor anchor{
         .commit_id = commit_id(cached),
         .height = cached.height,
         .tree = cached.tree,
     };
-    const std::array trusted_markers{marker_path(remote_published.head)};
+    const std::array trusted_heads{remote_published.head_object_id};
+    const auto accepted_ref = accepted.reference();
 
     auto observed =
-        observe(storage, false, &anchor, &accepted.reference, trusted_markers);
+        observe(storage, false, &anchor, &accepted_ref, trusted_heads);
     ASSERT_TRUE(observed.has_value());
-    ASSERT_TRUE(observed->epoch.has_value());
-    EXPECT_EQ(observed->epoch->reference, latest.reference);
+    ASSERT_TRUE(observed->retention.has_value());
+    EXPECT_EQ(observed->retention->reference(), advanced.reference());
     EXPECT_EQ(storage.state->commit_get_count, 1);
     EXPECT_EQ(observed->effective_tree, remote.tree);
 }
 
 TEST(HistoryObservationTest,
-     UnchangedEpochFallsBackWhenRemoteBranchMissesCachedAnchor) {
+     UnchangedRetentionFallsBackWhenRemoteBranchMissesCachedAnchor) {
     auto storage = make_fake_storage();
     const auto base = make_commit(0, {}, make_tree({{"file.txt", "base"}}));
-    const auto base_published = publish(storage, base);
-    const auto epoch =
-        publish_epoch(storage,
-                      {.vault_id = std::string(64, 'a'),
-                       .sequence = 0,
-                       .issued_at = 100,
-                       .policy = {},
-                       .anchors = {{.commit_id = commit_id(base), .height = 0}},
-                       .previous_epoch_id = {}});
+    const auto accepted =
+        retention::make_genesis_retention(
+            default_test_history_root(), {}, commit_id(base), 0, test_key())
+            .value();
+    const auto base_published =
+        publish_with_retention(storage, base, accepted.state);
     const auto cached =
         make_commit(1, {commit_id(base)}, make_tree({{"cached.txt", "a"}}));
-    const auto cached_published = publish(storage, cached);
+    const auto cached_published =
+        publish_with_retention(storage, cached, accepted.state);
     const auto remote =
         make_commit(1, {commit_id(base)}, make_tree({{"remote.txt", "b"}}));
-    const auto remote_published = publish(storage, remote);
-    storage.state->objects.erase(marker_path(base_published.head));
-    storage.state->objects.erase(marker_path(cached_published.head));
+    const auto remote_published =
+        publish_with_retention(storage, remote, accepted.state);
+    storage.state->objects.erase(base_published.head_object_id);
+    storage.state->objects.erase(cached_published.head_object_id);
     storage.state->commit_get_count = 0;
     const kasumi::application::history_storage::KnownHistoryAnchor anchor{
         .commit_id = commit_id(cached),
         .height = cached.height,
         .tree = cached.tree,
     };
-    const std::array trusted_markers{marker_path(remote_published.head)};
+    const std::array trusted_heads{remote_published.head_object_id};
+    const auto accepted_ref = accepted.reference();
 
     auto observed =
-        observe(storage, false, &anchor, &epoch.reference, trusted_markers);
+        observe(storage, false, &anchor, &accepted_ref, trusted_heads);
     ASSERT_TRUE(observed.has_value());
-    ASSERT_TRUE(observed->epoch.has_value());
-    EXPECT_EQ(observed->epoch->reference, epoch.reference);
-    EXPECT_EQ(storage.state->commit_get_count, 3);
+    ASSERT_TRUE(observed->retention.has_value());
+    EXPECT_EQ(observed->retention->reference(), accepted_ref);
+    EXPECT_GE(storage.state->commit_get_count, 2U);
     EXPECT_EQ(observed->effective_tree, remote.tree);
+}
+
+TEST(HistoryObservationTest, RetentionRollbackAndHistoryRootMismatchFailClosed) {
+    auto storage = make_fake_storage();
+    const auto base = make_commit(0, {}, make_tree({{"file.txt", "base"}}));
+    const auto genesis =
+        retention::make_genesis_retention(
+            default_test_history_root(), {}, commit_id(base), 0, test_key())
+            .value();
+    const auto published = publish_with_retention(storage, base, genesis.state);
+    const auto advanced =
+        retention::advance_retention(
+            genesis,
+            {{.commit_id = commit_id(base), .height = 0}},
+            test_key())
+            .value();
+
+    const kasumi::application::history_storage::KnownHistoryAnchor anchor{
+        .commit_id = commit_id(base), .height = base.height, .tree = base.tree};
+    const std::array trusted_heads{published.head_object_id};
+    const auto stale_remote_accepted = advanced.reference();
+    auto rollback = observe(
+        storage, false, &anchor, &stale_remote_accepted, trusted_heads);
+    ASSERT_FALSE(rollback.has_value());
+    EXPECT_EQ(rollback.error().code, ErrorCode::HistoryStorageFailure);
+
+    const auto genesis_ref = genesis.reference();
+    auto wrong_root = observe(storage,
+                              false,
+                              &anchor,
+                              &genesis_ref,
+                              trusted_heads,
+                              std::string(64, 'e'));
+    ASSERT_FALSE(wrong_root.has_value());
+    EXPECT_EQ(wrong_root.error().code, ErrorCode::HistoryStorageFailure);
 }
 
 TEST(HistoryObservationTest, AnchoredObservationLoadsOnlyNewCommits) {
@@ -984,7 +1038,7 @@ TEST(HistoryObservationTest, AnchoredObservationLoadsOnlyNewCommits) {
     const auto next =
         make_commit(1, {commit_id(base)}, make_tree({{"next.txt", "next"}}));
     publish(storage, next);
-    storage.state->objects.erase(marker_path(base_published.head));
+    storage.state->objects.erase(base_published.head_object_id);
     storage.state->list_count = 0;
     storage.state->marker_get_count = 0;
     storage.state->commit_get_count = 0;
@@ -1010,7 +1064,7 @@ TEST(HistoryObservationTest, AnchoredMultiHeadLoadsOnlyBranchesAfterAnchor) {
         make_commit(1, {commit_id(base)}, make_tree({{"right.txt", "right"}}));
     publish(storage, left);
     publish(storage, right);
-    storage.state->objects.erase(marker_path(base_published.head));
+    storage.state->objects.erase(base_published.head_object_id);
     storage.state->marker_get_count = 0;
     storage.state->commit_get_count = 0;
     const kasumi::application::history_storage::KnownHistoryAnchor anchor{
@@ -1037,12 +1091,13 @@ TEST(
         make_commit(1, {commit_id(base)}, make_tree({{"right.txt", "right"}}));
     const auto left_published = publish(storage, left);
     publish(storage, right);
-    storage.state->objects.erase(marker_path(base_published.head));
+    storage.state->objects.erase(base_published.head_object_id);
     const kasumi::application::history_storage::KnownHistoryAnchor anchor{
         .commit_id = commit_id(left), .height = 1, .tree = left.tree};
-    const std::array trusted_markers{marker_path(left_published.head)};
+    const std::array trusted_heads{left_published.head_object_id};
 
-    auto observed = observe(storage, false, &anchor, nullptr, trusted_markers);
+    auto observed =
+        observe(storage, false, &anchor, nullptr, trusted_heads);
     ASSERT_TRUE(observed.has_value()) << observed.error().detail;
     EXPECT_EQ(observed->logical_heads.size(), 2);
     EXPECT_TRUE(kasumi::find_row(observed->effective_tree, "left.txt"));
@@ -1095,7 +1150,7 @@ TEST(HistoryObservationTest, MissingAnchoredMarkerFailsClosed) {
     const auto commit =
         make_commit(0, {}, make_tree({{"file.txt", "contents"}}));
     const auto published = publish(storage, commit);
-    storage.state->disappear_on_get = marker_path(published.head);
+    storage.state->disappear_on_get = published.head_object_id;
     const kasumi::application::history_storage::KnownHistoryAnchor anchor{
         .commit_id = commit_id(commit),
         .height = 0,

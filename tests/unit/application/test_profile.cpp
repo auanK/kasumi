@@ -4447,8 +4447,9 @@ TEST(ApplicationProfileTest,
     EXPECT_EQ(auth_conn->vault_state,
               kasumi::application::RemoteVaultState::AuthenticatedVault);
     EXPECT_GE(auth_conn->head_count, 1U);
-    EXPECT_EQ(auth_conn->epoch_sequence, 0U);
-    EXPECT_EQ(auth_conn->epoch_id.size(), 64U);
+    EXPECT_EQ(auth_conn->history_root.size(), 64U);
+    EXPECT_EQ(auth_conn->retention_sequence, std::optional<std::uint64_t>{0U});
+    EXPECT_EQ(auth_conn->retention_id.size(), 64U);
 
     // Memory profile authenticates with matching MasterKeyBytes and rejects
     // wrong key.

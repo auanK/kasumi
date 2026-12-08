@@ -5,6 +5,7 @@
 #include "core/hasher.hpp"
 #include "core/history.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
 #include "history_detail.hpp"
 #include "state_storage/database.hpp"
 
@@ -34,18 +35,19 @@ make_observation_hints(state_storage::StoredState state,
             .tree = std::move(state.tree),
             .storage = std::move(state.storage_manifest),
             .created_at = anchor_created_at});
-        if (!state.epoch_id.empty()) {
-            hints.frontier->accepted_epoch = history_storage::epoch::Reference{
-                .sequence = state.epoch_sequence,
-                .epoch_id = std::move(state.epoch_id)};
+        hints.frontier->history_root = std::move(state.history_root);
+        if (!state.retention_id.empty()) {
+            hints.frontier->accepted_retention =
+                history_storage::retention::RetentionReference{
+                    .sequence = state.retention_sequence,
+                    .retention_id = std::move(state.retention_id)};
         }
     }
-    const history_storage::HeadReference reference{
-        .commit_id = std::move(state.commit_id),
-        .ciphertext_id = std::move(state.ciphertext_id)};
-    if (!reference.ciphertext_id.empty() && history_storage::valid(reference)) {
-        hints.trusted_marker_identifiers.push_back(
-            history_storage::marker_object(layout, reference));
+    if (!state.head_object_id.empty() &&
+        history_storage::parse_head_object(layout, state.head_object_id)
+            .has_value()) {
+        hints.trusted_head_identifiers.push_back(
+            std::move(state.head_object_id));
     }
     return hints;
 }
@@ -53,10 +55,6 @@ make_observation_hints(state_storage::StoredState state,
 namespace {
 
 constexpr std::size_t maximum_audited_content_object_count = 1'000'000;
-
-bool valid_content_identifier(std::string_view identifier) noexcept {
-    return kasumi::history::valid_commit_id(identifier);
-}
 
 Error storage_error(const kasumi::application::history_storage::Error& source) {
     const auto code = [&] {
@@ -89,12 +87,14 @@ Error invalid_input(std::string detail) {
     return Error{.code = ErrorCode::InvalidInput, .detail = std::move(detail)};
 }
 
-bool collect_content_identifiers_into(std::span<const std::string> identifiers,
-                                      std::size_t maximum_count,
-                                      std::unordered_set<std::string>& result) {
+bool collect_content_identifiers_into(
+    const history_storage::RemoteLayout& layout,
+    std::span<const std::string> identifiers,
+    std::size_t maximum_count,
+    std::unordered_set<std::string>& result) {
     result.reserve(std::min(identifiers.size(), maximum_count));
     for (const auto& identifier : identifiers) {
-        if (!valid_content_identifier(identifier)) {
+        if (!history_storage::is_content_object(layout, identifier)) {
             continue;
         }
         if (result.size() >= maximum_count && !result.contains(identifier)) {
@@ -199,8 +199,8 @@ void append_prefixed_identifiers(std::vector<std::string>& out,
 std::expected<std::vector<std::string>, Error>
 list_history_prefixes(transport::Transport& storage,
                       const history_storage::RemoteLayout& layout) {
-    const std::array<std::string_view, 3> prefixes{
-        layout.heads_prefix, layout.commits_prefix, layout.epochs_prefix};
+    const std::array<std::string_view, 2> prefixes{
+        layout.heads_prefix, layout.commits_prefix};
     transport::ControlReadBatchRequest batch_req;
     batch_req.list_prefixes.reserve(prefixes.size());
     for (const auto prefix : prefixes) {
@@ -261,10 +261,12 @@ list_history_prefixes(transport::Transport& storage,
 namespace detail {
 
 std::expected<std::unordered_set<std::string>, Error>
-collect_content_identifiers(std::span<const std::string> identifiers,
+collect_content_identifiers(const history_storage::RemoteLayout& layout,
+                            std::span<const std::string> identifiers,
                             std::size_t maximum_count) {
     std::unordered_set<std::string> result;
-    if (!collect_content_identifiers_into(identifiers, maximum_count, result)) {
+    if (!collect_content_identifiers_into(
+            layout, identifiers, maximum_count, result)) {
         return std::unexpected(Error{
             .code = ErrorCode::LimitExceeded,
             .detail = "too many content identifiers",
@@ -280,7 +282,7 @@ ObserveResult observe(transport::Transport& storage,
                       const std::filesystem::path& workspace_root,
                       bool audit_content_objects_requested,
                       const history_storage::KnownHistoryFrontier* frontier,
-                      std::span<const std::string> trusted_marker_identifiers,
+                      std::span<const std::string> trusted_head_identifiers,
                       bool complete_history,
                       bool full_physical_inventory,
                       history_storage::CommitCache* commit_cache) {
@@ -293,6 +295,8 @@ ObserveResult observe(transport::Transport& storage,
             !workspace) {
             return std::unexpected(workspace.error());
         }
+
+        const auto layout = history_storage::derive_remote_layout(key);
 
         std::optional<std::vector<std::string>> remote_inventory;
         if (audit_content_objects_requested ||
@@ -312,8 +316,7 @@ ObserveResult observe(transport::Transport& storage,
                 remote_inventory = std::move(*listing);
             }
         } else if (complete_history) {
-            auto listing = list_history_prefixes(
-                storage, history_storage::derive_remote_layout(key));
+            auto listing = list_history_prefixes(storage, layout);
             if (!listing) {
                 return std::unexpected(listing.error());
             }
@@ -339,7 +342,7 @@ ObserveResult observe(transport::Transport& storage,
                                 key,
                                 workspace_root,
                                 frontier,
-                                trusted_marker_identifiers,
+                                trusted_head_identifiers,
                                 commit_cache);
         if (!loaded) {
             return std::unexpected(storage_error(loaded.error()));
@@ -348,6 +351,7 @@ ObserveResult observe(transport::Transport& storage,
         std::unordered_set<std::string> referenced_content_identifiers;
         if (audit_content_objects_requested) {
             if (!collect_content_identifiers_into(
+                    layout,
                     *remote_inventory,
                     maximum_audited_content_object_count,
                     remote_content_identifiers)) {
@@ -370,6 +374,7 @@ ObserveResult observe(transport::Transport& storage,
         }
         if (audit_content_objects_requested) {
             std::vector<std::string> phys_ids;
+            std::vector<crypto::pack::AnchorChunkDescriptor> anchor_descriptors;
             for (const auto& loaded_commit : loaded->commits) {
                 for (const auto& row : loaded_commit.commit.tree.rows) {
                     if (row.is_directory) {
@@ -378,20 +383,47 @@ ObserveResult observe(transport::Transport& storage,
                     phys_ids.clear();
                     if (const auto* packed = kasumi::history::find_packed_blob(
                             loaded_commit.commit.storage, row.hash)) {
-                        phys_ids.push_back(
-                            crypto::pack_identifier(key, packed->pack_hash));
+                        phys_ids.push_back(history_storage::content_object(
+                            layout,
+                            crypto::pack_identifier(key, packed->pack_hash)));
                     } else if (const auto* chunked =
                                    kasumi::history::find_chunked_file(
                                        loaded_commit.commit.storage,
                                        row.hash)) {
-                        phys_ids.reserve(chunked->chunks.size());
+                        anchor_descriptors.clear();
+                        anchor_descriptors.reserve(chunked->chunks.size());
                         for (const auto& chunk : chunked->chunks) {
-                            phys_ids.push_back(
-                                crypto::content_identifier(key, chunk.hash));
+                            anchor_descriptors.push_back(
+                                crypto::pack::AnchorChunkDescriptor{
+                                    .hash = chunk.hash, .size = chunk.size});
+                        }
+                        const auto anchor_idx =
+                            crypto::pack::select_anchor_chunk_index(
+                                anchor_descriptors);
+                        if (!anchor_idx ||
+                            *anchor_idx >= chunked->chunks.size()) {
+                            return std::unexpected(Error{
+                                .code = ErrorCode::HistoryStorageFailure,
+                                .detail = "chunked file entry cannot select a "
+                                          "valid K2 anchor chunk",
+                            });
+                        }
+                        phys_ids.reserve(chunked->chunks.size());
+                        phys_ids.push_back(history_storage::content_object(
+                            layout, crypto::anchor_identifier(key, row.hash)));
+                        for (std::size_t idx = 0; idx < chunked->chunks.size();
+                             ++idx) {
+                            if (idx == *anchor_idx) {
+                                continue;
+                            }
+                            phys_ids.push_back(history_storage::content_object(
+                                layout,
+                                crypto::content_identifier(
+                                    key, chunked->chunks[idx].hash)));
                         }
                     } else {
-                        phys_ids.push_back(
-                            crypto::content_identifier(key, row.hash));
+                        phys_ids.push_back(history_storage::content_object(
+                            layout, crypto::content_identifier(key, row.hash)));
                     }
                     bool all_present = true;
                     for (const auto& identifier : phys_ids) {
@@ -461,7 +493,9 @@ ObserveResult observe(transport::Transport& storage,
         result.ancestral_marked_heads = std::move(*ancestors);
         result.history_present = true;
         result.has_conflicts = resolved->has_conflicts;
-        result.epoch = std::move(loaded->epoch);
+        result.retention = std::move(loaded->retention);
+        result.verified_heads = std::move(loaded->verified_heads);
+        result.history_root = std::move(loaded->history_root);
         return result;
     } catch (const std::bad_alloc&) {
         return std::unexpected(Error{.code = ErrorCode::LimitExceeded,

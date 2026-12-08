@@ -1,7 +1,7 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -59,10 +59,10 @@ TEST(SyncCoordinatorTest, RenameReusesContentReferencedByRemoteHistory) {
     previous->path = "original.txt";
     kasumi::finalize_snapshot(input.storage.tree);
     input.base_tree = input.storage.tree;
-    add_reachable_head(input);
 
     auto base = open_initialized_storage(storage_path);
     ASSERT_TRUE(base.has_value());
+    seed_reachable_head(*base, key, profile, input);
     const auto content_hash = kasumi::hasher::hash_string("same-content");
     const auto remote_source =
         kasumi::test::workspace_path(workspace, "remote-source.txt");
@@ -83,10 +83,10 @@ TEST(SyncCoordinatorTest, RenameReusesContentReferencedByRemoteHistory) {
     ASSERT_TRUE(executed.has_value()) << executed.error().detail;
     EXPECT_EQ(std::ranges::count(state.events, "content PUT"), 0);
     EXPECT_EQ(state.put_count, 2U);
-    EXPECT_EQ(
-        kasumi::transport::presence(
-            storage, kasumi::crypto::content_identifier(key, content_hash)),
-        kasumi::transport::Presence::Present);
+    EXPECT_EQ(kasumi::transport::presence(
+                  storage,
+                  remote_content_id(key, kasumi::hash_hex(content_hash))),
+              kasumi::transport::Presence::Present);
 }
 
 TEST(SyncCoordinatorTest, DuplicateRepairUploadsTransferContentOnce) {
@@ -123,10 +123,10 @@ TEST(SyncCoordinatorTest, DuplicateRepairUploadsTransferContentOnce) {
     EXPECT_EQ(std::ranges::count(state.events, "content PUT"), 1);
     EXPECT_EQ(state.put_count, 1U);
     const auto content_hash = kasumi::hasher::hash_string("duplicate");
-    EXPECT_EQ(
-        kasumi::transport::presence(
-            storage, kasumi::crypto::content_identifier(key, content_hash)),
-        kasumi::transport::Presence::Present);
+    EXPECT_EQ(kasumi::transport::presence(
+                  storage,
+                  remote_content_id(key, kasumi::hash_hex(content_hash))),
+              kasumi::transport::Presence::Present);
 }
 
 TEST(SyncCoordinatorTest, DuplicateDownloadsFetchContentOnce) {
@@ -579,7 +579,6 @@ TEST(SyncCoordinatorTest, AffectedParentMetadataIsRestoredAfterDownload) {
                                  .is_directory = false}}};
     kasumi::finalize_snapshot(input.storage.tree);
     input.storage.object_identifiers.insert(kasumi::hash_hex(hash));
-    add_reachable_head(input);
 
     const auto source = kasumi::test::workspace_path(workspace, "alpha.txt");
     kasumi::test::write_text(source, "alpha");
@@ -587,9 +586,10 @@ TEST(SyncCoordinatorTest, AffectedParentMetadataIsRestoredAfterDownload) {
     ASSERT_TRUE(storage.has_value());
     ASSERT_TRUE(kasumi::transport::initialize(*storage));
     add_storage_object(*storage, source, hash);
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+    seed_reachable_head(*storage, key, profile, input);
     const auto result = kasumi::reconciliation::reconcile(input);
     ASSERT_TRUE(result.has_value()) << result.error().detail;
-    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
     const auto executed =
         execute_at(profile, local, storage_path, *storage, key, input, *result);
     ASSERT_TRUE(executed.has_value()) << executed.error().detail;
@@ -721,17 +721,12 @@ TEST(SyncCoordinatorTest, LocalOnlyDatabaseFailureRollsBackAppliedDownload) {
             std::filesystem::file_time_type::clock::now() -
             std::chrono::hours{1});
     input.local_tree.rows.front().mtime = canonical_mtime(directory_mtime);
-    input.storage.history_present = true;
-    input.storage.logical_heads = {std::string(64, 'a')};
     input.storage.tree = input.local_tree;
     input.storage.tree.rows.push_back(
         dir_row("remote-dir", canonical_mtime(directory_mtime)));
     kasumi::finalize_snapshot(input.storage.tree);
     input.base_tree = input.local_tree;
-    input.storage.reachable_commits = {kasumi::history::LoadedCommit{
-        .id = std::string(64, 'a'),
-        .commit = kasumi::history::Commit{
-            .height = 0, .parents = {}, .tree = input.storage.tree}}};
+    add_reachable_head(input, std::string(64, 'a'));
     const auto result = kasumi::reconciliation::reconcile(input);
     ASSERT_TRUE(result.has_value()) << result.error().detail;
     ASSERT_FALSE(result->requires_publication);
@@ -749,7 +744,7 @@ TEST(SyncCoordinatorTest, LocalOnlyDatabaseFailureRollsBackAppliedDownload) {
                        {},
                        nullptr,
                        false,
-                       coord::EpochAdvancementPolicy::ExclusivePublisher);
+                       coord::RetentionAdvancementPolicy::ExclusivePublisher);
     ASSERT_FALSE(executed.has_value());
     EXPECT_EQ(executed.error().code, CoordErrorCode::DatabaseFailure)
         << executed.error().detail;
@@ -758,10 +753,13 @@ TEST(SyncCoordinatorTest, LocalOnlyDatabaseFailureRollsBackAppliedDownload) {
     EXPECT_TRUE(std::filesystem::is_empty(profile / ".transactions"));
     const auto listing = kasumi::transport::list(*storage);
     ASSERT_TRUE(listing.has_value());
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     EXPECT_EQ(std::ranges::count_if(*listing,
-                                    [](const auto& id) {
-                                        return id.find('/') !=
-                                               std::string_view::npos;
+                                    [&](const auto& id) {
+                                        return kasumi::application::
+                                            history_storage::is_history_object(
+                                                layout, id);
                                     }),
               0);
 }
@@ -838,13 +836,8 @@ TEST(SyncCoordinatorTest,
         auto input = empty_publication_input();
         input.local_tree = local_tree;
         input.base_tree = local_tree;
-        input.storage.history_present = true;
         input.storage.tree = remote_tree;
-        input.storage.logical_heads = {std::string(64, 'a')};
-        input.storage.reachable_commits = {kasumi::history::LoadedCommit{
-            .id = std::string(64, 'a'),
-            .commit = kasumi::history::Commit{
-                .height = 0, .parents = {}, .tree = remote_tree}}};
+        add_reachable_head(input, std::string(64, 'a'));
         const auto result = kasumi::reconciliation::reconcile(input);
         ASSERT_TRUE(result.has_value()) << result.error().detail;
         ASSERT_FALSE(result->requires_publication);
@@ -894,10 +887,14 @@ TEST(SyncCoordinatorTest,
         EXPECT_TRUE(std::filesystem::is_empty(profile / ".transactions"));
         const auto listing = kasumi::transport::list(*storage);
         ASSERT_TRUE(listing.has_value());
+        const auto layout =
+            kasumi::application::history_storage::derive_remote_layout(key);
         EXPECT_EQ(std::ranges::count_if(*listing,
-                                        [](const auto& id) {
-                                            return id.find('/') !=
-                                                   std::string_view::npos;
+                                        [&](const auto& id) {
+                                            return kasumi::application::
+                                                history_storage::
+                                                    is_history_object(layout,
+                                                                      id);
                                         }),
                   0);
     }

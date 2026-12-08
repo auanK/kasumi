@@ -152,29 +152,32 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteCommitReport,
                                                   commit,
                                                   variants)
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteEpochAnchorInfo,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteRetentionAnchorInfo,
                                                   commit_id,
                                                   height)
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteEpochInfo,
-                                                  vault_id,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteRetentionStepInfo,
                                                   sequence,
-                                                  epoch_id,
-                                                  issued_at,
+                                                  retention_id,
                                                   min_history_depth,
                                                   min_history_age_hours,
-                                                  anchors,
-                                                  previous_epoch_id,
-                                                  next_epoch_id)
+                                                  anchor_commitment)
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteEpochsReport, epochs)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteRetentionReport,
+                                                  history_root,
+                                                  sequence,
+                                                  retention_id,
+                                                  min_history_depth,
+                                                  min_history_age_hours,
+                                                  head_count,
+                                                  anchors,
+                                                  steps)
 
 NLOHMANN_JSON_SERIALIZE_ENUM(RemoteObjectCategory,
                              {{RemoteObjectCategory::Content, "content"},
                               {RemoteObjectCategory::CommitVariant,
                                "commit_variant"},
                               {RemoteObjectCategory::HeadMarker, "head_marker"},
-                              {RemoteObjectCategory::Epoch, "epoch"},
                               {RemoteObjectCategory::Writer, "writer"},
                               {RemoteObjectCategory::Barrier, "barrier"},
                               {RemoteObjectCategory::Protocol, "protocol"},
@@ -195,7 +198,6 @@ NLOHMANN_JSON_SERIALIZE_ENUM(
      {RemoteOrphanKind::RedundantVariant, "redundant_variant"},
      {RemoteOrphanKind::InvalidVariant, "invalid_variant"},
      {RemoteOrphanKind::Content, "content"},
-     {RemoteOrphanKind::ProtectedEpoch, "protected_epoch"},
      {RemoteOrphanKind::Unknown, "unknown"}})
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteOrphanInfo,

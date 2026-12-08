@@ -122,10 +122,16 @@ std::expected<void, Error> persist_recovered_publication(
     const std::filesystem::path& database_path,
     const transaction::Record& record,
     const history::LoadedCommit& commit,
-    const std::optional<history_storage::epoch::Reference>& accepted_epoch) {
-    const auto epoch_id =
-        accepted_epoch ? accepted_epoch->epoch_id : std::string{};
-    const auto epoch_sequence = accepted_epoch ? accepted_epoch->sequence : 0;
+    const std::optional<history_storage::retention::RetentionReference>&
+        accepted_retention,
+    std::string_view head_object_id) {
+    const auto retention_id =
+        accepted_retention ? accepted_retention->retention_id : std::string{};
+    const auto retention_sequence =
+        accepted_retention ? accepted_retention->sequence : 0;
+    const auto& resolved_head_object =
+        head_object_id.empty() ? std::string_view{record.head_object_id}
+                               : head_object_id;
     if (!state_storage::initialize(database_path)) {
         return std::unexpected(make_error(ErrorCode::DatabaseFailure,
                                           "failed to initialize state.db"));
@@ -135,13 +141,20 @@ std::expected<void, Error> persist_recovered_publication(
         return std::unexpected(
             make_error(ErrorCode::DatabaseFailure, current.error()));
     }
-    if (*current && !(*current)->epoch_id.empty() &&
-        (epoch_id.empty() || epoch_sequence < (*current)->epoch_sequence ||
-         (epoch_sequence == (*current)->epoch_sequence &&
-          epoch_id != (*current)->epoch_id))) {
+    if (*current && !(*current)->history_root.empty() &&
+        (*current)->history_root != commit.commit.history_root) {
         return std::unexpected(make_error(
             ErrorCode::RecoveryConflict,
-            "remote Epoch regressed relative to locally accepted Epoch"));
+            "remote history_root regressed relative to locally accepted state"));
+    }
+    if (*current && !(*current)->retention_id.empty() &&
+        (retention_id.empty() ||
+         retention_sequence < (*current)->retention_sequence ||
+         (retention_sequence == (*current)->retention_sequence &&
+          retention_id != (*current)->retention_id))) {
+        return std::unexpected(make_error(
+            ErrorCode::RecoveryConflict,
+            "remote retention regressed relative to locally accepted state"));
     }
     auto target_pending =
         resolve_pending_paths(commit.commit.tree, record.pending_paths);
@@ -151,9 +164,10 @@ std::expected<void, Error> persist_recovered_publication(
     if (*current && (*current)->commit_id == commit.id &&
         (*current)->height == commit.commit.height &&
         (*current)->tree == commit.commit.tree &&
+        (*current)->history_root == commit.commit.history_root &&
         same_pending_paths((*current)->pending_materializations,
                            record.pending_paths) &&
-        (epoch_id.empty() || (*current)->epoch_id == epoch_id)) {
+        (retention_id.empty() || (*current)->retention_id == retention_id)) {
         return {};
     }
     if (!matches_observed_base_state(*current, record)) {
@@ -163,15 +177,17 @@ std::expected<void, Error> persist_recovered_publication(
     }
     return save_state_checked(
         database_path,
-        state_storage::StoredState{.tree = commit.commit.tree,
-                                   .height = commit.commit.height,
-                                   .commit_id = commit.id,
-                                   .ciphertext_id = record.ciphertext_id,
-                                   .epoch_id = epoch_id,
-                                   .epoch_sequence = epoch_sequence,
-                                   .pending_materializations =
-                                       std::move(*target_pending),
-                                   .storage_manifest = commit.commit.storage},
+        state_storage::StoredState{
+            .tree = commit.commit.tree,
+            .height = commit.commit.height,
+            .commit_id = commit.id,
+            .ciphertext_id = record.ciphertext_id,
+            .history_root = commit.commit.history_root,
+            .head_object_id = std::string{resolved_head_object},
+            .retention_id = retention_id,
+            .retention_sequence = retention_sequence,
+            .pending_materializations = std::move(*target_pending),
+            .storage_manifest = commit.commit.storage},
         publication::make_accepted_commit_meta(commit.id, commit.commit));
 }
 
@@ -188,11 +204,12 @@ verify_recovered_publication(const std::filesystem::path& database_path,
     if (!current || !*current || (*current)->commit_id != commit.id ||
         (*current)->height != commit.commit.height ||
         (*current)->tree != commit.commit.tree ||
+        (*current)->history_root != commit.commit.history_root ||
         !same_pending_paths((*current)->pending_materializations,
                             record.pending_paths) ||
         (*current)->pending_materializations != *expected_pending ||
-        (!record.epoch_id.empty() && !(*current)->epoch_id.empty() &&
-         (*current)->epoch_id != record.epoch_id)) {
+        (!record.retention_id.empty() && !(*current)->retention_id.empty() &&
+         (*current)->retention_id != record.retention_id)) {
         return std::unexpected(committed_state_mismatch());
     }
     return {};

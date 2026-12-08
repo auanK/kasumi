@@ -25,7 +25,7 @@ namespace kasumi::application::observation::history {
 
 struct ObservationHints {
     std::optional<history_storage::KnownHistoryFrontier> frontier;
-    std::vector<std::string> trusted_marker_identifiers;
+    std::vector<std::string> trusted_head_identifiers;
 };
 
 ObservationHints
@@ -95,7 +95,7 @@ observe(transport::Transport& storage,
         const std::filesystem::path& workspace_root,
         bool audit_content_objects,
         const history_storage::KnownHistoryFrontier* frontier = nullptr,
-        std::span<const std::string> trusted_marker_identifiers = {},
+        std::span<const std::string> trusted_head_identifiers = {},
         bool complete_history = false,
         bool full_physical_inventory = true,
         history_storage::CommitCache* commit_cache = nullptr);

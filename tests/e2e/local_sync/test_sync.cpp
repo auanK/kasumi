@@ -1329,8 +1329,11 @@ TEST(H3LocalSyncTest, MissingAuthenticatedRemoteIgnoreFailsClosed) {
         kasumi::find_row(before->effective_tree, ".kasumiignore");
     ASSERT_NE(ignore_row, nullptr);
     const auto key = decode_key();
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     const auto ignore_id =
-        kasumi::crypto::content_identifier(key, ignore_row->hash);
+        kasumi::application::history_storage::content_object(
+            layout, kasumi::crypto::content_identifier(key, ignore_row->hash));
     auto storage = kasumi::transport::open_transport(
         kasumi::platform::path::to_utf8(std::get<1>(scenario)));
     ASSERT_TRUE(storage.has_value()) << storage.error().message;

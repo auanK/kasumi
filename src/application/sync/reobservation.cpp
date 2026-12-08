@@ -1,5 +1,6 @@
 #include "application/sync/reobservation.hpp"
 
+#include "history_storage/remote_layout.hpp"
 #include "application/observation/file_metadata.hpp"
 #include "application/observation/state.hpp"
 #include "application/progress.hpp"
@@ -11,6 +12,7 @@
 #include "crypto/content.hpp"
 #include "crypto/file_crypto.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
 #include "platform/metadata.hpp"
 #include "platform/path.hpp"
 #include "platform/workspace.hpp"
@@ -61,11 +63,11 @@ bool same_storage(const reconciliation::StorageState& left,
            normalized_ids(left.marked_head_identifiers) ==
                normalized_ids(right.marked_head_identifiers) &&
            left.history_present == right.history_present &&
-           left.epoch_vault_id == right.epoch_vault_id &&
-           left.epoch_id == right.epoch_id &&
-           left.epoch_sequence == right.epoch_sequence &&
-           left.epoch_policy == right.epoch_policy &&
-           left.epoch_anchors == right.epoch_anchors &&
+           left.history_root == right.history_root &&
+           left.retention_id == right.retention_id &&
+           left.retention_sequence == right.retention_sequence &&
+           left.retention_policy == right.retention_policy &&
+           left.retention_anchors == right.retention_anchors &&
            left.generation == right.generation &&
            left.history_has_conflicts == right.history_has_conflicts &&
            left.storage_manifest == right.storage_manifest &&
@@ -98,7 +100,9 @@ verify_existing_content(transport::Transport& storage,
             std::filesystem::remove(plaintext, ignored);
         }
     } temp_cleanup{encrypted, plaintext};
-    const auto identifier = crypto::content_identifier(key, hash);
+    const auto layout = history_storage::derive_remote_layout(key);
+    const auto identifier = history_storage::content_object(
+        layout, crypto::content_identifier(key, hash));
     auto downloaded = transport::get(storage, identifier, encrypted);
     if (!downloaded) {
         if (downloaded.error().code == transport::ErrorCode::ObjectNotFound) {
@@ -108,7 +112,8 @@ verify_existing_content(transport::Transport& storage,
             detail::make_error(ErrorCode::ObservationFailure,
                                transport::describe(downloaded.error())));
     }
-    if (!crypto::decrypt_file(encrypted, plaintext, key)) {
+    if (!crypto::decrypt_file(
+            encrypted, plaintext, key, crypto::FilePurpose::LooseFile)) {
         return false;
     }
     std::error_code error;
@@ -261,25 +266,48 @@ std::expected<void, Error> observe_content_availability(
         Hash hash{};
         std::vector<std::string> physical_ids;
     };
+    const auto layout = history_storage::derive_remote_layout(key);
     std::vector<LogicalProbe> logical_probes;
     logical_probes.reserve(hashes.size());
     std::vector<std::string> requested_physical;
     requested_physical.reserve(hashes.size());
+    std::vector<crypto::pack::AnchorChunkDescriptor> anchor_descriptors;
     for (const auto& hash : hashes) {
         LogicalProbe probe{.hash = hash, .physical_ids = {}};
         if (const auto* packed = history::find_packed_blob(
                 input.storage.storage_manifest, hash)) {
-            probe.physical_ids.push_back(
-                crypto::pack_identifier(key, packed->pack_hash));
+            probe.physical_ids.push_back(history_storage::content_object(
+                layout, crypto::pack_identifier(key, packed->pack_hash)));
         } else if (const auto* chunked = history::find_chunked_file(
                        input.storage.storage_manifest, hash)) {
-            probe.physical_ids.reserve(chunked->chunks.size());
+            anchor_descriptors.clear();
+            anchor_descriptors.reserve(chunked->chunks.size());
             for (const auto& chunk : chunked->chunks) {
-                probe.physical_ids.push_back(
-                    crypto::content_identifier(key, chunk.hash));
+                anchor_descriptors.push_back(crypto::pack::AnchorChunkDescriptor{
+                    .hash = chunk.hash, .size = chunk.size});
+            }
+            const auto anchor_idx =
+                crypto::pack::select_anchor_chunk_index(anchor_descriptors);
+            if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                return std::unexpected(detail::make_error(
+                    ErrorCode::ObservationFailure,
+                    "chunked file entry cannot select a valid K2 anchor"));
+            }
+            probe.physical_ids.reserve(chunked->chunks.size());
+            probe.physical_ids.push_back(history_storage::content_object(
+                layout, crypto::anchor_identifier(key, hash)));
+            for (std::size_t idx = 0; idx < chunked->chunks.size(); ++idx) {
+                if (idx == *anchor_idx) {
+                    continue;
+                }
+                probe.physical_ids.push_back(history_storage::content_object(
+                    layout,
+                    crypto::content_identifier(key,
+                                               chunked->chunks[idx].hash)));
             }
         } else {
-            probe.physical_ids.push_back(crypto::content_identifier(key, hash));
+            probe.physical_ids.push_back(history_storage::content_object(
+                layout, crypto::content_identifier(key, hash)));
         }
         for (const auto& phys : probe.physical_ids) {
             requested_physical.push_back(phys);

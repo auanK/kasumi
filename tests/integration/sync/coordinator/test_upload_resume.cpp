@@ -1,7 +1,7 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -166,9 +166,11 @@ TEST(SyncCoordinatorTest, NonGenesisUploadSubBatchResumesSafely) {
     EXPECT_EQ(*recovered, RecoveryResult::ResumableTransaction);
 
     const auto identifier = [&](std::size_t index) {
-        return kasumi::crypto::content_identifier(
-            key,
-            kasumi::hash_from_hex(plan->plan.operations[index].hash).value());
+        return kasumi::application::history_storage::content_object(
+            kasumi::application::history_storage::derive_remote_layout(key),
+            kasumi::crypto::content_identifier(
+                key, kasumi::hash_from_hex(plan->plan.operations[index].hash)
+                         .value()));
     };
     const auto missing = identifier(0);
     const auto corrupt = identifier(1);

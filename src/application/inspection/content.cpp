@@ -1,5 +1,6 @@
 #include "application/inspection/content.hpp"
 
+#include "history_storage/remote_layout.hpp"
 #include "application/concurrency.hpp"
 #include "application/inspection/destination.hpp"
 #include "application/inspection/error.hpp"
@@ -172,6 +173,7 @@ make_download_target(const NodeRow& row,
                      const history::StorageManifest& manifest,
                      std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                      std::optional<std::string> commit_id) {
+    const auto layout = history_storage::derive_remote_layout(key);
     RemoteDownloadTarget target{
         .file_hash = row.hash,
         .file_size = row.size,
@@ -181,13 +183,16 @@ make_download_target(const NodeRow& row,
     };
     if (const auto* packed = history::find_packed_blob(manifest, row.hash)) {
         target.pack_hash = packed->pack_hash;
-        target.content_id = crypto::pack_identifier(key, packed->pack_hash);
+        target.content_id = history_storage::content_object(
+            layout, crypto::pack_identifier(key, packed->pack_hash));
     } else if (const auto* chunked =
                    history::find_chunked_file(manifest, row.hash)) {
-        target.content_id = crypto::content_identifier(key, row.hash);
+        target.content_id = history_storage::content_object(
+            layout, crypto::anchor_identifier(key, row.hash));
         target.chunks = chunked->chunks;
     } else {
-        target.content_id = crypto::content_identifier(key, row.hash);
+        target.content_id = history_storage::content_object(
+            layout, crypto::content_identifier(key, row.hash));
     }
     return target;
 }
@@ -319,6 +324,20 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
                                 .content_id = target.content_id,
                                 .size = target.file_size};
     } else if (!target.chunks.empty()) {
+        const auto layout = history_storage::derive_remote_layout(key);
+        std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+        descriptors.reserve(target.chunks.size());
+        for (const auto& c : target.chunks) {
+            descriptors.push_back({.hash = c.hash, .size = c.size});
+        }
+        const auto anchor_idx =
+            crypto::pack::select_anchor_chunk_index(descriptors);
+        if (!anchor_idx || *anchor_idx >= target.chunks.size()) {
+            return fail(operation,
+                        InspectionErrorCode::RemoteContentInvalid,
+                        "cannot select K2 anchor chunk for remote download");
+        }
+
         const auto enc = workspace_root / "remote-chunk.enc";
         std::error_code rm_ec;
         std::filesystem::remove(plaintext, rm_ec);
@@ -331,7 +350,9 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
         std::vector<std::uint8_t> copy_buf(256U * 1024U);
         crypto::secure_memory::WipeGuard copy_buf_guard{copy_buf};
         std::uint64_t position = 0;
-        for (const auto& chunk : target.chunks) {
+        for (std::size_t chunk_index = 0; chunk_index < target.chunks.size();
+             ++chunk_index) {
+            const auto& chunk = target.chunks[chunk_index];
             if (platform::cancellation::requested()) {
                 static_cast<void>(
                     platform::private_storage::remove_private_file_if_owned(
@@ -373,7 +394,11 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
                 }
             }
             if (!cached_hit) {
-                const auto cid = crypto::content_identifier(key, chunk.hash);
+                const bool is_anchor = chunk_index == *anchor_idx;
+                const auto cid = history_storage::content_object(
+                    layout,
+                    is_anchor ? crypto::anchor_identifier(key, target.file_hash)
+                              : crypto::content_identifier(key, chunk.hash));
                 chunk_plain =
                     verified_chunks != nullptr
                         ? (workspace_root / ("chunk-" + chex + ".plain"))
@@ -391,13 +416,46 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
                         not_found
                             ? InspectionErrorCode::RemoteContentNotFound
                             : InspectionErrorCode::RemoteObservationFailure,
-                        not_found ? "remote file chunk not found"
-                                  : "failed to download remote chunk");
+                        not_found ? (is_anchor ? "remote file anchor not found"
+                                               : "remote file chunk not found")
+                                  : (is_anchor ? "failed to download remote "
+                                                 "anchor"
+                                               : "failed to download remote "
+                                                 "chunk"));
                 }
-                const bool decrypted =
-                    crypto::decrypt_file(enc, chunk_plain, key) &&
-                    crypto::content::verify_file(chunk_plain, chex, chunk.size);
-                std::filesystem::remove(enc, rm_ec);
+                bool decrypted = false;
+                if (is_anchor) {
+                    auto anchor = crypto::pack::load_verified_anchor(
+                        enc, key, target.file_hash);
+                    std::filesystem::remove(enc, rm_ec);
+                    if (anchor &&
+                        anchor->metadata.anchor_index == *anchor_idx &&
+                        anchor->metadata.file_size == target.file_size) {
+                        const auto payload =
+                            crypto::pack::anchor_payload(*anchor);
+                        if (payload && payload->size() == chunk.size) {
+                            const std::string_view bytes{
+                                reinterpret_cast<const char*>(payload->data()),
+                                payload->size()};
+                            if (platform::private_storage::write_atomically(
+                                    chunk_plain, bytes)) {
+                                decrypted =
+                                    crypto::content::verify_file(
+                                        chunk_plain, chex, chunk.size)
+                                        .has_value();
+                            }
+                        }
+                        crypto::pack::wipe_verified_anchor(*anchor);
+                    }
+                } else {
+                    decrypted =
+                        crypto::decrypt_file(
+                            enc, chunk_plain, key, crypto::FilePurpose::Chunk) &&
+                        crypto::content::verify_file(
+                            chunk_plain, chex, chunk.size)
+                            .has_value();
+                    std::filesystem::remove(enc, rm_ec);
+                }
                 if (!decrypted) {
                     std::filesystem::remove(chunk_plain, rm_ec);
                     static_cast<void>(
@@ -406,7 +464,9 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
                     return fail(
                         operation,
                         InspectionErrorCode::RemoteContentInvalid,
-                        "remote chunk failed cryptographic authentication");
+                        is_anchor
+                            ? "remote anchor failed cryptographic authentication"
+                            : "remote chunk failed cryptographic authentication");
                 }
                 if (verified_chunks != nullptr) {
                     constexpr std::size_t kMaxCachedChunks = 2U;
@@ -480,10 +540,11 @@ std::expected<RemoteFileReport, InspectionError> download_target_to_destination(
         if (progress) {
             begin_progress_phase(*progress, Activity::Verifying, 1);
         }
-        const bool verified = crypto::decrypt_file(encrypted, plaintext, key) &&
-                              crypto::content::verify_file(plaintext,
-                                                           target.logical_hash,
-                                                           target.file_size);
+        const bool verified =
+            crypto::decrypt_file(
+                encrypted, plaintext, key, crypto::FilePurpose::LooseFile) &&
+            crypto::content::verify_file(
+                plaintext, target.logical_hash, target.file_size);
         std::filesystem::remove(encrypted, rm_ec);
         if (!verified) {
             std::filesystem::remove(plaintext, rm_ec);
@@ -629,8 +690,7 @@ open_remote_download(InspectionInput input) {
             !kasumi::valid_logical_path(*req.logical_path)) {
             return invalid("remote path is invalid");
         }
-        if (req.head_commit_id || req.content_id || req.epoch_selector ||
-            req.dry_run) {
+        if (req.head_commit_id || req.content_id || req.dry_run) {
             return invalid(
                 "selector does not belong to requested download session");
         }
@@ -711,7 +771,7 @@ open_remote_download(InspectionInput input) {
             need_complete_history
                 ? nullptr
                 : (hints.frontier ? &*hints.frontier : nullptr),
-            hints.trusted_marker_identifiers,
+            hints.trusted_head_identifiers,
             need_complete_history,
             false,
             active_commit_cache.ptr);
@@ -904,7 +964,7 @@ fetch_remote_thumbnail_source(InspectionInput input,
                 context.workspace->root,
                 false,
                 nullptr,
-                context.hints.trusted_marker_identifiers,
+                context.hints.trusted_head_identifiers,
                 true,
                 false,
                 active_commit_cache.ptr);

@@ -29,9 +29,9 @@ struct PreparedCommit {
     std::string commit_id;
 };
 
-// Count of removed markers.
-struct PruneResult {
-    std::size_t removed_markers = 0;
+// Count of removed obsolete HEAD objects.
+struct PruneHeadsResult {
+    std::size_t removed_heads = 0;
 };
 
 // Types used by publication stages.
@@ -43,12 +43,13 @@ using history_storage::PublishHeadResult;
 using history_storage::PublishObjectResult;
 using ReachableResult =
     std::expected<std::optional<history::LoadedCommit>, Error>;
-using PruneMarkersResult = std::expected<PruneResult, Error>;
+using PruneHeadsExpected = std::expected<PruneHeadsResult, Error>;
 
 // Assembles and validates the next history commit.
 PrepareResult
 prepare_commit(Snapshot tree,
                bool history_present,
+               std::string history_root,
                std::uint64_t observed_height,
                std::span<const std::string> logical_heads,
                std::int64_t created_at,
@@ -107,11 +108,12 @@ using history_storage::inspect_head;
 using history_storage::list_remote_head_identifiers;
 using history_storage::verify_head;
 
-// Publishes the commit object and its marker.
+// Publishes the commit object and its sealed K2 HEAD object.
 PublishResult
 publish_commit(transport::Transport& storage,
                std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                const PreparedCommit& prepared,
+               const history_storage::retention::RetentionState& retention,
                const std::filesystem::path& workspace_root);
 
 // Finds and validates a reachable commit by identifier.
@@ -121,18 +123,14 @@ find_reachable_commit(transport::Transport& storage,
                       const std::filesystem::path& workspace_root,
                       std::string_view commit_id);
 
-// Prunes markers that now point to ancestors.
-PruneMarkersResult prune_current_ancestral_markers(
-    transport::Transport& storage,
-    std::span<const std::uint8_t, crypto::KEY_SIZE> key,
-    const std::filesystem::path& workspace_root);
-
-// Prunes only markers present in the plan's observation.
-PruneMarkersResult prune_observed_parent_markers(
+// Safely removes obsolete ancestral HEAD objects governed by retention policy.
+PruneHeadsExpected prune_obsolete_heads(
     transport::Transport& storage,
     const history_storage::RemoteLayout& layout,
-    std::span<const std::string> parent_ids,
-    std::span<const std::string> observed_marker_identifiers);
+    std::span<const history_storage::retention::VerifiedHead> all_heads,
+    const history_storage::retention::VerifiedRetention& consensus_retention,
+    std::span<const std::string> surviving_active_commit_ids,
+    std::span<const history::LoadedCommit> commits);
 
 } // namespace kasumi::application::sync::publication
 

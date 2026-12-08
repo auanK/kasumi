@@ -1,6 +1,6 @@
 #include "daemon/error_classification.hpp"
 #include "application/execute.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/history_storage.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/remote_layout.hpp"
@@ -89,8 +89,12 @@ std::string put_application_content(const TempWorkspace& workspace,
                                     std::string_view contents,
                                     std::string_view suffix) {
     const auto key = application_key();
-    const auto identifier = kasumi::crypto::content_identifier(
-        key, kasumi::hasher::hash_string(contents));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    const auto identifier = kasumi::application::history_storage::content_object(
+        layout,
+        kasumi::crypto::content_identifier(
+            key, kasumi::hasher::hash_string(contents)));
     const auto plain =
         kasumi::test::workspace_path(workspace, std::string{suffix} + ".plain");
     const auto cipher = kasumi::test::workspace_path(
@@ -116,10 +120,22 @@ void seed_remote_history(const TempWorkspace& workspace,
                                  .size = 4,
                                  .is_directory = false}}};
     kasumi::finalize_snapshot(tree);
+    const std::string history_root(64, '4');
     const auto commit =
-        kasumi::history::make_commit(0, {}, std::move(tree)).value();
+        kasumi::history::make_commit(history_root, 0, {}, std::move(tree))
+            .value();
+    const auto serialized = kasumi::history::serialize(commit).value();
+    const auto cid = kasumi::crypto::commit_identifier(key, serialized);
+    const auto genesis =
+        kasumi::application::history_storage::retention::make_genesis_retention(
+            history_root, {}, cid, 0, key)
+            .value();
     ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
-        *opened, key, commit, kasumi::test::workspace_root(workspace)));
+        *opened,
+        key,
+        commit,
+        genesis.state,
+        kasumi::test::workspace_root(workspace)));
 
     put_application_content(workspace, *opened, "live", "live-content");
     orphan_content =
@@ -347,9 +363,11 @@ TEST(ApplicationExecuteTest,
     auto storage = kasumi::transport::open_transport(remote.string());
     ASSERT_TRUE(storage.has_value()) << storage.error().message;
     ASSERT_TRUE(kasumi::transport::initialize(*storage));
+    const std::string history_root(64, '5');
     auto prepared = sync::publication::prepare_commit(
         kasumi::Snapshot{.rows = {{.path = "", .is_directory = true}}},
         false,
+        history_root,
         0,
         {},
         90,
@@ -358,6 +376,10 @@ TEST(ApplicationExecuteTest,
     const auto object = sync::publication::publish_commit_object(
         *storage, master, *prepared, local);
     ASSERT_TRUE(object.has_value()) << object.error().detail;
+    const auto genesis =
+        history_storage::retention::make_genesis_retention(
+            history_root, {}, object->head.commit_id, 0, master)
+            .value();
 
     const auto profile_dir = app / "profiles/demo";
     auto paths = sync::journal::make_paths(profile_dir);
@@ -368,8 +390,12 @@ TEST(ApplicationExecuteTest,
     record->phase = kasumi::transaction::Phase::CommitUploaded;
     record->commit_id = object->head.commit_id;
     record->ciphertext_id = object->head.ciphertext_id;
-    const auto layout = history_storage::derive_remote_layout(master);
-    record->marker_id = history_storage::marker_object(layout, object->head);
+    record->history_root = history_root;
+    record->retention_id = genesis.reference().retention_id;
+    record->retention_sequence = genesis.reference().sequence;
+    record->retention_min_history_depth = genesis.state.policy.min_history_depth;
+    record->retention_min_history_age_hours =
+        genesis.state.policy.min_history_age_hours;
     ASSERT_TRUE(sync::journal::save(*paths, *record, master));
     ASSERT_TRUE(sync::coordinator::detail::create_transaction_workspace(
         profile_dir, record->operation_id, master));
@@ -417,8 +443,13 @@ TEST(ApplicationExecuteTest,
     const auto content_id = put_application_content(
         workspace, *opened, "reused-content", "preexisting-content");
     const auto content_before = kasumi::test::read_binary(remote / content_id);
-    const auto replaced_id = kasumi::crypto::content_identifier(
-        application_key(), kasumi::hasher::hash_string("replaced-content"));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(
+            application_key());
+    const auto replaced_id = kasumi::application::history_storage::content_object(
+        layout,
+        kasumi::crypto::content_identifier(
+            application_key(), kasumi::hasher::hash_string("replaced-content")));
     const auto corrupt_path =
         kasumi::test::workspace_path(workspace, "corrupt-content");
     kasumi::test::write_text(corrupt_path, "not encrypted Content");
@@ -433,11 +464,10 @@ TEST(ApplicationExecuteTest,
     ASSERT_TRUE(accepted.has_value()) << accepted.error();
     ASSERT_TRUE(accepted->has_value());
     EXPECT_FALSE((**accepted).commit_id.empty());
-    EXPECT_FALSE((**accepted).epoch_id.empty());
+    EXPECT_FALSE((**accepted).history_root.empty());
+    EXPECT_FALSE((**accepted).head_object_id.empty());
+    EXPECT_FALSE((**accepted).retention_id.empty());
     EXPECT_EQ((**accepted).tree.rows.size(), 3U);
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(
-            application_key());
     const kasumi::application::history_storage::HeadReference head{
         .commit_id = (**accepted).commit_id,
         .ciphertext_id = (**accepted).ciphertext_id,
@@ -451,16 +481,8 @@ TEST(ApplicationExecuteTest,
               remote_ids->end());
     EXPECT_NE(std::find(remote_ids->begin(),
                         remote_ids->end(),
-                        kasumi::application::history_storage::marker_object(
-                            layout, head)),
+                        (**accepted).head_object_id),
               remote_ids->end());
-    EXPECT_NE(
-        std::find(
-            remote_ids->begin(),
-            remote_ids->end(),
-            kasumi::application::history_storage::epoch_object(
-                layout, (**accepted).epoch_sequence, (**accepted).epoch_id)),
-        remote_ids->end());
     EXPECT_EQ(kasumi::test::read_binary(key_path), key_before);
     EXPECT_EQ(kasumi::test::read_text(config_path), config_before);
     EXPECT_EQ(kasumi::test::read_binary(remote / content_id), content_before);
@@ -642,7 +664,7 @@ TEST(ApplicationExecuteTest,
     const auto layout =
         kasumi::application::history_storage::derive_remote_layout(
             application_key());
-    const auto partial_id = layout.history_prefix + "unknown-partial-object";
+    const auto partial_id = layout.commits_prefix + "unknown-partial-object";
     const auto partial_path =
         kasumi::test::workspace_path(workspace, "partial-object");
     kasumi::test::write_text(partial_path, "partial protocol");
@@ -1223,9 +1245,7 @@ TEST(ApplicationExecuteTest,
     const auto list = kasumi::transport::list(*opened);
     ASSERT_TRUE(list.has_value());
     for (const auto& id : *list) {
-        if (id.starts_with(layout.history_prefix) &&
-            !id.starts_with(layout.heads_prefix) &&
-            !id.starts_with(layout.epochs_prefix)) {
+        if (id.starts_with(layout.commits_prefix)) {
             ASSERT_TRUE(std::filesystem::remove(remote / id));
         }
     }
@@ -1685,8 +1705,13 @@ TEST(ApplicationExecuteTest,
     auto opened = kasumi::transport::open_transport(remote.string());
     ASSERT_TRUE(opened.has_value()) << opened.error().message;
     const auto key_bytes = application_key();
-    const auto orphan_id = kasumi::crypto::content_identifier(
-        key_bytes, kasumi::hasher::hash_string("unreferenced-orphan-payload"));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key_bytes);
+    const auto orphan_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                key_bytes, kasumi::hasher::hash_string("unreferenced-orphan-payload")));
     const auto orphan_src =
         kasumi::test::workspace_path(workspace, "orphan.bin");
     kasumi::test::write_text(orphan_src, "unreferenced-orphan-bytes");
@@ -1714,8 +1739,6 @@ TEST(ApplicationExecuteTest,
     // published.
     EXPECT_EQ(kasumi::transport::presence(*opened, orphan_id).value(),
               kasumi::transport::Presence::Present);
-    const auto layout =
-        kasumi::application::history_storage::derive_remote_layout(key_bytes);
     const auto barriers = kasumi::application::history_storage::
         maintenance_protocol::active_barriers(*opened, layout);
     ASSERT_TRUE(barriers.has_value());
@@ -1803,8 +1826,13 @@ TEST(ApplicationExecuteTest,
     auto opened = kasumi::transport::open_transport(remote.string());
     ASSERT_TRUE(opened.has_value()) << opened.error().message;
     const auto key_bytes = application_key();
-    const auto loose_cid = kasumi::crypto::content_identifier(
-        key_bytes, kasumi::hasher::hash_string(loose_payload));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key_bytes);
+    const auto loose_cid =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                key_bytes, kasumi::hasher::hash_string(loose_payload)));
     ASSERT_EQ(kasumi::transport::presence(*opened, loose_cid).value(),
               kasumi::transport::Presence::Present);
     ASSERT_TRUE(kasumi::transport::remove(*opened, loose_cid));
@@ -1813,7 +1841,8 @@ TEST(ApplicationExecuteTest,
     ASSERT_TRUE(listed.has_value());
     std::vector<std::string> removed_packs;
     for (const auto& id : *listed) {
-        if (id.size() == 64U && id.find('/') == std::string::npos &&
+        if (kasumi::application::history_storage::is_content_object(layout,
+                                                                    id) &&
             id != loose_cid) {
             removed_packs.push_back(id);
             ASSERT_TRUE(kasumi::transport::remove(*opened, id));
@@ -2146,15 +2175,33 @@ TEST(
     write_chunked_tail("TAIL-V0");
     sync_at(real_now - 12LL * 3600LL);
 
-    const std::string steady_content_id = kasumi::crypto::content_identifier(
-        application_key(),
-        kasumi::hasher::hash_string("steady-live-ten-years"));
-    const std::string excl_v0_id = kasumi::crypto::content_identifier(
-        application_key(), kasumi::hasher::hash_string("exclusive-content-v0"));
-    const std::string excl_v1_id = kasumi::crypto::content_identifier(
-        application_key(), kasumi::hasher::hash_string("exclusive-content-v1"));
-    const std::string excl_v2_id = kasumi::crypto::content_identifier(
-        application_key(), kasumi::hasher::hash_string("exclusive-content-v2"));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(
+            application_key());
+    const std::string steady_content_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                application_key(),
+                kasumi::hasher::hash_string("steady-live-ten-years")));
+    const std::string excl_v0_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                application_key(),
+                kasumi::hasher::hash_string("exclusive-content-v0")));
+    const std::string excl_v1_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                application_key(),
+                kasumi::hasher::hash_string("exclusive-content-v1")));
+    const std::string excl_v2_id =
+        kasumi::application::history_storage::content_object(
+            layout,
+            kasumi::crypto::content_identifier(
+                application_key(),
+                kasumi::hasher::hash_string("exclusive-content-v2")));
 
     // v1 (height 1) at real_now - 11h: replace exclusive.txt and only the tail
     // of shared_chunked.bin (prefix chunks remain shared with HEAD).
@@ -2230,25 +2277,26 @@ TEST(
         const auto* gc = std::get_if<GarbageCollectCompleted>(&dry->data);
         ASSERT_NE(gc, nullptr);
         EXPECT_TRUE(gc->dry_run);
-        EXPECT_TRUE(gc->epoch_advancement_planned);
-        EXPECT_FALSE(gc->epoch_advanced);
-        EXPECT_EQ(gc->target_epoch_sequence, std::optional<std::uint64_t>{1U});
+        EXPECT_TRUE(gc->retention_advancement_planned);
+        EXPECT_FALSE(gc->retention_advanced);
+        EXPECT_EQ(gc->target_retention_sequence,
+                  std::optional<std::uint64_t>{1U});
         EXPECT_EQ(gc->planned_pruned_commits, 2U);
         EXPECT_EQ(gc->candidate_expired_commits, 2U);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_GE(gc->candidate_content_objects, 2U);
 
-        const auto ep =
-            kasumi::application::history_storage::epoch::load_latest(
+        const auto loaded =
+            kasumi::application::history_storage::load_history(
                 *opened, key_bytes, kasumi::test::workspace_root(workspace));
-        ASSERT_TRUE(ep.has_value() && *ep);
-        EXPECT_EQ((*ep)->reference.sequence, 0U);
+        ASSERT_TRUE(loaded.has_value() && loaded->retention.has_value());
+        EXPECT_EQ(loaded->retention->reference().sequence, 0U);
         EXPECT_EQ(kasumi::transport::presence(*opened, excl_v0_id).value(),
                   kasumi::transport::Presence::Present);
     }
 
-    // 2. Live GC with default 6h physical grace advances Epoch 0 -> 1, but
-    // defers deleting freshly written remote objects (< 6h object mtime).
+    // 2. Live GC with default 6h physical grace advances Retention 0 -> 1 via
+    // HEAD re-sealing, deferring deletion of recent orphan objects.
     {
         const auto deferred = kasumi::application::execute(
             {Request{.operation = Operation::GarbageCollect,
@@ -2259,22 +2307,24 @@ TEST(
         const auto* gc = std::get_if<GarbageCollectCompleted>(&deferred->data);
         ASSERT_NE(gc, nullptr);
         EXPECT_FALSE(gc->dry_run);
-        EXPECT_TRUE(gc->epoch_advanced);
-        EXPECT_EQ(gc->target_epoch_sequence, std::optional<std::uint64_t>{1U});
+        EXPECT_TRUE(gc->retention_advanced);
+        EXPECT_EQ(gc->target_retention_sequence,
+                  std::optional<std::uint64_t>{1U});
         EXPECT_EQ(gc->planned_pruned_commits, 2U);
         EXPECT_GT(gc->deferred_recent_objects, 0U);
         EXPECT_EQ(gc->removed_objects, 0U);
         EXPECT_EQ(kasumi::transport::presence(*opened, excl_v0_id).value(),
                   kasumi::transport::Presence::Present);
 
-        const auto ep =
-            kasumi::application::history_storage::epoch::load_latest(
+        const auto loaded =
+            kasumi::application::history_storage::load_history(
                 *opened, key_bytes, kasumi::test::workspace_root(workspace));
-        ASSERT_TRUE(ep.has_value() && *ep);
-        EXPECT_EQ((*ep)->reference.sequence, 1U);
-        ASSERT_EQ((*ep)->value.anchors.size(), 1U);
-        EXPECT_EQ((*ep)->value.anchors.front().commit_id, c2_id);
-        EXPECT_EQ((*ep)->value.anchors.front().height, 2U);
+        ASSERT_TRUE(loaded.has_value() && loaded->retention.has_value());
+        EXPECT_EQ(loaded->retention->reference().sequence, 1U);
+        ASSERT_EQ(loaded->retention->state.current_frontier.size(), 1U);
+        EXPECT_EQ(loaded->retention->state.current_frontier.front().commit_id,
+                  c2_id);
+        EXPECT_EQ(loaded->retention->state.current_frontier.front().height, 2U);
     }
 
     // 3. Live GC with --gc-min-age 0 physically deletes expired v0/v1 commits
@@ -2289,7 +2339,7 @@ TEST(
         ASSERT_TRUE(live.has_value()) << live.error().detail;
         const auto* gc = std::get_if<GarbageCollectCompleted>(&live->data);
         ASSERT_NE(gc, nullptr);
-        EXPECT_FALSE(gc->epoch_advanced);
+        EXPECT_FALSE(gc->retention_advanced);
         EXPECT_GT(gc->removed_objects, 0U);
         EXPECT_EQ(gc->removed_objects, gc->candidate_objects);
 
@@ -2376,8 +2426,8 @@ TEST(
     ASSERT_TRUE(second_gc.has_value()) << second_gc.error().detail;
     const auto* gc2 = std::get_if<GarbageCollectCompleted>(&second_gc->data);
     ASSERT_NE(gc2, nullptr);
-    EXPECT_FALSE(gc2->epoch_advanced);
-    EXPECT_FALSE(gc2->epoch_advancement_planned);
+    EXPECT_FALSE(gc2->retention_advanced);
+    EXPECT_FALSE(gc2->retention_advancement_planned);
     EXPECT_EQ(gc2->candidate_objects, 0U);
     EXPECT_EQ(gc2->removed_objects, 0U);
 }

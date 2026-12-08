@@ -988,7 +988,8 @@ TEST(ScannerTest, UnicodeFilenameRoundTrip) {
     EXPECT_FALSE(file_row->is_directory);
     EXPECT_GT(file_row->size, 0U);
 
-    const auto commit = kasumi::history::make_bootstrap(scan->snapshot, 0);
+    const auto commit =
+        kasumi::history::make_bootstrap(std::string(64, '7'), scan->snapshot, 0);
     ASSERT_TRUE(commit.has_value());
     const auto bytes = kasumi::history::serialize(*commit);
     ASSERT_TRUE(bytes.has_value());

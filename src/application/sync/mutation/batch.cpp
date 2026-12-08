@@ -1,5 +1,6 @@
 #include "application/sync/mutation/batch.hpp"
 
+#include "history_storage/remote_layout.hpp"
 #include "application/concurrency.hpp"
 #include "application/progress.hpp"
 #include "application/sync/mutation/detail.hpp"
@@ -138,6 +139,7 @@ stage_upload_batch(std::span<const std::size_t> operation_indices,
                            {},
                            index));
         }
+        const auto layout = history_storage::derive_remote_layout(key);
         const auto existing = plan_by_hash.find(operation.hash);
         if (existing != plan_by_hash.end()) {
             auto& target_plan = plans[existing->second];
@@ -153,7 +155,8 @@ stage_upload_batch(std::span<const std::size_t> operation_indices,
             plan_by_hash.emplace(operation.hash, plans.size());
             plans.push_back(UniqueUploadPlan{
                 .primary_index = index,
-                .identifier = crypto::content_identifier(key, *plaintext_hash),
+                .identifier = history_storage::content_object(
+                    layout, crypto::content_identifier(key, *plaintext_hash)),
                 .expected_size = operation.size,
                 .duplicate_indices = {},
             });
@@ -166,6 +169,17 @@ stage_upload_batch(std::span<const std::size_t> operation_indices,
         -> std::expected<StagedUploadObject, MutationError> {
         const auto& primary_op = record.plan.operations[plan.primary_index];
         const auto destination = batch.root / plan.identifier;
+        std::error_code dir_error;
+        std::filesystem::create_directories(destination.parent_path(),
+                                            dir_error);
+        if (dir_error) {
+            return std::unexpected(
+                make_error(MutationErrorCode::LocalIo,
+                           "failed to prepare batch staging directory: " +
+                               dir_error.message(),
+                           destination.parent_path(),
+                           plan.primary_index));
+        }
         auto staged = stage_upload_to_path(primary_op,
                                            plan.primary_index,
                                            local_root,
@@ -306,7 +320,7 @@ MutationResult verify_upload_batch_individually(
                 workspace,
                 object.operation_indices.front(),
                 object.ciphertext_digest,
-                object.is_pack,
+                object.purpose,
                 index,
                 object.readback_sha256);
             if (!result) {

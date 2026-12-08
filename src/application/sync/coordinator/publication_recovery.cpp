@@ -10,7 +10,13 @@
 namespace kasumi::application::sync::coordinator::detail {
 namespace {
 
-std::expected<history::LoadedCommit, Error>
+struct LoadedPublishedCommit {
+    history::LoadedCommit commit;
+    std::optional<history_storage::retention::VerifiedRetention> retention;
+    std::vector<history_storage::retention::VerifiedHead> verified_heads;
+};
+
+std::expected<LoadedPublishedCommit, Error>
 load_published_commit(const transaction::Record& record,
                       const history_storage::HeadReference& reference,
                       transport::Transport& storage,
@@ -18,32 +24,33 @@ load_published_commit(const transaction::Record& record,
                       std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                       const std::filesystem::path& workspace_root,
                       bool require_ancestral) {
-    std::optional<history::LoadedCommit> reachable;
+    auto loaded = history_storage::load_history_scoped(storage, key, workspace_root);
+    if (!loaded) {
+        if (loaded.error().code ==
+                history_storage::ErrorCode::TransportFailure ||
+            loaded.error().code ==
+                history_storage::ErrorCode::WorkspaceFailure) {
+            return std::unexpected(
+                indeterminate_publication(loaded.error(), "published commit"));
+        }
+        return std::unexpected(make_error(
+            ErrorCode::RecoveryConflict,
+            "cannot authenticate published commit against invalid remote "
+            "history: " +
+                loaded.error().detail));
+    }
+
+    const auto found = std::ranges::find(
+        loaded->commits, record.commit_id, &history::LoadedCommit::id);
+    if (found == loaded->commits.end()) {
+        return std::unexpected(make_error(
+            ErrorCode::RecoveryConflict,
+            require_ancestral
+                ? "published commit is not reachable as an authenticated ancestor"
+                : "published commit is not reachable"));
+    }
+
     if (require_ancestral) {
-        auto loaded =
-            history_storage::load_history(storage, key, workspace_root);
-        if (!loaded) {
-            if (loaded.error().code ==
-                    history_storage::ErrorCode::TransportFailure ||
-                loaded.error().code ==
-                    history_storage::ErrorCode::WorkspaceFailure) {
-                return std::unexpected(indeterminate_publication(
-                    loaded.error(), "pruned ancestral commit"));
-            }
-            return std::unexpected(make_error(
-                ErrorCode::RecoveryConflict,
-                "cannot authenticate pruned head commit against invalid "
-                "remote history: " +
-                    loaded.error().detail));
-        }
-        const auto found = std::ranges::find(
-            loaded->commits, record.commit_id, &history::LoadedCommit::id);
-        if (found == loaded->commits.end()) {
-            return std::unexpected(make_error(
-                ErrorCode::RecoveryConflict,
-                "published commit is not reachable as an authenticated "
-                "ancestor"));
-        }
         const bool has_authenticated_descendant = std::ranges::any_of(
             loaded->commits, [&](const history::LoadedCommit& candidate) {
                 return std::ranges::contains(candidate.commit.parents,
@@ -52,29 +59,22 @@ load_published_commit(const transaction::Record& record,
         if (!has_authenticated_descendant) {
             return std::unexpected(make_error(
                 ErrorCode::RecoveryConflict,
-                "published commit marker is absent without an authenticated "
+                "published commit HEAD is absent without an authenticated "
                 "descendant"));
         }
-        reachable = *found;
-    } else {
-        auto found = publication::find_reachable_commit(
-            storage, key, workspace_root, record.commit_id);
-        if (!found) {
-            return std::unexpected(
-                indeterminate_publication(found.error(), "published commit"));
-        }
-        if (!*found) {
-            return std::unexpected(
-                make_error(ErrorCode::RecoveryConflict,
-                           "published commit is not reachable"));
-        }
-        reachable = std::move(*found);
     }
-    if (reachable->commit.parents != record.parent_ids) {
+
+    if (found->commit.parents != record.parent_ids) {
         return std::unexpected(make_error(ErrorCode::RecoveryConflict,
                                           "published commit parents mismatch"));
     }
-    const publication::PreparedCommit prepared{.commit = reachable->commit,
+    if (!record.history_root.empty() &&
+        found->commit.history_root != record.history_root) {
+        return std::unexpected(make_error(ErrorCode::RecoveryConflict,
+                                          "published commit history_root mismatch"));
+    }
+
+    const publication::PreparedCommit prepared{.commit = found->commit,
                                                .commit_id = record.commit_id};
     auto verified = publication::verify_commit_object(
         storage, layout, key, prepared, reference, workspace_root);
@@ -82,48 +82,71 @@ load_published_commit(const transaction::Record& record,
         if (require_ancestral &&
             verified.error().code != publication::ErrorCode::TransportFailure &&
             verified.error().code != publication::ErrorCode::WorkspaceFailure) {
-            return std::unexpected(
-                make_error(ErrorCode::RecoveryConflict,
-                           "pruned ancestral commit verification failed: " +
-                               verified.error().detail));
+            return std::unexpected(make_error(
+                ErrorCode::RecoveryConflict,
+                "pruned ancestral commit verification failed: " +
+                    verified.error().detail));
         }
         return std::unexpected(indeterminate_publication(
             verified.error(), "published commit verification"));
     }
-    return *reachable;
+
+    return LoadedPublishedCommit{
+        .commit = *found,
+        .retention = std::move(loaded->retention),
+        .verified_heads = std::move(loaded->verified_heads),
+    };
 }
 
 } // namespace
 
 std::expected<std::optional<RecoveryPublication>, Error>
-inspect_interrupted_publication(const transaction::Record& record,
-                                transport::Transport& storage,
-                                const history_storage::RemoteLayout& layout,
-                                const std::filesystem::path& workspace_root) {
-    const history_storage::HeadReference reference{
-        .commit_id = record.commit_id, .ciphertext_id = record.ciphertext_id};
-    auto marker = publication::inspect_head_marker(
-        storage, layout, reference, workspace_root);
-    if (!marker) {
-        return std::unexpected(indeterminate_publication(
-            marker.error(), "head marker visibility"));
+inspect_interrupted_publication(
+    const transaction::Record& record,
+    transport::Transport& storage,
+    const history_storage::RemoteLayout& layout,
+    std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+    const std::filesystem::path& workspace_root) {
+    if (record.head_object_id.empty()) {
+        if (record.phase >= transaction::Phase::HeadPublished) {
+            return std::unexpected(
+                make_error(ErrorCode::RecoveryConflict,
+                           "journal says head was published without a head "
+                           "object identifier"));
+        }
+        return std::nullopt;
     }
-    if (*marker == publication::HeadMarkerState::Valid) {
+
+    const auto physical =
+        history_storage::parse_head_object(layout, record.head_object_id);
+    if (!physical) {
+        return std::unexpected(
+            make_error(ErrorCode::RecoveryConflict,
+                       "journal head object identifier is invalid"));
+    }
+
+    auto inspected = publication::inspect_head(
+        storage, layout, key, *physical, workspace_root);
+    if (!inspected) {
+        return std::unexpected(indeterminate_publication(
+            inspected.error(), "head object visibility"));
+    }
+    if (*inspected == publication::HeadObjectState::Valid) {
         return RecoveryPublication::VisibleHead;
     }
     if (record.phase < transaction::Phase::HeadPublished) {
         return std::nullopt;
     }
-    if (*marker == publication::HeadMarkerState::Absent &&
+    if (*inspected == publication::HeadObjectState::Absent &&
         record.phase == transaction::Phase::DatabaseCommitted) {
         return RecoveryPublication::RequireAncestryProof;
     }
-    return std::unexpected(
-        make_error(ErrorCode::RecoveryConflict,
-                   "journal says head was published but marker is not valid"));
+    return std::unexpected(make_error(
+        ErrorCode::RecoveryConflict,
+        "journal says head was published but HEAD object is not valid"));
 }
 
-std::expected<history::LoadedCommit, Error> authenticate_recovered_publication(
+std::expected<RecoveredPublication, Error> authenticate_recovered_publication(
     const journal::Paths& paths,
     transaction::Record& record,
     transport::Transport& storage,
@@ -133,7 +156,7 @@ std::expected<history::LoadedCommit, Error> authenticate_recovered_publication(
     RecoveryPublication publication_evidence) {
     const history_storage::HeadReference reference{
         .commit_id = record.commit_id, .ciphertext_id = record.ciphertext_id};
-    auto commit = load_published_commit(
+    auto loaded = load_published_commit(
         record,
         reference,
         storage,
@@ -141,8 +164,54 @@ std::expected<history::LoadedCommit, Error> authenticate_recovered_publication(
         key,
         workspace_root,
         publication_evidence == RecoveryPublication::RequireAncestryProof);
-    if (!commit) {
-        return std::unexpected(commit.error());
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+
+    std::optional<history_storage::retention::VerifiedRetention> retention =
+        loaded->retention;
+    if (publication_evidence == RecoveryPublication::VisibleHead) {
+        const auto head_it = std::ranges::find(
+            loaded->verified_heads,
+            record.head_object_id,
+            &history_storage::retention::VerifiedHead::object_identifier);
+        if (head_it == loaded->verified_heads.end()) {
+            return std::unexpected(
+                make_error(ErrorCode::RecoveryConflict,
+                           "published HEAD object was not found in remote "
+                           "history"));
+        }
+        if (head_it->certificate.commit_id != record.commit_id ||
+            head_it->certificate.ciphertext_id != record.ciphertext_id) {
+            return std::unexpected(make_error(
+                ErrorCode::RecoveryConflict,
+                "published HEAD commit reference diverges from journal"));
+        }
+        if (!record.history_root.empty() &&
+            head_it->retention.state.history_root != record.history_root) {
+            return std::unexpected(make_error(
+                ErrorCode::RecoveryConflict,
+                "published HEAD history_root diverges from journal"));
+        }
+        const auto head_ret_ref = head_it->retention.reference();
+        if (!record.retention_id.empty() &&
+            (head_ret_ref.retention_id != record.retention_id ||
+             head_ret_ref.sequence != record.retention_sequence)) {
+            return std::unexpected(make_error(
+                ErrorCode::RecoveryConflict,
+                "published HEAD retention identity diverges from journal"));
+        }
+        auto verified = publication::verify_head(storage,
+                                                 layout,
+                                                 key,
+                                                 head_it->certificate,
+                                                 head_it->physical,
+                                                 workspace_root);
+        if (!verified) {
+            return std::unexpected(indeterminate_publication(
+                verified.error(), "published head verification"));
+        }
+        retention = head_it->retention;
     }
 
     if (record.phase < transaction::Phase::CommitVerified) {
@@ -160,19 +229,17 @@ std::expected<history::LoadedCommit, Error> authenticate_recovered_publication(
         }
     }
     if (record.phase < transaction::Phase::HeadVerified) {
-        auto marker_verified = publication::verify_head_marker(
-            storage, layout, reference, workspace_root);
-        if (!marker_verified) {
-            return std::unexpected(indeterminate_publication(
-                marker_verified.error(), "published head marker"));
-        }
         if (auto saved = save_recovery_phase(
                 paths, record, transaction::Phase::HeadVerified, key);
             !saved) {
             return std::unexpected(saved.error());
         }
     }
-    return commit;
+    return RecoveredPublication{
+        .commit = std::move(loaded->commit),
+        .retention = std::move(retention),
+        .head_object_id = record.head_object_id,
+    };
 }
 
 } // namespace kasumi::application::sync::coordinator::detail

@@ -1,3 +1,4 @@
+#include "history_storage/remote_layout.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/journal.hpp"
 #include "application/sync/mutation/mutation.hpp"
@@ -193,11 +194,16 @@ void stage_remote_object(transport::Transport& storage,
                          const std::filesystem::path& source,
                          const Hash& hash) {
     const std::array<std::uint8_t, crypto::KEY_SIZE> key{};
+    const auto layout =
+        application::history_storage::derive_remote_layout(key);
     const auto encrypted =
         platform::path::temporary_sibling_path(source, "", ".enc_stage");
     ASSERT_TRUE(crypto::encrypt_file(source, encrypted, key));
     ASSERT_TRUE(transport::put(
-        storage, encrypted, crypto::content_identifier(key, hash)));
+        storage,
+        encrypted,
+        application::history_storage::content_object(
+            layout, crypto::content_identifier(key, hash))));
     std::error_code ec;
     std::filesystem::remove(encrypted, ec);
 }

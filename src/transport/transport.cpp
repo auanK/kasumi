@@ -621,10 +621,23 @@ void report_transfer(const TransportProgressCallback& callback,
 
 namespace {
 
+bool is_lowercase_hex(std::string_view value) noexcept {
+    return std::ranges::all_of(value, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+bool is_k2_objects_prefix(std::string_view prefix) noexcept {
+    return prefix.size() == 11U && prefix.starts_with("k2/") &&
+           is_lowercase_hex(prefix.substr(3U, 8U));
+}
+
 bool payload_id(std::string_view id) noexcept {
-    return id.size() == 64 && std::ranges::all_of(id, [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+    if (id.size() == 64U) {
+        return is_lowercase_hex(id);
+    }
+    return id.size() == 76U && is_k2_objects_prefix(id.substr(0U, 11U)) &&
+           id[11U] == '/' && is_lowercase_hex(id.substr(12U, 64U));
 }
 
 auto transfer_reporter(TransferCounters* counters,
@@ -866,9 +879,11 @@ Result get(Transport& transport,
 }
 
 Result get_batch(Transport& transport, const GetBatch& batch) {
-    auto* counters = transport.metrics && batch.source_prefix.empty()
-                         ? &transport.metrics->download
-                         : nullptr;
+    auto* counters =
+        transport.metrics && (batch.source_prefix.empty() ||
+                              is_k2_objects_prefix(batch.source_prefix))
+            ? &transport.metrics->download
+            : nullptr;
     return run_transfer_batch(
         transport,
         batch,

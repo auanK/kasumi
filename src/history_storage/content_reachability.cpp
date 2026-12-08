@@ -6,6 +6,7 @@
 #include "crypto/file_crypto.hpp"
 #include "crypto/key_derivation.hpp"
 #include "crypto/pack.hpp"
+#include "platform/private_storage.hpp"
 
 #include <algorithm>
 #include <map>
@@ -215,6 +216,22 @@ audit_content_object(transport::Transport& storage,
                         layout,
                         crypto::anchor_identifier(
                             key, verified->metadata.file_hash)) == content_id) {
+                    if (retain_plaintext_at != nullptr) {
+                        const auto anchor_slice =
+                            std::span<const std::uint8_t>{verified->plaintext}
+                                .subspan(verified->payload_offset);
+                        const std::string_view anchor_bytes{
+                            reinterpret_cast<const char*>(anchor_slice.data()),
+                            anchor_slice.size()};
+                        auto written =
+                            platform::private_storage::write_atomically(
+                                plaintext, anchor_bytes);
+                        if (!written) {
+                            return std::unexpected(ws_fail(
+                                "failed to write retained anchor payload: " +
+                                written.error()));
+                        }
+                    }
                     result.state = ContentObjectState::Present;
                     result.plaintext_hash =
                         hash_hex(verified->metadata.file_hash);
@@ -228,7 +245,8 @@ audit_content_object(transport::Transport& storage,
         retain_plaintext_at != nullptr &&
         result.state == ContentObjectState::Present &&
         (result.detected_kind == ContentObjectKind::LooseFile ||
-         result.detected_kind == ContentObjectKind::Chunk);
+         result.detected_kind == ContentObjectKind::Chunk ||
+         result.detected_kind == ContentObjectKind::Anchor);
     const auto cleaned =
         keep_retained
             ? check_temp_file(encrypted, true, "invalid temporary download")

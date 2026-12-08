@@ -1,11 +1,12 @@
 #include "application/concurrency.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/retention.hpp"
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
 #include "application/integrity/maintenance/maintenance.hpp"
 #include "application/integrity/maintenance/test_hooks.hpp"
 #include "core/maintenance.hpp"
+#include "crypto/pack.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/history_storage.hpp"
 #include "platform/cancellation.hpp"
@@ -501,7 +502,9 @@ audit_probe_get(void* context,
                 const std::filesystem::path& destination) {
     auto* state = static_cast<AuditProbeTransportState*>(context);
     auto* probe = state->probe;
-    if (probe == nullptr || identifier.find('/') != std::string_view::npos) {
+    if (probe == nullptr ||
+        !kasumi::application::history_storage::is_content_object(test_layout(),
+                                                                 identifier)) {
         return kasumi::transport::get(*state->base, identifier, destination);
     }
 
@@ -634,7 +637,9 @@ std::vector<std::string> setup_multi_file_dataset(
                             .is_directory = false});
     }
     kasumi::finalize_snapshot(tree);
-    auto commit = kasumi::history::make_commit(0, {}, tree).value();
+    auto commit =
+        kasumi::history::make_commit(default_test_history_root(), 0, {}, tree)
+            .value();
     publish_remote(storage.transport, storage.workspace, commit);
 
     std::vector<std::string> identifiers;
@@ -654,13 +659,58 @@ TEST(IntegrityMaintenanceTest,
     const std::string second(first.size(), 'b');
     const std::string last(first.size(), 'c');
     const auto size = static_cast<std::uint32_t>(first.size());
-    (void)put_content(storage.transport, storage.workspace, first, "first");
-    (void)put_content(storage.transport, storage.workspace, second, "second");
-    (void)put_content(storage.transport, storage.workspace, last, "last");
+    const auto put_chunk = [&](std::string_view data, std::string_view label) {
+        const auto cid = kasumi::application::history_storage::content_object(
+            test_layout(),
+            kasumi::crypto::content_identifier(
+                test_key(), kasumi::hasher::hash_string(data)));
+        const auto plain = kasumi::test::workspace_path(
+            storage.workspace, std::string{label} + ".plain");
+        const auto cipher = kasumi::test::workspace_path(
+            storage.workspace, std::string{label} + ".enc");
+        kasumi::test::write_text(plain, data);
+        EXPECT_TRUE(kasumi::crypto::encrypt_file(
+            plain, cipher, test_key(), kasumi::crypto::FilePurpose::Chunk));
+        EXPECT_TRUE(kasumi::transport::put(storage.transport, cipher, cid));
+    };
+    const auto put_anchor = [&](const kasumi::Hash& fhash,
+                                std::string_view anchor_chunk_data,
+                                const std::vector<kasumi::crypto::pack::FastCdcChunk>& chunks,
+                                std::string_view label) {
+        const auto aid = kasumi::application::history_storage::content_object(
+            test_layout(), kasumi::crypto::anchor_identifier(test_key(), fhash));
+        const auto input = kasumi::test::workspace_path(
+            storage.workspace, std::string{label} + ".anchor.plain");
+        const auto cipher = kasumi::test::workspace_path(
+            storage.workspace, std::string{label} + ".anchor.enc");
+        // Write anchor chunk data repeated so [0..size) matches the first chunk.
+        std::string padded(3ULL * size, '\0');
+        std::copy(anchor_chunk_data.begin(), anchor_chunk_data.end(), padded.begin());
+        kasumi::test::write_text(input, padded);
+        const kasumi::crypto::pack::FastCdcResult fastcdc{
+            .file_hash = fhash,
+            .file_size = 3ULL * size,
+            .chunks = chunks,
+        };
+        const auto enc = kasumi::crypto::pack::write_encrypted_anchor(
+            input, fastcdc, std::string{label}, cipher, test_key());
+        EXPECT_TRUE(enc.has_value()) << (enc ? "" : enc.error());
+        EXPECT_TRUE(kasumi::transport::put(storage.transport, cipher, aid));
+    };
+    put_chunk(first, "first");
+    put_chunk(second, "second");
+    put_chunk(last, "last");
 
     const auto file_hash = kasumi::hasher::hash_string(first + second + last);
     const auto healthy_hash =
         kasumi::hasher::hash_string(second + first + last);
+    const std::vector<kasumi::crypto::pack::FastCdcChunk> shared_chunks{
+        {.hash = kasumi::hasher::hash_string(second), .offset = 0, .size = size},
+        {.hash = kasumi::hasher::hash_string(first), .offset = size, .size = size},
+        {.hash = kasumi::hasher::hash_string(last), .offset = 2ULL * size, .size = size},
+    };
+    put_anchor(file_hash, second, shared_chunks, "chunked.bin");
+    put_anchor(healthy_hash, second, shared_chunks, "healthy.bin");
     kasumi::Snapshot tree;
     tree.rows = {
         {.path = "", .is_directory = true},
@@ -681,7 +731,8 @@ TEST(IntegrityMaintenanceTest,
     std::ranges::sort(manifest.chunked_files,
                       {},
                       &kasumi::history::ChunkedFileEntry::file_hash);
-    const auto commit = kasumi::history::make_commit(0, {}, tree, 0, manifest);
+    const auto commit = kasumi::history::make_commit(
+        default_test_history_root(), 0, {}, tree, 0, manifest);
     ASSERT_TRUE(commit);
     publish_remote(storage.transport, storage.workspace, *commit);
 
@@ -760,7 +811,9 @@ TEST(IntegrityMaintenanceTest, FsckProgressByteTotalsBecomeUnknownOnOverflow) {
                         .mtime = {},
                         .is_directory = false});
     kasumi::finalize_snapshot(tree);
-    auto commit = kasumi::history::make_commit(0, {}, tree).value();
+    auto commit =
+        kasumi::history::make_commit(default_test_history_root(), 0, {}, tree)
+            .value();
     publish_remote(storage.transport, storage.workspace, commit);
 
     std::vector<kasumi::application::FsckProgress> events;

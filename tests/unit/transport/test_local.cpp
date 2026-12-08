@@ -636,4 +636,52 @@ TEST(LocalTransportTest,
     EXPECT_EQ(list_reserved.error().code, ErrorCode::InvalidIdentifier);
 }
 
+TEST(LocalTransportTest, CountsMetricsForK2ContentIdentifiersAndPrefixBatch) {
+    auto workspace =
+        kasumi::test::make_temp_workspace("transport-local-k2-metrics");
+    const auto storage_root =
+        kasumi::test::workspace_path(workspace, "storage");
+    auto opened = kasumi::transport::open_transport(storage_root.string());
+    ASSERT_TRUE(opened.has_value());
+    ASSERT_TRUE(kasumi::transport::initialize(*opened));
+
+    kasumi::transport::TransferMetrics metrics;
+    opened->metrics = &metrics;
+
+    const std::string k2_prefix = "k2/0123abcd";
+    const std::string item_hex = std::string(64, 'a');
+    const std::string k2_id = k2_prefix + "/" + item_hex;
+    const auto src = kasumi::test::workspace_path(workspace, "content.bin");
+    kasumi::test::write_text(src, "1234567890");
+    ASSERT_TRUE(kasumi::transport::put(*opened, src, k2_id));
+    EXPECT_EQ(metrics.upload.objects.load(), 1U);
+    EXPECT_EQ(metrics.upload.bytes.load(), 10U);
+
+    const auto out_single =
+        kasumi::test::workspace_path(workspace, "single.bin");
+    ASSERT_TRUE(kasumi::transport::get(*opened, k2_id, out_single));
+    EXPECT_EQ(metrics.download.objects.load(), 1U);
+    EXPECT_EQ(metrics.download.bytes.load(), 10U);
+
+    const auto batch_dir =
+        kasumi::test::workspace_path(workspace, "batch-downloads");
+    std::filesystem::create_directories(batch_dir);
+    kasumi::transport::GetBatch batch{
+        .source_prefix = k2_prefix,
+        .destination_root = batch_dir,
+        .identifiers = {item_hex},
+    };
+    ASSERT_TRUE(kasumi::transport::get_batch(*opened, batch));
+    EXPECT_EQ(metrics.download.objects.load(), 2U);
+    EXPECT_EQ(metrics.download.bytes.load(), 20U);
+
+    // Non-content HEAD object is excluded from payload metrics.
+    const std::string head_id =
+        "k2/0123abcd/heads/" + std::string(64, 'b') + "-" +
+        std::string(16, 'c');
+    ASSERT_TRUE(kasumi::transport::put(*opened, src, head_id));
+    EXPECT_EQ(metrics.upload.objects.load(), 1U);
+    EXPECT_EQ(metrics.upload.bytes.load(), 10U);
+}
+
 } // namespace

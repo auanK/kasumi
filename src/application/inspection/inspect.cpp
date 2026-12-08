@@ -8,6 +8,7 @@
 #include "history_storage/maintenance_protocol.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/inspection/content.hpp"
 #include "application/inspection/destination.hpp"
 #include "application/inspection/error.hpp"
@@ -20,6 +21,7 @@
 #include "core/node.hpp"
 #include "crypto/content.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
 #include "platform/cancellation.hpp"
 #include "platform/path.hpp"
 #include "platform/perf_trace.hpp"
@@ -574,74 +576,61 @@ make_log_report(const InspectionRequest& request,
     return report;
 }
 
-std::optional<std::uint64_t> epoch_sequence(std::string_view selector) {
-    std::uint64_t value = 0;
-    const auto [end, code] = std::from_chars(
-        selector.data(), selector.data() + selector.size(), value);
-    if (code != std::errc{} || end != selector.data() + selector.size() ||
-        std::to_string(value) != selector) {
-        return std::nullopt;
+std::string bytes32_hex(std::span<const std::uint8_t, 32> bytes) {
+    Hash out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::byte>(bytes[i]);
     }
-    return value;
-}
-
-RemoteEpochInfo
-epoch_info(const std::vector<history_storage::epoch::VerifiedEpoch>& chain,
-           std::size_t index) {
-    const auto& verified = chain[index];
-    RemoteEpochInfo result{
-        .vault_id = verified.value.vault_id,
-        .sequence = verified.reference.sequence,
-        .epoch_id = verified.reference.epoch_id,
-        .issued_at = verified.value.issued_at,
-        .min_history_depth = verified.value.policy.min_history_depth,
-        .min_history_age_hours = verified.value.policy.min_history_age_hours,
-        .previous_epoch_id = verified.value.previous_epoch_id,
-        .next_epoch_id = index + 1 < chain.size()
-                             ? chain[index + 1].reference.epoch_id
-                             : std::string{},
-    };
-    result.anchors.reserve(verified.value.anchors.size());
-    for (const auto& anchor : verified.value.anchors) {
-        result.anchors.push_back(RemoteEpochAnchorInfo{
-            .commit_id = anchor.commit_id, .height = anchor.height});
-    }
-    return result;
+    return hash_hex(out);
 }
 
 std::expected<InspectionResponse, InspectionError>
-inspect_epochs(const InspectionRequest& request,
-               InspectionContext& context,
-               InspectionOperation operation) {
-    auto chain = history_storage::epoch::load_chain(
+inspect_retention(InspectionContext& context, InspectionOperation operation) {
+    auto loaded = history_storage::load_history(
         context.storage, context.key, context.workspace->root);
-    if (!chain) {
-        return obs_fail(operation, "failed to authenticate remote Epoch chain");
+    if (!loaded) {
+        return obs_fail(operation, "failed to authenticate K2 retention state");
     }
-    if (operation == InspectionOperation::RemoteEpochs) {
-        RemoteEpochsReport report;
-        report.epochs.reserve(chain->size());
-        for (std::size_t index = 0; index < chain->size(); ++index) {
-            report.epochs.push_back(epoch_info(*chain, index));
+    RemoteRetentionReport report;
+    report.history_root = loaded->history_root;
+    report.head_count = loaded->verified_heads.size();
+    if (!loaded->verified_heads.empty() && loaded->retention) {
+        const auto& verified = *loaded->retention;
+        const auto ref = verified.reference();
+        report.sequence = ref.sequence;
+        report.retention_id = ref.retention_id;
+        report.min_history_depth = verified.state.policy.min_history_depth;
+        report.min_history_age_hours =
+            verified.state.policy.min_history_age_hours;
+        report.anchors.reserve(verified.state.current_frontier.size());
+        for (const auto& anchor : verified.state.current_frontier) {
+            report.anchors.push_back(RemoteRetentionAnchorInfo{
+                .commit_id = anchor.commit_id, .height = anchor.height});
         }
-        return make_response(operation, std::move(report));
+        report.steps.reserve(verified.state.previous_steps.size() + 1U);
+        for (std::size_t i = 0; i < verified.state.previous_steps.size(); ++i) {
+            const auto& step = verified.state.previous_steps[i];
+            report.steps.push_back(RemoteRetentionStepInfo{
+                .sequence = i,
+                .retention_id = i < verified.retention_ids.size()
+                                    ? verified.retention_ids[i]
+                                    : std::string{},
+                .min_history_depth = step.policy.min_history_depth,
+                .min_history_age_hours = step.policy.min_history_age_hours,
+                .anchor_commitment = bytes32_hex(step.anchor_commitment),
+            });
+        }
+        report.steps.push_back(RemoteRetentionStepInfo{
+            .sequence = ref.sequence,
+            .retention_id = ref.retention_id,
+            .min_history_depth = verified.state.policy.min_history_depth,
+            .min_history_age_hours =
+                verified.state.policy.min_history_age_hours,
+            .anchor_commitment =
+                bytes32_hex(verified.current_anchor_commitment),
+        });
     }
-
-    const auto& selector = *request.epoch_selector;
-    const auto sequence = epoch_sequence(selector);
-    const auto selected = std::ranges::find_if(*chain, [&](const auto& epoch) {
-        return history::valid_commit_id(selector)
-                   ? epoch.reference.epoch_id == selector
-                   : sequence && epoch.reference.sequence == *sequence;
-    });
-    if (selected == chain->end()) {
-        return fail(operation,
-                    InspectionErrorCode::RemoteEpochNotFound,
-                    "requested remote Epoch does not exist");
-    }
-    const auto index = static_cast<std::size_t>(selected - chain->begin());
-    return make_response(operation,
-                         RemoteEpochReport{.epoch = epoch_info(*chain, index)});
+    return make_response(operation, std::move(report));
 }
 
 std::expected<RemoteContentsReport, InspectionError> inspect_contents(
@@ -653,8 +642,11 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
     begin_progress_phase(*context.progress, Activity::Listing);
     std::map<std::string, RemoteContentInfo> inventory;
     std::map<std::string, std::set<std::string, std::less<>>> paths;
+    std::unordered_map<std::string, history_storage::ContentObjectKind> kinds;
     std::unordered_map<Hash, bool, decltype(&hash_key)> blob_matches{0,
                                                                      hash_key};
+    std::unordered_map<Hash, bool, decltype(&hash_key)> anchor_matches{0,
+                                                                       hash_key};
     std::unordered_map<Hash, bool, decltype(&hash_key)> pack_matches{0,
                                                                      hash_key};
     const auto add_rows = [&](const Snapshot& tree,
@@ -663,15 +655,31 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
         const auto record_entry = [&](const Hash& hash,
                                       std::uint64_t size,
                                       std::string_view logical_path,
-                                      bool is_pack) {
+                                      history_storage::ContentObjectKind kind) {
             const auto derive_id = [&] {
-                return is_pack ? crypto::pack_identifier(context.key, hash)
-                               : crypto::content_identifier(context.key, hash);
+                switch (kind) {
+                    case history_storage::ContentObjectKind::Pack:
+                        return history_storage::content_object(
+                            context.layout,
+                            crypto::pack_identifier(context.key, hash));
+                    case history_storage::ContentObjectKind::Anchor:
+                        return history_storage::content_object(
+                            context.layout,
+                            crypto::anchor_identifier(context.key, hash));
+                    default:
+                        return history_storage::content_object(
+                            context.layout,
+                            crypto::content_identifier(context.key, hash));
+                }
             };
             std::string physical_id;
             if (requested_id) {
-                // Unchanged objects recur in successive snapshots.
-                auto& matches = is_pack ? pack_matches : blob_matches;
+                auto& matches =
+                    kind == history_storage::ContentObjectKind::Pack
+                        ? pack_matches
+                    : kind == history_storage::ContentObjectKind::Anchor
+                        ? anchor_matches
+                        : blob_matches;
                 auto [entry, inserted] = matches.try_emplace(hash, false);
                 if (inserted) {
                     entry->second = derive_id() == *requested_id;
@@ -683,6 +691,8 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
                 physical_id = derive_id();
             }
             const auto& content_id = requested_id ? *requested_id : physical_id;
+            const bool is_pack =
+                kind == history_storage::ContentObjectKind::Pack;
             auto logical_hash = hash_hex(hash);
             auto& content = inventory[content_id];
             if (content.content_id.empty()) {
@@ -691,9 +701,11 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
                 content.size = size;
                 content.referenced = true;
                 content.micro_pack = is_pack;
+                kinds.emplace(content_id, kind);
             } else if (content.logical_hash != logical_hash ||
                        content.micro_pack != is_pack ||
-                       (!is_pack && content.size != size)) {
+                       (!is_pack && content.size != size) ||
+                       kinds[content_id] != kind) {
                 return false;
             }
             content.current_tree = content.current_tree || current;
@@ -712,19 +724,50 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
             }
             if (const auto* packed =
                     history::find_packed_blob(manifest, row.hash)) {
-                if (!record_entry(packed->pack_hash, 0, row.path, true)) {
+                if (!record_entry(packed->pack_hash,
+                                  0,
+                                  row.path,
+                                  history_storage::ContentObjectKind::Pack)) {
                     return false;
                 }
             } else if (const auto* chunked =
                            history::find_chunked_file(manifest, row.hash)) {
+                std::vector<crypto::pack::AnchorChunkDescriptor> descriptors;
+                descriptors.reserve(chunked->chunks.size());
                 for (const auto& chunk : chunked->chunks) {
+                    descriptors.push_back(
+                        {.hash = chunk.hash, .size = chunk.size});
+                }
+                const auto anchor_idx =
+                    crypto::pack::select_anchor_chunk_index(descriptors);
+                if (!anchor_idx || *anchor_idx >= chunked->chunks.size()) {
+                    return false;
+                }
+                if (!record_entry(row.hash,
+                                  row.size,
+                                  row.path,
+                                  history_storage::ContentObjectKind::Anchor)) {
+                    return false;
+                }
+                for (std::size_t ci = 0; ci < chunked->chunks.size(); ++ci) {
+                    if (ci == *anchor_idx) {
+                        continue;
+                    }
+                    const auto& chunk = chunked->chunks[ci];
                     if (!record_entry(
-                            chunk.hash, chunk.size, row.path, false)) {
+                            chunk.hash,
+                            chunk.size,
+                            row.path,
+                            history_storage::ContentObjectKind::Chunk)) {
                         return false;
                     }
                 }
             } else {
-                if (!record_entry(row.hash, row.size, row.path, false)) {
+                if (!record_entry(
+                        row.hash,
+                        row.size,
+                        row.path,
+                        history_storage::ContentObjectKind::LooseFile)) {
                     return false;
                 }
             }
@@ -776,7 +819,10 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
             continue;
         }
 
-        const bool expect_pack = content.micro_pack;
+        const auto kind_it = kinds.find(content.content_id);
+        const auto expected_kind = kind_it != kinds.end()
+                                       ? kind_it->second
+                                       : history_storage::ContentObjectKind::Any;
         auto audited = history_storage::audit_content_object(
             context.storage,
             context.key,
@@ -784,12 +830,13 @@ std::expected<RemoteContentsReport, InspectionError> inspect_contents(
             content.referenced
                 ? std::optional<std::string_view>{content.logical_hash}
                 : std::nullopt,
-            content.referenced && !expect_pack
+            content.referenced &&
+                    expected_kind != history_storage::ContentObjectKind::Pack
                 ? std::optional<std::uint64_t>{content.size}
                 : std::nullopt,
             context.workspace->root,
             audit_index++,
-            expect_pack);
+            expected_kind);
         if (!audited) {
             return obs_fail(operation,
                             "failed to download object during audit");
@@ -861,26 +908,11 @@ load_physical_inventories(transport::Transport& storage,
                           std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                           const std::vector<std::string>& identifiers,
                           const std::filesystem::path& workspace_root,
-                          bool load_epochs,
                           bool require_consistent_history,
-                          const char* epoch_error,
                           const char* history_error,
                           const char* content_error) {
-    std::expected<history_storage::ReachabilityInventory,
-                  history_storage::Error>
-        history_inventory;
-    if (load_epochs) {
-        auto epochs = history_storage::epoch::load_chain(
-            storage, key, workspace_root, identifiers);
-        if (!epochs) {
-            return std::unexpected(epoch_error);
-        }
-        history_inventory = history_storage::inventory_reachability(
-            storage, key, identifiers, *epochs, workspace_root);
-    } else {
-        history_inventory = history_storage::inventory_reachability(
-            storage, key, identifiers, workspace_root);
-    }
+    auto history_inventory = history_storage::inventory_reachability(
+        storage, key, identifiers, workspace_root);
     if (!history_inventory) {
         return std::unexpected(history_error);
     }
@@ -918,9 +950,7 @@ make_health_report(InspectionContext& context,
         context.key,
         identifiers,
         context.workspace->root,
-        true,
         false,
-        "failed to authenticate Epoch continuity",
         "failed to authenticate physical history inventory",
         "failed to audit remote content reachability");
     if (!inventories) {
@@ -1116,8 +1146,6 @@ inspect_physical(InspectionContext& context, const InspectionRequest& request) {
             *identifiers,
             context.workspace->root,
             false,
-            false,
-            "",
             "failed to authenticate physical history inventory",
             "failed to audit remote content reachability");
         if (!inventories) {
@@ -1275,7 +1303,6 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
          operation == Op::RemoteRestore ||
          operation == Op::RemoteUnknownObjectGet) &&
         (!req.object_identifier || operation == Op::RemoteUnknownObjectGet) &&
-        (!req.epoch_selector || operation == Op::RemoteEpoch) &&
         (!req.content_id || operation == Op::RemoteContent) &&
         (!req.dry_run || operation == Op::RemoteRestore);
     if (!allowed_selectors) {
@@ -1309,20 +1336,16 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
         (!req.commit_id || !history::valid_commit_id(*req.commit_id))) {
         return invalid("requested commit ID is invalid");
     }
+    if (operation == Op::RemoteContent &&
+        (!req.content_id ||
+         (!history::valid_commit_id(*req.content_id) &&
+          !req.content_id->starts_with("k2/")))) {
+        return invalid("requested content ID is invalid");
+    }
     if ((operation == Op::RemoteTree || operation == Op::RemoteStat ||
          operation == Op::RemoteGet || operation == Op::RemoteRestore) &&
         req.commit_id && !history::valid_commit_id(*req.commit_id)) {
         return invalid("requested commit ID is invalid");
-    }
-    if (operation == Op::RemoteContent &&
-        (!req.content_id || !history::valid_commit_id(*req.content_id))) {
-        return invalid("requested content ID is invalid");
-    }
-    if (operation == Op::RemoteEpoch &&
-        (!req.epoch_selector ||
-         (!history::valid_commit_id(*req.epoch_selector) &&
-          !epoch_sequence(*req.epoch_selector)))) {
-        return invalid("requested Epoch ID or sequence is invalid");
     }
     if (req.transfer_concurrency &&
         (*req.transfer_concurrency < 1U ||
@@ -1366,6 +1389,20 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
     }
     context.layout = std::move(*layout);
 
+    std::optional<std::string> requested_content_id = req.content_id;
+    if (operation == Op::RemoteContent) {
+        if (!req.content_id) {
+            return invalid("requested content ID is invalid");
+        }
+        if (history::valid_commit_id(*req.content_id)) {
+            requested_content_id =
+                history_storage::content_object(context.layout, *req.content_id);
+        } else if (!history_storage::is_content_object(context.layout,
+                                                       *req.content_id)) {
+            return invalid("requested content ID is invalid");
+        }
+    }
+
     if (operation == Op::RemoteTree && input.allow_cached_commit &&
         !req.bypass_commit_cache && req.commit_id && !req.head_commit_id &&
         history::valid_commit_id(*req.commit_id) &&
@@ -1397,8 +1434,8 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
     }
     context.workspace = std::move(*workspace);
 
-    if (operation == Op::RemoteEpochs || operation == Op::RemoteEpoch) {
-        return inspect_epochs(input.request, context, operation);
+    if (operation == Op::RemoteRetention) {
+        return inspect_retention(context, operation);
     }
     if (operation == Op::RemoteMarkers || operation == Op::RemoteObjects ||
         operation == Op::RemoteOrphans || operation == Op::RemoteWriters ||
@@ -1429,7 +1466,7 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
         need_complete_history
             ? nullptr
             : (context.hints.frontier ? &*context.hints.frontier : nullptr),
-        context.hints.trusted_marker_identifiers,
+        context.hints.trusted_head_identifiers,
         need_complete_history,
         full_physical_inventory,
         active_commit_cache.ptr);
@@ -1442,12 +1479,11 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
     if (operation == Op::RemoteContents ||
         operation == Op::RemoteContentsAudit ||
         operation == Op::RemoteContent) {
-        auto contents = inspect_contents(
-            *observed,
-            context,
-            operation,
-            operation == Op::RemoteContentsAudit,
-            operation == Op::RemoteContent ? req.content_id : std::nullopt);
+        auto contents = inspect_contents(*observed,
+                                         context,
+                                         operation,
+                                         operation == Op::RemoteContentsAudit,
+                                         requested_content_id);
         if (!contents || operation != Op::RemoteContent) {
             return make_response(operation, std::move(contents));
         }
@@ -1661,6 +1697,7 @@ run_commit_pair_inspection(InspectionInput& input,
             inspection_access_error(operation, std::move(layout.error())));
     }
     context.layout = std::move(*layout);
+
     if (input.allow_cached_commit && !req.bypass_commit_cache &&
         input.commit_cache != nullptr) {
         auto from_cached = history_storage::lookup_cached_commit_by_id(
@@ -1715,7 +1752,7 @@ run_commit_pair_inspection(InspectionInput& input,
                                       context.workspace->root,
                                       false,
                                       nullptr,
-                                      context.hints.trusted_marker_identifiers,
+                                      context.hints.trusted_head_identifiers,
                                       true,
                                       false,
                                       active_commit_cache.ptr);
@@ -1785,8 +1822,6 @@ audit_remote_inventory(transport::Transport& storage,
             *identifiers,
             workspace->root,
             true,
-            true,
-            "failed to authenticate remote Epoch history",
             "failed to authenticate remote history inventory",
             "failed to classify remote content reachability");
         if (!inventories) {

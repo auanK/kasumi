@@ -1,4 +1,6 @@
 #include "history_storage/publication.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/observation/state.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -40,8 +42,13 @@ void add_storage_payload(kasumi::transport::Transport& storage,
     const auto encrypted = kasumi::platform::path::temporary_sibling_path(
         source, "", ".encrypted");
     ASSERT_TRUE(kasumi::crypto::encrypt_file(source, encrypted, key));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     ASSERT_TRUE(kasumi::transport::put(
-        storage, encrypted, kasumi::crypto::content_identifier(key, hash)));
+        storage,
+        encrypted,
+        kasumi::application::history_storage::content_object(
+            layout, kasumi::crypto::content_identifier(key, hash))));
 }
 
 kasumi::runtime::RuntimeData
@@ -103,13 +110,18 @@ void seed_remote_pair(
     const std::filesystem::path& database_path,
     const kasumi::Snapshot& base_tree,
     const kasumi::Snapshot& remote_tree) {
+    const auto history_root = kasumi::hash_hex(kasumi::hasher::hash_string("safeguard-vault"));
     const auto prepared_base =
         kasumi::application::sync::publication::prepare_commit(
-            base_tree, false, 0, {}, 100, key);
+            base_tree, false, history_root, 0, {}, 100, key);
     ASSERT_TRUE(prepared_base.has_value());
+    const auto genesis =
+        kasumi::application::history_storage::retention::make_genesis_retention(
+            history_root, {}, prepared_base->commit_id, 0, key);
+    ASSERT_TRUE(genesis.has_value());
     const auto published_base =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *prepared_base, profile);
+            storage, key, *prepared_base, genesis->state, profile);
     ASSERT_TRUE(published_base.has_value());
 
     ASSERT_TRUE(kasumi::state_storage::initialize(database_path));
@@ -120,6 +132,10 @@ void seed_remote_pair(
             .height = prepared_base->commit.height,
             .commit_id = published_base->head.commit_id,
             .ciphertext_id = published_base->head.ciphertext_id,
+            .history_root = history_root,
+            .head_object_id = published_base->head_object_id,
+            .retention_id = genesis->reference().retention_id,
+            .retention_sequence = 0,
         }));
 
     const std::array base_parents{published_base->head.commit_id};
@@ -127,13 +143,14 @@ void seed_remote_pair(
         kasumi::application::sync::publication::prepare_commit(
             remote_tree,
             true,
+            history_root,
             prepared_base->commit.height,
             base_parents,
             101,
             key);
     ASSERT_TRUE(prepared_remote.has_value());
     ASSERT_TRUE(kasumi::application::sync::publication::publish_commit(
-                    storage, key, *prepared_remote, profile)
+                    storage, key, *prepared_remote, genesis->state, profile)
                     .has_value());
 }
 
@@ -248,13 +265,19 @@ TEST(ReobservationSafeguardTest,
             kasumi::NodeRow{.path = "", .is_directory = true},
             kasumi::NodeRow{.path = "file.txt", .hash = hash_a, .size = 4}}};
 
+    const auto history_root =
+        kasumi::hash_hex(kasumi::hasher::hash_string("safeguard-vault"));
     const auto prepared_base =
         kasumi::application::sync::publication::prepare_commit(
-            base_tree, false, 0, {}, 100, key);
+            base_tree, false, history_root, 0, {}, 100, key);
     ASSERT_TRUE(prepared_base.has_value());
+    const auto genesis =
+        kasumi::application::history_storage::retention::make_genesis_retention(
+            history_root, {}, prepared_base->commit_id, 0, key);
+    ASSERT_TRUE(genesis.has_value());
     const auto published_base =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_base, profile);
+            *storage, key, *prepared_base, genesis->state, profile);
     ASSERT_TRUE(published_base.has_value());
 
     ASSERT_TRUE(kasumi::state_storage::initialize(runtime_data.database_path));
@@ -265,6 +288,10 @@ TEST(ReobservationSafeguardTest,
             .height = prepared_base->commit.height,
             .commit_id = published_base->head.commit_id,
             .ciphertext_id = published_base->head.ciphertext_id,
+            .history_root = history_root,
+            .head_object_id = published_base->head_object_id,
+            .retention_id = genesis->reference().retention_id,
+            .retention_sequence = 0,
         }));
 
     ASSERT_TRUE(kasumi::state_storage::save_file_cache_delta(
@@ -286,6 +313,7 @@ TEST(ReobservationSafeguardTest,
         kasumi::application::sync::publication::prepare_commit(
             remote_tree,
             true,
+            history_root,
             prepared_base->commit.height,
             base_parents,
             101,
@@ -293,7 +321,7 @@ TEST(ReobservationSafeguardTest,
     ASSERT_TRUE(prepared_remote.has_value());
     const auto published_remote =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_remote, profile);
+            *storage, key, *prepared_remote, genesis->state, profile);
     ASSERT_TRUE(published_remote.has_value());
 
     add_storage_payload_text(*storage, workspace, "BBBB", hash_b);

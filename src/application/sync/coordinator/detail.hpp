@@ -1,6 +1,7 @@
 #ifndef KASUMI_APPLICATION_SYNC_COORDINATOR_DETAIL_HPP
 #define KASUMI_APPLICATION_SYNC_COORDINATOR_DETAIL_HPP
 
+#include "history_storage/content_reachability.hpp"
 #include "application/local_roots.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/journal.hpp"
@@ -224,7 +225,8 @@ verify_existing_content(transport::Transport& storage,
                         std::optional<std::uint64_t> size,
                         const platform::Workspace& workspace,
                         std::size_t operation_index,
-                        bool is_pack = false);
+                        history_storage::ContentObjectKind expected_kind =
+                            history_storage::ContentObjectKind::LooseFile);
 
 std::expected<void, Error>
 resume_manifest_repairs(const journal::Paths& paths,

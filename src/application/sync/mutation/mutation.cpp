@@ -1,5 +1,6 @@
 #include "application/sync/mutation/mutation.hpp"
 
+#include "history_storage/remote_layout.hpp"
 #include "crypto/content.hpp"
 #include "crypto/key_derivation.hpp"
 #include "crypto/pack.hpp"
@@ -219,7 +220,9 @@ fetch_decrypt_and_verify(transport::Transport& storage,
                          const std::filesystem::path& error_path,
                          MutationErrorCode not_found_code,
                          std::string_view not_found_detail,
-                         std::string_view decrypt_detail) {
+                         std::string_view decrypt_detail,
+                         crypto::FilePurpose purpose =
+                             crypto::FilePurpose::LooseFile) {
     if (!skip_get) {
         auto downloaded = transport::get(storage, identifier, encrypted);
         if (!downloaded) {
@@ -255,7 +258,7 @@ fetch_decrypt_and_verify(transport::Transport& storage,
         }
     }
 
-    if (!crypto::decrypt_file(encrypted, plaintext, key)) {
+    if (!crypto::decrypt_file(encrypted, plaintext, key, purpose)) {
         return std::unexpected(make_error(MutationErrorCode::CryptoFailure,
                                           std::string(decrypt_detail),
                                           error_path,
@@ -418,7 +421,7 @@ std::expected<void, MutationError> verify_uploaded_content_object(
     const platform::Workspace& workspace,
     std::size_t operation_index,
     const crypto::physical::Digest& ciphertext_digest,
-    bool is_pack,
+    crypto::FilePurpose purpose,
     std::optional<std::size_t> scratch_slot,
     std::optional<crypto::physical::Digest> readback_sha256) {
     auto remote_hash = transport::physical_hash(
@@ -480,18 +483,42 @@ std::expected<void, MutationError> verify_uploaded_content_object(
                        operation_index));
     }
 
+    const auto layout = history_storage::derive_remote_layout(key);
+    const auto raw_identifier =
+        history_storage::parse_content_object(layout, identifier);
     const auto expected_hash = hash_from_hex(plaintext_hash);
-    if (!hash_from_hex(identifier) || !expected_hash) {
+    if (!raw_identifier || !expected_hash) {
         return std::unexpected(make_error(MutationErrorCode::IntegrityMismatch,
                                           "invalid encrypted object identifier",
                                           encrypted,
                                           operation_index));
     }
-    if (is_pack && crypto::pack_identifier(key, *expected_hash) != identifier) {
-        return std::unexpected(make_error(MutationErrorCode::IntegrityMismatch,
-                                          "pack object identifier mismatch",
-                                          encrypted,
-                                          operation_index));
+    const bool id_matches = [&] {
+        switch (purpose) {
+            case crypto::FilePurpose::Pack:
+                return crypto::pack_identifier(key, *expected_hash) ==
+                       *raw_identifier;
+            case crypto::FilePurpose::Anchor:
+                return crypto::anchor_identifier(key, *expected_hash) ==
+                       *raw_identifier;
+            case crypto::FilePurpose::LooseFile:
+            case crypto::FilePurpose::Chunk:
+                return crypto::content_identifier(key, *expected_hash) ==
+                       *raw_identifier;
+            default:
+                return false;
+        }
+    }();
+    if (!id_matches) {
+        return std::unexpected(make_error(
+            MutationErrorCode::IntegrityMismatch,
+            purpose == crypto::FilePurpose::Pack
+                ? "pack object identifier mismatch"
+                : (purpose == crypto::FilePurpose::Anchor
+                       ? "anchor object identifier mismatch"
+                       : "content object identifier mismatch"),
+            encrypted,
+            operation_index));
     }
 
     if (sha256_ref.has_value()) {
@@ -516,8 +543,9 @@ std::expected<void, MutationError> verify_uploaded_content_object(
                     ? MutationErrorCode::IntegrityMismatch
                     : MutationErrorCode::TransportFailure,
                 downloaded.error().code == transport::ErrorCode::ObjectNotFound
-                    ? (is_pack ? "remote pack object missing after upload"
-                               : "remote object missing after upload")
+                    ? (purpose == crypto::FilePurpose::Pack
+                           ? "remote pack object missing after upload"
+                           : "remote object missing after upload")
                     : transport::describe(downloaded.error()),
                 encrypted,
                 operation_index));
@@ -562,7 +590,8 @@ std::expected<void, MutationError> verify_uploaded_content_object(
     remove_temporary_file(encrypted);
     remove_temporary_file(plaintext);
 
-    if (is_pack) {
+    if (purpose == crypto::FilePurpose::Pack ||
+        purpose == crypto::FilePurpose::Anchor) {
         auto downloaded = transport::get(storage, identifier, encrypted);
         if (!downloaded) {
             return std::unexpected(make_error(
@@ -570,7 +599,9 @@ std::expected<void, MutationError> verify_uploaded_content_object(
                     ? MutationErrorCode::IntegrityMismatch
                     : MutationErrorCode::TransportFailure,
                 downloaded.error().code == transport::ErrorCode::ObjectNotFound
-                    ? "remote pack object missing after upload"
+                    ? (purpose == crypto::FilePurpose::Pack
+                           ? "remote pack object missing after upload"
+                           : "remote anchor object missing after upload")
                     : transport::describe(downloaded.error()),
                 encrypted,
                 operation_index));
@@ -581,14 +612,28 @@ std::expected<void, MutationError> verify_uploaded_content_object(
             !ok) {
             return ok;
         }
-        auto verified_pack = crypto::pack::decrypt_and_verify_pack(
-            encrypted, key, *expected_hash, nullptr);
-        if (!verified_pack) {
-            return std::unexpected(
-                make_error(MutationErrorCode::IntegrityMismatch,
-                           verified_pack.error(),
-                           encrypted,
-                           operation_index));
+        if (purpose == crypto::FilePurpose::Pack) {
+            auto verified_pack = crypto::pack::decrypt_and_verify_pack(
+                encrypted, key, *expected_hash, nullptr);
+            if (!verified_pack) {
+                return std::unexpected(
+                    make_error(MutationErrorCode::IntegrityMismatch,
+                               verified_pack.error(),
+                               encrypted,
+                               operation_index));
+            }
+        } else {
+            auto verified_anchor = crypto::pack::load_verified_anchor(
+                encrypted, key, *expected_hash);
+            if (!verified_anchor ||
+                verified_anchor->metadata.file_size != expected_size) {
+                return std::unexpected(make_error(
+                    MutationErrorCode::IntegrityMismatch,
+                    verified_anchor ? "anchor file size mismatch"
+                                    : verified_anchor.error(),
+                    encrypted,
+                    operation_index));
+            }
         }
         if (storage.metrics != nullptr) {
             storage.metrics->upload_verification.readback_objects.fetch_add(
@@ -611,7 +656,8 @@ std::expected<void, MutationError> verify_uploaded_content_object(
                                  encrypted,
                                  MutationErrorCode::IntegrityMismatch,
                                  "remote object missing after upload",
-                                 "failed to decrypt published object");
+                                 "failed to decrypt published object",
+                                 purpose);
     record_readback_bytes(storage, encrypted);
     if (verified && storage.metrics != nullptr) {
         storage.metrics->upload_verification.readback_objects.fetch_add(
@@ -639,8 +685,9 @@ apply_upload(const Operation& operation,
                        source,
                        operation_index));
     }
-    const auto remote_identifier =
-        crypto::content_identifier(key, *expected_hash);
+    const auto layout = history_storage::derive_remote_layout(key);
+    const auto remote_identifier = history_storage::content_object(
+        layout, crypto::content_identifier(key, *expected_hash));
 
     const auto encrypted =
         platform::workspace_file(workspace, operation_index, ".upload.enc");
@@ -701,7 +748,7 @@ apply_upload(const Operation& operation,
                                                workspace,
                                                operation_index,
                                                *reference,
-                                               false,
+                                               crypto::FilePurpose::LooseFile,
                                                std::nullopt,
                                                prepared->ciphertext_digest);
     std::error_code encrypted_remove_error;
@@ -889,8 +936,9 @@ apply_download(const Operation& operation,
                                           destination,
                                           operation_index));
     }
-    const auto remote_identifier =
-        crypto::content_identifier(key, *expected_hash);
+    const auto layout = history_storage::derive_remote_layout(key);
+    const auto remote_identifier = history_storage::content_object(
+        layout, crypto::content_identifier(key, *expected_hash));
 
     auto prep = prepare_download_candidate(operation,
                                            operation_index,
@@ -996,7 +1044,8 @@ apply_download(const Operation& operation,
                                      destination,
                                      MutationErrorCode::RemoteContentMissing,
                                      {},
-                                     "failed to decrypt object");
+                                     "failed to decrypt object",
+                                     crypto::FilePurpose::LooseFile);
         if (!fetched) {
             remove_temporary_file(encrypted);
             remove_temporary_file(candidate);

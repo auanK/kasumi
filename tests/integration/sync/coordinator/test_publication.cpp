@@ -1,7 +1,8 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/history_storage.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -64,7 +65,7 @@ TEST(SyncCoordinatorTest, PrepareCommitTimestampSurvivesCanonicalRoundTrip) {
 
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            tree, false, 0, {}, 123456, key);
+            tree, false, test_history_root(key), 0, {}, 123456, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
     EXPECT_EQ(prepared->commit.created_at, 123456);
 
@@ -125,7 +126,7 @@ TEST(SyncCoordinatorTest,
                        {},
                        nullptr,
                        false,
-                       coord::EpochAdvancementPolicy::ExclusivePublisher);
+                       coord::RetentionAdvancementPolicy::ExclusivePublisher);
     ASSERT_TRUE(executed.has_value()) << executed.error().detail;
     const auto after = kasumi::platform::clock::unix_seconds();
     ASSERT_TRUE(after.has_value()) << after.error();
@@ -144,29 +145,32 @@ TEST(SyncCoordinatorTest,
     EXPECT_GT((**loaded_commit).commit.created_at, 0);
     EXPECT_GE((**loaded_commit).commit.created_at, *before);
     EXPECT_LE((**loaded_commit).commit.created_at, *after);
-    EXPECT_TRUE(kasumi::history::valid_commit_id((*state)->epoch_id));
-    EXPECT_EQ((*state)->epoch_sequence, 0U);
-    const auto latest =
-        kasumi::application::history_storage::epoch::load_latest(
+    EXPECT_TRUE(kasumi::history::valid_commit_id((*state)->retention_id));
+    EXPECT_EQ((*state)->retention_sequence, 0U);
+    const auto loaded_history =
+        kasumi::application::history_storage::load_history(
             *storage, key, runtime_data.database_path.parent_path());
-    ASSERT_TRUE(latest.has_value() && *latest);
-    EXPECT_EQ((*state)->epoch_id, (**latest).reference.epoch_id);
-    EXPECT_EQ((*state)->epoch_sequence, (**latest).reference.sequence);
-    EXPECT_EQ((**latest).value.policy.min_history_depth, 7U);
-    EXPECT_EQ((**latest).value.policy.min_history_age_hours, 9U);
+    ASSERT_TRUE(loaded_history.has_value()) << loaded_history.error().detail;
+    ASSERT_TRUE(loaded_history->retention.has_value());
+    EXPECT_EQ((*state)->retention_id,
+              loaded_history->retention->reference().retention_id);
+    EXPECT_EQ((*state)->retention_sequence,
+              loaded_history->retention->reference().sequence);
+    EXPECT_EQ(loaded_history->retention->state.policy.min_history_depth, 7U);
+    EXPECT_EQ(loaded_history->retention->state.policy.min_history_age_hours,
+              9U);
     const auto remote_objects = kasumi::transport::list(*storage);
     ASSERT_TRUE(remote_objects.has_value());
-    EXPECT_EQ(
-        std::ranges::count_if(
-            *remote_objects,
-            [](const auto& identifier) {
-                return identifier.find('-') != std::string::npos &&
-                       identifier.substr(identifier.rfind('/') + 1).size() ==
-                           85;
-            }),
-        1U);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    EXPECT_EQ(std::ranges::count_if(*remote_objects,
+                                    [&](const auto& identifier) {
+                                        return identifier.starts_with(
+                                            layout.heads_prefix);
+                                    }),
+              1U);
     EXPECT_EQ(kasumi::transport::presence(
-                  *storage, kasumi::crypto::content_identifier(key, hash)),
+                  *storage, remote_content_id(key, kasumi::hash_hex(hash))),
               kasumi::transport::Presence::Present);
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
     EXPECT_TRUE(std::filesystem::is_empty(profile / ".transactions"));
@@ -413,7 +417,7 @@ TEST(SyncCoordinatorTest,
     EXPECT_TRUE(std::filesystem::exists(profile / ".transactions" /
                                         (*pending)->operation_id));
     const auto marker =
-        kasumi::transport::presence(*base, (*pending)->marker_id);
+        kasumi::transport::presence(*base, (*pending)->head_object_id);
     ASSERT_TRUE(marker.has_value());
     EXPECT_EQ(*marker, kasumi::transport::Presence::Present);
     const auto& layout = test_remote_layout();
@@ -425,7 +429,7 @@ TEST(SyncCoordinatorTest,
     const auto commit_puts_before =
         std::ranges::count(state.request_events, "PUT " + commit_object);
     const auto head_puts_before = std::ranges::count(
-        state.request_events, "PUT " + (*pending)->marker_id);
+        state.request_events, "PUT " + (*pending)->head_object_id);
 
     const auto still_unknown = coord::recover_if_needed(runtime, storage, key);
     ASSERT_FALSE(still_unknown.has_value());
@@ -444,10 +448,10 @@ TEST(SyncCoordinatorTest,
     EXPECT_EQ(std::ranges::count(state.request_events, "PUT " + commit_object),
               commit_puts_before);
     EXPECT_EQ(std::ranges::count(state.request_events,
-                                 "PUT " + (*pending)->marker_id),
+                                 "PUT " + (*pending)->head_object_id),
               head_puts_before);
     const auto visible_after_recovery =
-        kasumi::transport::presence(*base, (*pending)->marker_id);
+        kasumi::transport::presence(*base, (*pending)->head_object_id);
     ASSERT_TRUE(visible_after_recovery.has_value());
     EXPECT_EQ(*visible_after_recovery, kasumi::transport::Presence::Present);
     EXPECT_FALSE(std::filesystem::exists(paths->final_path));
@@ -472,14 +476,18 @@ TEST(SyncCoordinatorTest, ConcurrentImmutablePublicationsRemainMultipleHeads) {
     };
     const auto first_tree = branch_tree("first.txt", "one");
     const auto second_tree = branch_tree("second.txt", "two");
+    const auto hroot = test_history_root(key);
     auto root = kasumi::application::sync::publication::prepare_commit(
-        root_tree, false, 0, {}, 100, key);
+        root_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(root.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, root->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     const std::vector<std::string> root_heads{root->commit_id};
     auto first = kasumi::application::sync::publication::prepare_commit(
-        first_tree, true, 0, root_heads, 200, key);
+        first_tree, true, hroot, 0, root_heads, 200, key);
     auto second = kasumi::application::sync::publication::prepare_commit(
-        second_tree, true, 0, root_heads, 200, key);
+        second_tree, true, hroot, 0, root_heads, 200, key);
     ASSERT_TRUE(first.has_value() && second.has_value());
 
     const auto publish = [&](const auto& prepared) {
@@ -494,12 +502,19 @@ TEST(SyncCoordinatorTest, ConcurrentImmutablePublicationsRemainMultipleHeads) {
                 *storage, key, prepared, object->head, local));
         const auto current_layout =
             kasumi::application::history_storage::derive_remote_layout(key);
-        auto marker =
-            kasumi::application::sync::publication::publish_head_marker(
-                *storage, current_layout, object->head, local);
+        const kasumi::application::history_storage::retention::HeadCertificate
+            cert{.commit_id = object->head.commit_id,
+                 .ciphertext_id = object->head.ciphertext_id,
+                 .retention = g0->state};
+        auto sealed =
+            kasumi::application::history_storage::retention::seal_head(cert,
+                                                                       key);
+        ASSERT_TRUE(sealed.has_value());
+        auto marker = kasumi::application::sync::publication::publish_head(
+            *storage, current_layout, key, *sealed, local);
         EXPECT_TRUE(marker.has_value());
-        EXPECT_TRUE(kasumi::application::sync::publication::verify_head_marker(
-            *storage, current_layout, object->head, local));
+        EXPECT_TRUE(kasumi::application::sync::publication::verify_head(
+            *storage, current_layout, key, cert, sealed->reference, local));
     };
     publish(*root);
     publish(*first);
@@ -515,12 +530,13 @@ TEST(SyncCoordinatorTest, ConcurrentImmutablePublicationsRemainMultipleHeads) {
     EXPECT_EQ(heads, expected);
     const auto listing = kasumi::transport::list(*storage);
     ASSERT_TRUE(listing.has_value());
-    EXPECT_EQ(std::ranges::count_if(
-                  *listing,
-                  [](const auto& id) {
-                      return id.find('-') != std::string::npos &&
-                             id.substr(id.rfind('/') + 1).size() == 129;
-                  }),
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    EXPECT_EQ(std::ranges::count_if(*listing,
+                                    [&](const auto& id) {
+                                        return id.starts_with(
+                                            layout.heads_prefix);
+                                    }),
               3);
 }
 
@@ -623,7 +639,7 @@ TEST(SyncCoordinatorTest, AmbiguousContentPutRollsForwardFromVerifiedEffect) {
         coord::execute(runtime_data, storage, key, input, *result);
 
     ASSERT_TRUE(executed.has_value()) << executed.error().detail;
-    EXPECT_EQ(state->put_count, 4U);
+    EXPECT_EQ(state->put_count, 3U);
     EXPECT_FALSE(state->fail_content_put_after_store);
     EXPECT_TRUE(std::filesystem::exists(runtime_data.database_path));
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
@@ -694,18 +710,22 @@ TEST(SyncCoordinatorTest,
     EXPECT_EQ(state->put_count, 2U);
     EXPECT_EQ(state->get_count, 2U);
     EXPECT_FALSE(std::filesystem::exists(profile / "transaction.bin.enc"));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     const auto listing = kasumi::transport::list(storage);
     ASSERT_TRUE(listing.has_value());
     EXPECT_EQ(
         std::ranges::count_if(*listing,
-                              [](const auto& id) {
-                                  return id.find('/') != std::string::npos &&
-                                         id.find('-') == std::string::npos;
+                              [&](const auto& id) {
+                                  return kasumi::application::history_storage::
+                                      parse_commit_object(layout, id)
+                                          .has_value();
                               }),
         1);
-    EXPECT_TRUE(std::ranges::none_of(*listing, [](const auto& id) {
-        return id.find('-') != std::string::npos &&
-               id.substr(id.rfind('/') + 1).size() == 129;
+    EXPECT_TRUE(std::ranges::none_of(*listing, [&](const auto& id) {
+        return kasumi::application::history_storage::parse_head_object(
+                   layout, id)
+            .has_value();
     }));
 }
 
@@ -735,44 +755,73 @@ TEST(SyncCoordinatorTest, StablePublicationPerformsNoListOrPresence) {
 }
 
 TEST(SyncCoordinatorTest, ObservedParentCleanupPreservesConcurrentHeads) {
+    namespace retention = kasumi::application::history_storage::retention;
     AmbiguousPublicationState* state = nullptr;
     auto storage = make_ambiguous_transport(state);
-    const kasumi::application::history_storage::HeadReference parent{
-        .commit_id = std::string(64, 'a'),
-        .ciphertext_id = std::string(64, 'b')};
-    const kasumi::application::history_storage::HeadReference concurrent{
-        .commit_id = parent.commit_id, .ciphertext_id = std::string(64, 'd')};
-    const kasumi::application::history_storage::HeadReference ancestral{
-        .commit_id = std::string(64, 'e'),
-        .ciphertext_id = std::string(64, 'f')};
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+    const auto hroot = test_history_root(key);
     const auto& layout = test_remote_layout();
-    const auto parent_marker =
-        kasumi::application::history_storage::marker_identifier(layout, parent);
-    const auto concurrent_marker =
-        kasumi::application::history_storage::marker_identifier(layout,
-                                                                concurrent);
-    const auto ancestral_marker =
-        kasumi::application::history_storage::marker_identifier(layout,
-                                                                ancestral);
-    state->objects[parent_marker] = {1};
-    state->objects[concurrent_marker] = {2};
-    state->objects[ancestral_marker] = {3};
-    const std::vector<std::string> observed_cleanup_ids{parent.commit_id,
-                                                        ancestral.commit_id};
-    const std::vector<std::string> observed_marker_ids{parent_marker,
-                                                       ancestral_marker};
+
+    const std::string parent_id(64, 'a');
+    const std::string active_id(64, 'c');
+    const std::string concurrent_id(64, 'e');
+    const auto g0 =
+        retention::make_genesis_retention(hroot, {}, parent_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
+
+    const auto make_verified = [&](std::string cid,
+                                   std::string cipher_id,
+                                   std::string tag_fill) {
+        const auto hid = kasumi::application::history_storage::head_object(
+            layout,
+            {.head_id = cid,
+             .ciphertext_tag = std::string(
+                 retention::ciphertext_tag_hex_size, tag_fill[0])});
+        state->objects[hid] = {1};
+        return retention::VerifiedHead{
+            .object_identifier = hid,
+            .physical =
+                {.head_id = cid,
+                 .ciphertext_tag = std::string(
+                     retention::ciphertext_tag_hex_size, tag_fill[0])},
+            .certificate = {.commit_id = cid,
+                            .ciphertext_id = cipher_id,
+                            .retention = g0->state},
+            .retention = *g0,
+        };
+    };
+
+    const auto parent_head =
+        make_verified(parent_id, std::string(64, 'b'), "1");
+    const auto active_head =
+        make_verified(active_id, std::string(64, 'd'), "2");
+    const auto concurrent_head =
+        make_verified(concurrent_id, std::string(64, 'f'), "3");
+    const std::vector<retention::VerifiedHead> all_heads{
+        parent_head, active_head, concurrent_head};
+    const std::vector<std::string> surviving{active_id};
+    const std::vector<kasumi::history::LoadedCommit> commits{
+        {.id = parent_id,
+         .commit = {.history_root = hroot, .height = 0, .parents = {}}},
+        {.id = active_id,
+         .commit = {.history_root = hroot,
+                    .height = 1,
+                    .parents = {parent_id}}},
+        {.id = concurrent_id,
+         .commit = {.history_root = hroot, .height = 0, .parents = {}}},
+    };
 
     const auto pruned =
-        kasumi::application::sync::publication::prune_observed_parent_markers(
-            storage, layout, observed_cleanup_ids, observed_marker_ids);
+        kasumi::application::sync::publication::prune_obsolete_heads(
+            storage, layout, all_heads, *g0, surviving, commits);
 
     ASSERT_TRUE(pruned.has_value()) << pruned.error().detail;
-    EXPECT_EQ(pruned->removed_markers, 2);
-    EXPECT_FALSE(state->objects.contains(parent_marker));
-    EXPECT_FALSE(state->objects.contains(ancestral_marker));
-    EXPECT_TRUE(state->objects.contains(concurrent_marker));
-    EXPECT_EQ(state->list_count, 0);
-    EXPECT_EQ(state->remove_count, 2);
+    EXPECT_EQ(pruned->removed_heads, 1U);
+    EXPECT_FALSE(state->objects.contains(parent_head.object_identifier));
+    EXPECT_TRUE(state->objects.contains(active_head.object_identifier));
+    EXPECT_TRUE(state->objects.contains(concurrent_head.object_identifier));
+    EXPECT_EQ(state->list_count, 0U);
+    EXPECT_EQ(state->remove_count, 1U);
 }
 
 TEST(SyncCoordinatorTest, EmptyPlanPublishesAndPersistsConvergenceCommit) {
@@ -810,32 +859,35 @@ TEST(SyncCoordinatorTest, EmptyPlanPublishesAndPersistsConvergenceCommit) {
         const auto hash = kasumi::crypto::content::hash_file(path);
         ASSERT_TRUE(hash.has_value());
         ASSERT_TRUE(kasumi::transport::put(
-            storage, path, kasumi::crypto::content_identifier(key, *hash)));
+            storage, path, remote_content_id(key, kasumi::hash_hex(*hash))));
     }
 
+    const auto hroot = test_history_root(key);
     const auto root_tree = make_tree({});
     auto root = kasumi::application::sync::publication::prepare_commit(
-        root_tree, false, 0, {}, 100, key);
+        root_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(root.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, root->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     const std::vector<std::string> root_heads{root->commit_id};
     auto first = kasumi::application::sync::publication::prepare_commit(
-        first_tree, true, 0, root_heads, 200, key);
+        first_tree, true, hroot, 0, root_heads, 200, key);
     auto second = kasumi::application::sync::publication::prepare_commit(
-        second_tree, true, 0, root_heads, 200, key);
+        second_tree, true, hroot, 0, root_heads, 200, key);
     ASSERT_TRUE(root.has_value() && first.has_value() && second.has_value());
     const auto root_published =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *root, profile);
+            storage, key, *root, g0->state, profile);
     const auto first_published =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *first, profile);
+            storage, key, *first, g0->state, profile);
     const auto second_published =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *second, profile);
+            storage, key, *second, g0->state, profile);
     ASSERT_TRUE(root_published.has_value());
     ASSERT_TRUE(first_published.has_value());
     ASSERT_TRUE(second_published.has_value());
-    const auto& layout = test_remote_layout();
     std::vector<std::string> heads{first->commit_id, second->commit_id};
     std::ranges::sort(heads);
 
@@ -858,14 +910,20 @@ TEST(SyncCoordinatorTest, EmptyPlanPublishesAndPersistsConvergenceCommit) {
                                       second->commit_id},
              .marked_heads = heads,
              .marked_head_identifiers =
-                 {kasumi::application::history_storage::marker_identifier(
-                      layout, root_published->head),
-                  kasumi::application::history_storage::marker_identifier(
-                      layout, first_published->head),
-                  kasumi::application::history_storage::marker_identifier(
-                      layout, second_published->head)},
+                 {root_published->head_object_id,
+                  first_published->head_object_id,
+                  second_published->head_object_id},
              .logical_heads = heads,
              .ancestral_marked_heads = {root->commit_id},
+             .history_root = hroot,
+             .retention_id = g0->reference().retention_id,
+             .retention_sequence = 0,
+             .retention_policy =
+                 kasumi::reconciliation::RetentionPolicy{
+                     .min_history_depth = g0->state.policy.min_history_depth,
+                     .min_history_age_hours =
+                         g0->state.policy.min_history_age_hours},
+             .retention_anchors = {{.commit_id = root->commit_id, .height = 0}},
              .generation = 1,
              .history_present = true,
              .history_has_conflicts = false},
@@ -902,20 +960,24 @@ TEST(SyncCoordinatorTest, EmptyPlanPublishesAndPersistsConvergenceCommit) {
         EXPECT_EQ((*convergence)->commit.tree.rows[index].is_directory,
                   effective_tree.rows[index].is_directory);
     }
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
     const auto listing = kasumi::transport::list(storage);
     ASSERT_TRUE(listing.has_value());
     EXPECT_EQ(
         std::ranges::count_if(*listing,
-                              [](const auto& id) {
-                                  return id.find('/') != std::string::npos &&
-                                         id.find('-') == std::string::npos;
+                              [&](const auto& id) {
+                                  return kasumi::application::history_storage::
+                                      parse_commit_object(layout, id)
+                                          .has_value();
                               }),
         4);
     EXPECT_EQ(std::ranges::count_if(
                   *listing,
-                  [](const auto& id) {
-                      return id.find('-') != std::string::npos &&
-                             id.substr(id.rfind('/') + 1).size() == 129;
+                  [&](const auto& id) {
+                      return kasumi::application::history_storage::
+                          parse_head_object(layout, id)
+                              .has_value();
                   }),
               1);
 }
@@ -957,11 +1019,11 @@ TEST(SyncCoordinatorTest, PublishedCommitMatchesCandidateTreeMetadata) {
     ASSERT_TRUE(storage.has_value());
     ASSERT_TRUE(kasumi::transport::initialize(*storage));
     const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
-    ASSERT_TRUE(
-        kasumi::transport::put(*storage,
-                               local / "docs" / "alpha.txt",
-                               kasumi::crypto::content_identifier(
-                                   key, kasumi::hasher::hash_string("alpha"))));
+    ASSERT_TRUE(kasumi::transport::put(
+        *storage,
+        local / "docs" / "alpha.txt",
+        remote_content_id(key, kasumi::hash_hex(kasumi::hasher::hash_string(
+                                   "alpha")))));
 
     auto input = empty_publication_input();
     input.local_tree = local_tree;
@@ -983,7 +1045,7 @@ TEST(SyncCoordinatorTest, PublishedCommitMatchesCandidateTreeMetadata) {
                        {},
                        nullptr,
                        false,
-                       coord::EpochAdvancementPolicy::ExclusivePublisher);
+                       coord::RetentionAdvancementPolicy::ExclusivePublisher);
     ASSERT_TRUE(executed) << executed.error().detail;
 
     const auto stored =
@@ -1022,22 +1084,25 @@ TEST(SyncCoordinatorTest,
                                          file_row("a.txt", hash_a, 9),
                                          file_row("b.txt", hash_b, 9),
                                      }};
-    ASSERT_TRUE(kasumi::state_storage::initialize(runtime_data.database_path));
     const auto row_a = *kasumi::find_row(base_tree, "a.txt");
     const auto row_b = *kasumi::find_row(base_tree, "b.txt");
+    auto input = make_base_input(base_tree);
+    seed_reachable_head(storage, key, profile, input);
+    ASSERT_TRUE(kasumi::state_storage::initialize(runtime_data.database_path));
     ASSERT_TRUE(kasumi::state_storage::save_state(
         runtime_data.database_path,
         kasumi::state_storage::StoredState{
             .tree = base_tree,
-            .height = 1,
-            .commit_id = std::string(64, '1'),
+            .height = input.storage.generation,
+            .commit_id = input.storage.logical_heads.front(),
             .ciphertext_id = std::string(64, 'c'),
-            .epoch_id = {},
-            .epoch_sequence = 0,
+            .history_root = input.storage.history_root,
+            .head_object_id = input.storage.marked_head_identifiers.front(),
+            .retention_id = input.storage.retention_id,
+            .retention_sequence = input.storage.retention_sequence,
             .pending_materializations = {row_a, row_b},
         }));
 
-    auto input = make_base_input(base_tree);
     input.pending_materializations = {row_a, row_b};
     input.known_missing_content_objects.insert(hash_a);
     input.known_missing_content_objects.insert(hash_b);
@@ -1081,13 +1146,18 @@ TEST(SyncCoordinatorTest,
                                             dir_row(""),
                                             file_row("a.txt", hash_a, 9),
                                         }};
+    const auto hroot = test_history_root(key);
     auto initial_prepared =
         kasumi::application::sync::publication::prepare_commit(
-            initial_tree, false, 0, {}, 90, key);
+            initial_tree, false, hroot, 0, {}, 90, key);
     ASSERT_TRUE(initial_prepared.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(
+            hroot, {}, initial_prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
     auto initial_published =
         kasumi::application::sync::publication::publish_commit(
-            storage, key, *initial_prepared, local);
+            storage, key, *initial_prepared, g0->state, local);
     ASSERT_TRUE(initial_published.has_value());
 
     const auto row_a = *kasumi::find_row(initial_tree, "a.txt");
@@ -1098,6 +1168,10 @@ TEST(SyncCoordinatorTest,
             .height = initial_prepared->commit.height,
             .commit_id = initial_prepared->commit_id,
             .ciphertext_id = initial_published->head.ciphertext_id,
+            .history_root = hroot,
+            .head_object_id = initial_published->head_object_id,
+            .retention_id = g0->reference().retention_id,
+            .retention_sequence = 0,
             .pending_materializations = {row_a},
         }));
 
@@ -1109,6 +1183,7 @@ TEST(SyncCoordinatorTest,
     auto prepared = kasumi::application::sync::publication::prepare_commit(
         resolved_tree,
         true,
+        hroot,
         initial_prepared->commit.height,
         parent_ids,
         100,
@@ -1118,8 +1193,14 @@ TEST(SyncCoordinatorTest,
         storage, key, *prepared, local);
     ASSERT_TRUE(object.has_value());
     const auto& layout = test_remote_layout();
-    auto marker = kasumi::application::sync::publication::publish_head_marker(
-        storage, layout, object->head, local);
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
+        {.commit_id = object->head.commit_id,
+         .ciphertext_id = object->head.ciphertext_id,
+         .retention = g0->state},
+        key);
+    ASSERT_TRUE(sealed.has_value());
+    auto marker = kasumi::application::sync::publication::publish_head(
+        storage, layout, key, *sealed, local);
     ASSERT_TRUE(marker.has_value());
 
     std::filesystem::create_directories(profile / ".transactions");
@@ -1136,8 +1217,14 @@ TEST(SyncCoordinatorTest,
     record->commit_id = prepared->commit_id;
     record->ciphertext_id = object->head.ciphertext_id;
     record->parent_ids = {initial_prepared->commit_id};
-    record->marker_id = kasumi::application::history_storage::marker_identifier(
-        layout, object->head);
+    record->head_object_id = kasumi::application::history_storage::head_object(
+        layout, sealed->reference);
+    record->history_root = hroot;
+    record->retention_id = g0->reference().retention_id;
+    record->retention_sequence = 0;
+    record->retention_min_history_depth = g0->state.policy.min_history_depth;
+    record->retention_min_history_age_hours =
+        g0->state.policy.min_history_age_hours;
     const auto paths = sync_journal::make_paths(profile);
     ASSERT_TRUE(paths.has_value());
     const auto saved = sync_journal::save(*paths, *record, key);

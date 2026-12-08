@@ -4,6 +4,7 @@
 #include "detail.hpp"
 #include "platform/cancellation.hpp"
 #include "platform/clock.hpp"
+#include "retention.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -85,6 +86,7 @@ start_commit_publication(transport::Transport& storage,
 
     auto prepared = publication::prepare_commit(candidate_shared_tree,
                                                 observed.history_present,
+                                                observed.history_root,
                                                 observed.generation,
                                                 observed.logical_heads,
                                                 commit_time->created_at,
@@ -138,15 +140,21 @@ start_commit_publication(transport::Transport& storage,
     }
 }
 
-std::expected<void, CommitPublicationFailure>
-finish_commit_publication(PendingCommitPublication& pending,
-                          transport::Transport& storage,
-                          const history_storage::RemoteLayout& layout,
-                          std::span<const std::uint8_t, crypto::KEY_SIZE> key,
-                          const std::filesystem::path& workspace,
-                          const journal::Paths& paths,
-                          transaction::Record& record,
-                          journal::Session& journal_session) {
+std::expected<history_storage::retention::VerifiedHead, CommitPublicationFailure>
+finish_commit_publication(
+    PendingCommitPublication& pending,
+    transport::Transport& storage,
+    const history_storage::RemoteLayout& layout,
+    std::span<const std::uint8_t, crypto::KEY_SIZE> key,
+    const std::filesystem::path& workspace,
+    const journal::Paths& paths,
+    transaction::Record& record,
+    journal::Session& journal_session,
+    const reconciliation::StorageState& observed,
+    const std::optional<history_storage::retention::VerifiedRetention>&
+        observed_retention,
+    history_storage::retention::RetentionPolicy genesis_policy,
+    bool allow_pruning) {
     if (!pending.verified_object.valid()) {
         return rollback_publication(
             make_error(ErrorCode::PublicationFailure,
@@ -167,10 +175,31 @@ finish_commit_publication(PendingCommitPublication& pending,
         return {};
     };
 
+    auto prepared_retention =
+        prepare_commit_retention(observed,
+                                 observed_retention,
+                                 *pending.prepared,
+                                 genesis_policy,
+                                 allow_pruning,
+                                 storage,
+                                 key,
+                                 workspace);
+    if (!prepared_retention) {
+        return rollback_publication(std::move(prepared_retention.error()));
+    }
+
+    const auto ref = prepared_retention->reference();
     record.commit_id = pending.prepared->commit_id;
     record.parent_ids = pending.prepared->commit.parents;
+    record.history_root = prepared_retention->state.history_root;
+    record.retention_id = ref.retention_id;
+    record.retention_sequence = ref.sequence;
+    record.retention_min_history_depth =
+        prepared_retention->state.policy.min_history_depth;
+    record.retention_min_history_age_hours =
+        prepared_retention->state.policy.min_history_age_hours;
     if (auto saved = checkpoint(transaction::Phase::CommitPrepared); !saved) {
-        return saved;
+        return std::unexpected(std::move(saved.error()));
     }
 
     publication::PublishObjectResult published;
@@ -187,62 +216,86 @@ finish_commit_publication(PendingCommitPublication& pending,
     }
 
     record.ciphertext_id = published->head.ciphertext_id;
-    record.marker_id = published->marker_id;
     if (auto saved = checkpoint(transaction::Phase::CommitUploaded); !saved) {
-        return saved;
-    }
-    if (auto saved = checkpoint(transaction::Phase::CommitVerified); !saved) {
-        return saved;
+        return std::unexpected(std::move(saved.error()));
     }
 
-    const auto confirm_head_marker = [&](const publication::Error& failed,
+    history_storage::retention::HeadCertificate cert{
+        .commit_id = record.commit_id,
+        .ciphertext_id = record.ciphertext_id,
+        .retention = prepared_retention->state,
+    };
+    auto sealed = history_storage::retention::seal_head(cert, key);
+    if (!sealed) {
+        return rollback_publication(
+            make_error(ErrorCode::PublicationFailure, sealed.error().detail));
+    }
+
+    record.head_object_id =
+        history_storage::head_object(layout, sealed->reference);
+
+    if (auto saved = checkpoint(transaction::Phase::CommitVerified); !saved) {
+        return std::unexpected(std::move(saved.error()));
+    }
+
+    const auto confirm_head_object = [&](const publication::Error& failed,
                                          std::string_view stage)
         -> std::expected<void, CommitPublicationFailure> {
-        auto inspected = publication::inspect_head_marker(
-            storage, layout, published->head, workspace);
+        auto inspected = publication::inspect_head(
+            storage, layout, key, sealed->reference, workspace);
         if (!inspected) {
             return keep_publication_journal(
                 indeterminate_publication(inspected.error(), stage));
         }
-        if (*inspected != publication::HeadMarkerState::Valid) {
+        if (*inspected != publication::HeadObjectState::Valid) {
             return rollback_publication(publication_error(failed));
         }
         return {};
     };
 
-    auto marker_published = publication::publish_head_marker(
-        storage, layout, published->head, workspace);
-    if (!marker_published) {
-        if (auto confirmed = confirm_head_marker(marker_published.error(),
-                                                 "head marker publication");
+    auto head_published =
+        publication::publish_head(storage, layout, key, *sealed, workspace);
+    if (!head_published) {
+        if (auto confirmed = confirm_head_object(
+                head_published.error(), "head publication");
             !confirmed) {
-            return confirmed;
+            return std::unexpected(std::move(confirmed.error()));
         }
     }
     if (auto saved = checkpoint(transaction::Phase::HeadPublished); !saved) {
-        return saved;
+        return std::unexpected(std::move(saved.error()));
     }
 
-    auto head_verified = publication::verify_head_marker(
+    auto head_verified = publication::verify_head(
         storage,
         layout,
-        published->head,
+        key,
+        cert,
+        sealed->reference,
         workspace,
-        marker_published ? marker_published->physical_hash
-                         : std::string_view{});
+        head_published ? head_published->physical_hash : std::string_view{});
     if (!head_verified) {
         if (head_verified.error().code ==
             publication::ErrorCode::VerificationFailure) {
             return rollback_publication(
                 publication_error(head_verified.error()));
         }
-        if (auto confirmed = confirm_head_marker(head_verified.error(),
-                                                 "head marker verification");
+        if (auto confirmed = confirm_head_object(
+                head_verified.error(), "head verification");
             !confirmed) {
-            return confirmed;
+            return std::unexpected(std::move(confirmed.error()));
         }
     }
-    return checkpoint(transaction::Phase::HeadVerified);
+    if (auto saved = checkpoint(transaction::Phase::HeadVerified); !saved) {
+        return std::unexpected(std::move(saved.error()));
+    }
+
+    return history_storage::retention::VerifiedHead{
+        .object_identifier = record.head_object_id,
+        .physical = sealed->reference,
+        .certificate = std::move(cert),
+        .retention = std::move(*prepared_retention),
+    };
 }
 
 } // namespace kasumi::application::sync::coordinator::detail

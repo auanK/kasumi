@@ -1,3 +1,4 @@
+#include "history_storage/remote_layout.hpp"
 #include "application/observation/state.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/coordinator/detail.hpp"
@@ -256,7 +257,9 @@ stage_disposable_journal(SyncNode& node) {
 std::string content_identifier_for_payload(const SyncNode& node,
                                            std::string_view payload) {
     const auto digest = kasumi::hasher::hash_string(payload);
-    return kasumi::crypto::content_identifier(node.key, digest);
+    return kasumi::application::history_storage::content_object(
+        kasumi::application::history_storage::derive_remote_layout(node.key),
+        kasumi::crypto::content_identifier(node.key, digest));
 }
 
 bool contains_identifier(const std::vector<std::string>& list,

@@ -244,8 +244,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(ProfileConnectionReport,
                                                   ready,
                                                   vault_state,
                                                   head_count,
-                                                  epoch_sequence,
-                                                  epoch_id,
+                                                  history_root,
+                                                  retention_sequence,
+                                                  retention_id,
                                                   detail)
 
 NLOHMANN_JSON_SERIALIZE_ENUM(

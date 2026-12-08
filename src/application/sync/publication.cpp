@@ -4,10 +4,13 @@
 #include "history_storage/remote_layout.hpp"
 #include "application/observation/history.hpp"
 #include "platform/clock.hpp"
+#include "platform/random.hpp"
 
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace kasumi::application::sync::publication {
@@ -73,6 +76,7 @@ publish_commit_object(transport::Transport& storage,
 PrepareResult
 prepare_commit(Snapshot tree,
                bool history_present,
+               std::string history_root,
                std::uint64_t observed_height,
                std::span<const std::string> logical_heads,
                std::int64_t created_at,
@@ -92,12 +96,28 @@ prepare_commit(Snapshot tree,
             return std::unexpected(Error{ErrorCode::InvalidInput,
                                          "invalid bootstrap history state"});
         }
-        commit = history::make_bootstrap(std::move(tree),
+        if (history_root.empty()) {
+            auto generated = platform::random::hex_id(HASH_SIZE);
+            if (!generated) {
+                return std::unexpected(
+                    Error{ErrorCode::WorkspaceFailure, generated.error()});
+            }
+            history_root = std::move(*generated);
+        } else if (!history::valid_commit_id(history_root)) {
+            return std::unexpected(
+                Error{ErrorCode::InvalidInput, "invalid genesis history_root"});
+        }
+        commit = history::make_bootstrap(std::move(history_root),
+                                         std::move(tree),
                                          0,
                                          created_at,
                                          std::move(storage),
                                          std::move(authorship));
     } else {
+        if (!history::valid_commit_id(history_root)) {
+            return std::unexpected(
+                Error{ErrorCode::InvalidInput, "invalid commit history_root"});
+        }
         if (logical_heads.empty() || !std::ranges::is_sorted(logical_heads) ||
             std::ranges::adjacent_find(logical_heads) != logical_heads.end() ||
             logical_heads.size() > history::maximum_parent_count ||
@@ -110,7 +130,8 @@ prepare_commit(Snapshot tree,
                                          "invalid history heads or height"});
         }
         commit =
-            history::make_commit(observed_height + 1,
+            history::make_commit(std::move(history_root),
+                                 observed_height + 1,
                                  std::vector<std::string>{logical_heads.begin(),
                                                           logical_heads.end()},
                                  std::move(tree),
@@ -188,6 +209,7 @@ PublishResult
 publish_commit(transport::Transport& storage,
                std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                const PreparedCommit& prepared,
+               const history_storage::retention::RetentionState& retention,
                const std::filesystem::path& workspace_root) {
     auto computed = commit_identifier(key, prepared.commit);
     if (!computed || !history::valid_commit_id(prepared.commit_id) ||
@@ -197,7 +219,7 @@ publish_commit(transport::Transport& storage,
     }
     return history_storage::detail::guard_alloc([&] {
         return history_storage::detail::publish_impl(
-            storage, key, prepared.commit, workspace_root, true);
+            storage, key, prepared.commit, retention, workspace_root, true);
     });
 }
 
@@ -221,48 +243,63 @@ find_reachable_commit(transport::Transport& storage,
                : std::optional<history::LoadedCommit>{std::move(*found)};
 }
 
-PruneMarkersResult prune_current_ancestral_markers(
-    transport::Transport& storage,
-    std::span<const std::uint8_t, crypto::KEY_SIZE> key,
-    const std::filesystem::path& workspace_root) {
-    // A marked ancestor does not become a head again upon receiving
-    // descendants.
-    auto observed =
-        observation::history::observe(storage, key, workspace_root, false);
-    if (!observed) {
-        using ObsCode = observation::history::ErrorCode;
-        ErrorCode code = ErrorCode::InvalidCommit;
-        if (observed.error().code == ObsCode::TransportFailure)
-            code = ErrorCode::TransportFailure;
-        else if (observed.error().code == ObsCode::WorkspaceFailure)
-            code = ErrorCode::WorkspaceFailure;
-        else if (observed.error().code == ObsCode::LimitExceeded)
-            code = ErrorCode::LimitExceeded;
-        return std::unexpected(Error{code, observed.error().detail});
-    }
-    if (observed->ancestral_marked_heads.empty()) {
-        return PruneResult{};
-    }
-    const auto layout = history_storage::derive_remote_layout(key);
-    auto removed = history_storage::remove_marker_variants(
-        storage, layout, observed->ancestral_marked_heads);
-    if (!removed) {
-        return std::unexpected(removed.error());
-    }
-    return PruneResult{.removed_markers = removed->removed};
-}
-
-PruneMarkersResult prune_observed_parent_markers(
+PruneHeadsExpected prune_obsolete_heads(
     transport::Transport& storage,
     const history_storage::RemoteLayout& layout,
-    std::span<const std::string> parent_ids,
-    std::span<const std::string> observed_marker_identifiers) {
-    auto removed = history_storage::remove_marker_variants(
-        storage, layout, parent_ids, observed_marker_identifiers);
+    std::span<const history_storage::retention::VerifiedHead> all_heads,
+    const history_storage::retention::VerifiedRetention& consensus_retention,
+    std::span<const std::string> surviving_active_commit_ids,
+    std::span<const history::LoadedCommit> commits) {
+    std::unordered_map<std::string_view, const history::Commit*> commit_by_id;
+    commit_by_id.reserve(commits.size());
+    for (const auto& loaded : commits) {
+        commit_by_id.emplace(loaded.id, &loaded.commit);
+    }
+
+    const auto is_strict_ancestor = [&](std::string_view ancestor,
+                                        std::string_view descendant) -> bool {
+        if (ancestor == descendant || !commit_by_id.contains(descendant)) {
+            return false;
+        }
+        std::vector<std::string_view> stack{descendant};
+        std::unordered_set<std::string_view> visited;
+        while (!stack.empty()) {
+            const auto current = stack.back();
+            stack.pop_back();
+            const auto it = commit_by_id.find(current);
+            if (it == commit_by_id.end()) {
+                continue;
+            }
+            for (const auto& parent : it->second->parents) {
+                if (parent == ancestor) {
+                    return true;
+                }
+                if (visited.insert(parent).second) {
+                    stack.push_back(parent);
+                }
+            }
+        }
+        return false;
+    };
+
+    auto to_remove = history_storage::retention::plan_safe_head_cleanup(
+        all_heads,
+        consensus_retention,
+        surviving_active_commit_ids,
+        is_strict_ancestor);
+    if (!to_remove) {
+        return std::unexpected(Error{ErrorCode::InvalidCommit,
+                                     to_remove.error().detail});
+    }
+    if (to_remove->empty()) {
+        return PruneHeadsResult{};
+    }
+    auto removed =
+        history_storage::remove_exact_head_objects(storage, layout, *to_remove);
     if (!removed) {
         return std::unexpected(removed.error());
     }
-    return PruneResult{.removed_markers = removed->removed};
+    return PruneHeadsResult{.removed_heads = removed->removed};
 }
 
 } // namespace kasumi::application::sync::publication

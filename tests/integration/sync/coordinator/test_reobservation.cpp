@@ -1,8 +1,9 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
+#include "history_storage/history_storage.hpp"
 #include "history_storage/publication.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
@@ -101,15 +102,21 @@ TEST(ReobservationTest, DetectsNewCiphertextVariantForTheSameLogicalHead) {
     right.storage.logical_heads = left.storage.logical_heads;
     const auto& layout = test_remote_layout();
     left.storage.marked_head_identifiers = {
-        kasumi::application::history_storage::marker_identifier(
+        kasumi::application::history_storage::head_object(
             layout,
-            {.commit_id = std::string(64, 'a'),
-             .ciphertext_id = std::string(64, 'b')})};
+            {.head_id = std::string(64, 'a'),
+             .ciphertext_tag = std::string(
+                 kasumi::application::history_storage::retention::
+                     ciphertext_tag_hex_size,
+                 'b')})};
     right.storage.marked_head_identifiers = {
-        kasumi::application::history_storage::marker_identifier(
+        kasumi::application::history_storage::head_object(
             layout,
-            {.commit_id = std::string(64, 'a'),
-             .ciphertext_id = std::string(64, 'c')})};
+            {.head_id = std::string(64, 'a'),
+             .ciphertext_tag = std::string(
+                 kasumi::application::history_storage::retention::
+                     ciphertext_tag_hex_size,
+                 'c')})};
 
     EXPECT_FALSE(coord::reobservation::same_observation(left, right));
 }
@@ -117,15 +124,15 @@ TEST(ReobservationTest, DetectsNewCiphertextVariantForTheSameLogicalHead) {
 TEST(ReobservationTest, DetectsAuthenticatedEpochPolicyChanges) {
     auto left = empty_publication_input();
     auto right = left;
-    left.storage.epoch_vault_id = std::string(64, 'v');
-    left.storage.epoch_id = std::string(64, 'e');
-    left.storage.epoch_sequence = 3;
-    left.storage.epoch_policy = kasumi::reconciliation::EpochRetentionPolicy{
+    left.storage.history_root = std::string(64, 'v');
+    left.storage.retention_id = std::string(64, 'e');
+    left.storage.retention_sequence = 3;
+    left.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
         .min_history_depth = 1, .min_history_age_hours = 6};
-    right.storage.epoch_vault_id = left.storage.epoch_vault_id;
-    right.storage.epoch_id = left.storage.epoch_id;
-    right.storage.epoch_sequence = left.storage.epoch_sequence;
-    right.storage.epoch_policy = kasumi::reconciliation::EpochRetentionPolicy{
+    right.storage.history_root = left.storage.history_root;
+    right.storage.retention_id = left.storage.retention_id;
+    right.storage.retention_sequence = left.storage.retention_sequence;
+    right.storage.retention_policy = kasumi::reconciliation::RetentionPolicy{
         .min_history_depth = 5, .min_history_age_hours = 24};
 
     EXPECT_FALSE(coord::reobservation::same_observation(left, right));
@@ -137,14 +144,16 @@ TEST(ReobservationTest, MissingKnownBaseHistoryFailsClosed) {
     kasumi::test::write_text(local / "base.txt", "base");
     const auto tree = app_obs::collect_local_tree(local);
     ASSERT_TRUE(tree.has_value()) << tree.error();
-    const auto commit = kasumi::history::make_bootstrap(*tree, 0);
+    const auto hroot = test_history_root(key);
+    const auto commit = kasumi::history::make_bootstrap(hroot, *tree, 0);
     ASSERT_TRUE(commit.has_value()) << commit.error().detail;
     const auto id = authenticated_commit_id(key, *commit);
     ASSERT_TRUE(init_and_save_state(runtime_data.database_path,
                                     {.tree = *tree,
                                      .height = 0,
                                      .commit_id = id,
-                                     .ciphertext_id = std::string(64, 'c')}));
+                                     .ciphertext_id = std::string(64, 'c'),
+                                     .history_root = hroot}));
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
     const auto observed = app_obs::collect_reconciliation_input(
@@ -165,28 +174,31 @@ TEST(ReobservationTest, AuditStorageObjectsDisablesTrustedMarkerShortcut) {
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
 
-    const auto commit = kasumi::history::make_bootstrap(*tree, 0);
-    ASSERT_TRUE(commit.has_value()) << commit.error().detail;
+    const auto hroot = test_history_root(key);
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            *tree, false, 0, {}, 100, key);
+            *tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared, profile);
+            *storage, key, *prepared, g0->state, profile);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
-    ASSERT_TRUE(
-        init_and_save_state(runtime_data.database_path,
-                            {.tree = *tree,
-                             .height = prepared->commit.height,
-                             .commit_id = published->head.commit_id,
-                             .ciphertext_id = published->head.ciphertext_id}));
+    ASSERT_TRUE(init_and_save_state(
+        runtime_data.database_path,
+        {.tree = *tree,
+         .height = prepared->commit.height,
+         .commit_id = published->head.commit_id,
+         .ciphertext_id = published->head.ciphertext_id,
+         .history_root = hroot,
+         .head_object_id = published->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0}));
 
-    const auto marker_id =
-        kasumi::application::history_storage::marker_identifier(
-            kasumi::application::history_storage::derive_remote_layout(key),
-            published->head);
-    kasumi::test::write_text(storage_path / marker_id, "corrupt marker bytes");
+    kasumi::test::write_text(storage_path / published->head_object_id,
+                             "corrupt marker bytes");
 
     const auto observed = app_obs::collect_reconciliation_input(
         runtime_data, *storage, key, true);
@@ -231,26 +243,33 @@ TEST(ReobservationTest, KnownBaseNoLongerReachableFailsClosed) {
     kasumi::test::write_text(local / "base.txt", "base");
     const auto tree = app_obs::collect_local_tree(local);
     ASSERT_TRUE(tree.has_value()) << tree.error();
-    const auto base = kasumi::history::make_bootstrap(*tree, 0);
+    const auto hroot = test_history_root(key);
+    const auto base = kasumi::history::make_bootstrap(hroot, *tree, 0);
     ASSERT_TRUE(base.has_value()) << base.error().detail;
     const auto base_id = authenticated_commit_id(key, *base);
-    const auto unrelated = kasumi::history::make_empty_bootstrap();
+    const auto unrelated = kasumi::history::make_empty_bootstrap(hroot);
     ASSERT_TRUE(unrelated.has_value()) << unrelated.error().detail;
+    const auto unrelated_id = authenticated_commit_id(key, *unrelated);
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, base_id, 0, key);
+    const auto g_unrelated = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, unrelated_id, 0, key);
+    ASSERT_TRUE(g0.has_value() && g_unrelated.has_value());
     ASSERT_TRUE(init_and_save_state(runtime_data.database_path,
                                     {.tree = *tree,
                                      .height = 0,
                                      .commit_id = base_id,
-                                     .ciphertext_id = std::string(64, 'c')}));
+                                     .ciphertext_id = std::string(64, 'c'),
+                                     .history_root = hroot}));
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
+    const auto pub_base = kasumi::application::history_storage::publish_commit(
+        *storage, key, *base, g0->state, profile);
+    ASSERT_TRUE(pub_base.has_value());
     ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
-        *storage, key, *base, profile));
-    ASSERT_TRUE(kasumi::application::history_storage::publish_commit(
-        *storage, key, *unrelated, profile));
-    const auto& layout = test_remote_layout();
-    const std::vector<std::string> old_head{base_id};
-    ASSERT_TRUE(kasumi::application::history_storage::remove_marker_variants(
-        *storage, layout, old_head));
+        *storage, key, *unrelated, g_unrelated->state, profile));
+    ASSERT_TRUE(
+        kasumi::transport::remove(*storage, pub_base->head_object_id));
 
     const auto observed = app_obs::collect_reconciliation_input(
         runtime_data, *storage, key, true);
@@ -292,13 +311,20 @@ TEST(ReobservationTest,
     kasumi::finalize_snapshot(*tree);
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            *tree, false, 0, {}, 100, key);
+            *tree, false, {}, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(prepared->commit.history_root,
+                               {},
+                               prepared->commit_id,
+                               0,
+                               key);
+    ASSERT_TRUE(g0.has_value());
     auto storage = open_initialized_storage(storage_path);
     ASSERT_TRUE(storage.has_value());
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared, profile);
+            *storage, key, *prepared, g0->state, profile);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
 
     ASSERT_TRUE(
@@ -367,11 +393,12 @@ TEST(ReobservationTest,
         make_coordinator_env("late-missing-replan");
 
     const auto missing_hash = kasumi::hasher::hash_string("unavailable");
+    const auto hroot = test_history_root(key);
     auto remote_tree =
         make_snapshot({file_row("missing.txt", missing_hash, 11)});
     const auto prepared =
         kasumi::application::sync::publication::prepare_commit(
-            remote_tree, false, 0, {}, 100, key);
+            remote_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().detail;
     const auto* prepared_missing =
         kasumi::find_row(prepared->commit.tree, "missing.txt");
@@ -379,9 +406,12 @@ TEST(ReobservationTest,
     EXPECT_EQ(prepared_missing->mtime, 0);
     auto base = open_initialized_storage(storage_path);
     ASSERT_TRUE(base.has_value());
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
     const auto published =
         kasumi::application::sync::publication::publish_commit(
-            *base, key, *prepared, profile);
+            *base, key, *prepared, g0->state, profile);
     ASSERT_TRUE(published.has_value()) << published.error().detail;
 
     kasumi::test::write_text(local / "independent.txt", "independent work");
@@ -389,7 +419,7 @@ TEST(ReobservationTest,
     state.base = &*base;
     state.storage_root = storage_path;
     state.missing_get_identifier =
-        kasumi::crypto::content_identifier(key, missing_hash);
+        remote_content_id(key, kasumi::hash_hex(missing_hash));
     state.forced_present_identifier = state.missing_get_identifier;
     auto storage = make_reobserve_transport(state);
 
@@ -472,6 +502,7 @@ TEST(ReobservationTest,
         kasumi::application::sync::publication::prepare_commit(
             timeout_tree,
             true,
+            hroot,
             (*restored_state)->height,
             parent_ids,
             1234,
@@ -479,11 +510,11 @@ TEST(ReobservationTest,
     ASSERT_TRUE(timeout_commit.has_value()) << timeout_commit.error().detail;
     const auto timeout_published =
         kasumi::application::sync::publication::publish_commit(
-            context.storage, key, *timeout_commit, local);
+            context.storage, key, *timeout_commit, g0->state, local);
     ASSERT_TRUE(timeout_published.has_value())
         << timeout_published.error().detail;
     const auto timeout_identifier =
-        kasumi::crypto::content_identifier(key, timeout_hash);
+        remote_content_id(key, kasumi::hash_hex(timeout_hash));
     state.missing_get_identifier = timeout_identifier;
     state.missing_content_error = kasumi::transport::ErrorCode::Timeout;
     state.forced_present_identifier = timeout_identifier;
@@ -522,10 +553,7 @@ TEST(ReobservationTest,
 
         const auto tree = app_obs::collect_local_tree(local);
         ASSERT_TRUE(tree.has_value()) << tree.error();
-        const auto commit = kasumi::history::make_bootstrap(*tree, 0);
-        ASSERT_TRUE(commit.has_value()) << commit.error().detail;
         const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
-        const auto commit_id = authenticated_commit_id(key, *commit);
         auto base = kasumi::transport::open_transport(storage_path.string());
         ASSERT_TRUE(base.has_value());
         ASSERT_TRUE(kasumi::transport::initialize(*base));
@@ -542,11 +570,18 @@ TEST(ReobservationTest,
             ASSERT_TRUE(kasumi::transport::put(
                 *base,
                 encrypted_content,
-                kasumi::crypto::content_identifier(key, row.hash)));
+                remote_content_id(key, kasumi::hash_hex(row.hash))));
         }
+        const auto hroot = test_history_root(key);
+        const auto commit_k2 = kasumi::history::make_bootstrap(hroot, *tree, 0);
+        ASSERT_TRUE(commit_k2.has_value());
+        const auto commit_id_k2 = authenticated_commit_id(key, *commit_k2);
+        const auto g0 = kasumi::application::history_storage::retention::
+            make_genesis_retention(hroot, {}, commit_id_k2, 0, key);
+        ASSERT_TRUE(g0.has_value());
         const auto published =
             kasumi::application::history_storage::publish_commit(
-                *base, key, *commit, profile);
+                *base, key, *commit_k2, g0->state, profile);
         ASSERT_TRUE(published.has_value()) << published.error().detail;
         const auto runtime_data = make_runtime(profile, local, storage_path);
         ASSERT_TRUE(
@@ -555,8 +590,12 @@ TEST(ReobservationTest,
             runtime_data.database_path,
             {.tree = *tree,
              .height = 0,
-             .commit_id = commit_id,
-             .ciphertext_id = published->head.ciphertext_id}));
+             .commit_id = commit_id_k2,
+             .ciphertext_id = published->head.ciphertext_id,
+             .history_root = hroot,
+             .head_object_id = published->head_object_id,
+             .retention_id = g0->reference().retention_id,
+             .retention_sequence = 0}));
 
         ReobserveTransportState state{};
         state.base = &*base;
@@ -607,18 +646,13 @@ TEST(ReobservationTest,
                 ? test_layout.heads_prefix.substr(
                       0, test_layout.heads_prefix.size() - 1)
                 : test_layout.heads_prefix;
-        const std::string epochs_dir =
-            test_layout.epochs_prefix.ends_with('/')
-                ? test_layout.epochs_prefix.substr(
-                      0, test_layout.epochs_prefix.size() - 1)
-                : test_layout.epochs_prefix;
 
         EXPECT_EQ(state.presence_count, 1U);
         EXPECT_EQ(state.presence_batch_count, 0U);
         EXPECT_EQ(state.full_list_count, 0U);
-        EXPECT_EQ(state.list_count, 2U);
-        EXPECT_EQ(state.prefix_list_count, 2U);
-        EXPECT_EQ(state.get_count, 0U);
+        EXPECT_EQ(state.list_count, 1U);
+        EXPECT_EQ(state.prefix_list_count, 1U);
+        EXPECT_EQ(state.get_count, 1U);
         EXPECT_EQ(state.put_count, 0U);
         EXPECT_EQ(state.physical_hash_count, 0U);
         EXPECT_EQ(state.remove_count, 0U);
@@ -637,8 +671,9 @@ TEST(ReobservationTest,
         reset_counts();
         kasumi::test::write_text(local / "new.txt", "new");
         state.require_local_change_overlap = true;
+        app_obs::LocalObservationSession session;
         observed = app_obs::collect_reconciliation_input(
-            runtime_data, storage, key, false, {}, nullptr, [&] {
+            runtime_data, storage, key, false, {}, &session, [&] {
                 std::lock_guard lock(state.mutex);
                 state.local_change_observed = true;
                 state.condition.notify_all();
@@ -652,18 +687,21 @@ TEST(ReobservationTest,
         stable = coord::reobservation::stabilize(
             runtime_data, storage, key, *observed, *result);
         ASSERT_TRUE(stable.has_value()) << stable.error().detail;
-        ASSERT_TRUE(coord::execute(
-            runtime_data, storage, key, stable->input, stable->result));
+        ASSERT_TRUE(coord::execute(runtime_data,
+                                   storage,
+                                   key,
+                                   stable->input,
+                                   stable->result,
+                                   &session));
         EXPECT_EQ(state.presence_count, 2U);
         EXPECT_EQ(state.presence_batch_count, 0U);
         EXPECT_EQ(state.full_list_count, 0U);
         EXPECT_EQ(state.initialize_count, 0U);
-        EXPECT_EQ(state.prefix_list_count, 4U);
+        EXPECT_EQ(state.prefix_list_count, 2U);
         EXPECT_EQ(state.listed_prefixes,
-                  (std::vector<std::string>{
-                      heads_dir, epochs_dir, heads_dir, epochs_dir}));
-        EXPECT_EQ(state.get_count, 0U);
-        EXPECT_EQ(state.marker_get_count, 0U);
+                  (std::vector<std::string>{heads_dir, heads_dir}));
+        EXPECT_EQ(state.get_count, 2U);
+        EXPECT_EQ(state.marker_get_count, 2U);
         EXPECT_EQ(state.commit_get_count, 0U);
         EXPECT_EQ(state.put_count, 3U);
         EXPECT_EQ(state.physical_hash_count, 3U);
@@ -684,38 +722,45 @@ TEST(ReobservationTest,
             return static_cast<std::size_t>(
                 std::ranges::distance(state.request_events.begin(), found));
         };
-        const auto content_put = request_index([](std::string_view event) {
+        const auto content_put = request_index([&](std::string_view event) {
             return event.starts_with("PUT ") &&
-                   event.substr(4).find('/') == std::string_view::npos;
+                   kasumi::application::history_storage::is_content_object(
+                       test_layout, event.substr(4));
         });
-        const auto content_hash = request_index([](std::string_view event) {
+        const auto content_hash = request_index([&](std::string_view event) {
             return event.starts_with("HASH ") &&
-                   event.substr(5).find('/') == std::string_view::npos;
+                   kasumi::application::history_storage::is_content_object(
+                       test_layout, event.substr(5));
         });
-        const auto commit_put = request_index([](std::string_view event) {
+        const auto commit_put = request_index([&](std::string_view event) {
             return event.starts_with("PUT ") &&
-                   event.substr(4).find('/') != std::string_view::npos &&
-                   event.find('-') == std::string_view::npos;
+                   kasumi::application::history_storage::parse_commit_object(
+                       test_layout, event.substr(4))
+                       .has_value();
         });
-        const auto commit_hash = request_index([](std::string_view event) {
+        const auto commit_hash = request_index([&](std::string_view event) {
             return event.starts_with("HASH ") &&
-                   event.substr(5).find('/') != std::string_view::npos &&
-                   event.find('-') == std::string_view::npos;
+                   kasumi::application::history_storage::parse_commit_object(
+                       test_layout, event.substr(5))
+                       .has_value();
         });
-        const auto head_put = request_index([](std::string_view event) {
+        const auto head_put = request_index([&](std::string_view event) {
             return event.starts_with("PUT ") &&
-                   (event.find('-') != std::string_view::npos &&
-                    event.substr(event.rfind('/') + 1).size() == 129);
+                   kasumi::application::history_storage::parse_head_object(
+                       test_layout, event.substr(4))
+                       .has_value();
         });
-        const auto head_hash = request_index([](std::string_view event) {
+        const auto head_hash = request_index([&](std::string_view event) {
             return event.starts_with("HASH ") &&
-                   (event.find('-') != std::string_view::npos &&
-                    event.substr(event.rfind('/') + 1).size() == 129);
+                   kasumi::application::history_storage::parse_head_object(
+                       test_layout, event.substr(5))
+                       .has_value();
         });
-        const auto cleanup = request_index([](std::string_view event) {
+        const auto cleanup = request_index([&](std::string_view event) {
             return event.starts_with("DELETE ") &&
-                   (event.find('-') != std::string_view::npos &&
-                    event.substr(event.rfind('/') + 1).size() == 129);
+                   kasumi::application::history_storage::parse_head_object(
+                       test_layout, event.substr(7))
+                       .has_value();
         });
         EXPECT_LT(content_put, content_hash);
         EXPECT_LT(commit_put, commit_hash);
@@ -729,11 +774,13 @@ TEST(ReobservationTest,
         state.require_local_change_overlap = false;
         for (std::size_t index = 0; index < 3U; ++index) {
             const auto path = "batch-" + std::to_string(index) + ".txt";
-            kasumi::test::write_text(local / path,
-                                     "batch-content-" + std::to_string(index));
+            kasumi::test::write_text(
+                local / path,
+                std::string(257U * 1024U, static_cast<char>('a' + index)));
         }
+        app_obs::LocalObservationSession batch_session;
         observed = app_obs::collect_reconciliation_input(
-            runtime_data, storage, key, false);
+            runtime_data, storage, key, false, {}, &batch_session);
         ASSERT_TRUE(observed.has_value()) << observed.error().detail;
         result = kasumi::reconciliation::reconcile(*observed);
         ASSERT_TRUE(result.has_value()) << result.error().detail;
@@ -747,12 +794,16 @@ TEST(ReobservationTest,
                                                    kasumi::Action::Upload;
                                         }),
                   3U);
-        ASSERT_TRUE(coord::execute(
-            runtime_data, storage, key, stable->input, stable->result));
+        ASSERT_TRUE(coord::execute(runtime_data,
+                                   storage,
+                                   key,
+                                   stable->input,
+                                   stable->result,
+                                   &batch_session));
         EXPECT_EQ(state.presence_count, 2U);
         EXPECT_EQ(state.presence_batch_count, 0U);
         EXPECT_EQ(state.full_list_count, 0U);
-        EXPECT_EQ(state.prefix_list_count, 4U);
+        EXPECT_EQ(state.prefix_list_count, 2U);
         EXPECT_EQ(state.put_count, 5U);
         EXPECT_EQ(state.physical_hash_count, 5U);
         EXPECT_EQ(state.remove_count, 1U);
@@ -855,14 +906,18 @@ TEST(ReobservationTest,
     const kasumi::Snapshot base_tree{
         .rows = {dir_row(""), file_row("file.txt", hash_a, 4)}};
 
+    const auto hroot = test_history_root(key);
     // Prepare and publish base commit
     const auto prepared_base =
         kasumi::application::sync::publication::prepare_commit(
-            base_tree, false, 0, {}, 100, key);
+            base_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared_base.has_value()) << prepared_base.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared_base->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
     const auto published_base =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_base, profile);
+            *storage, key, *prepared_base, g0->state, profile);
     ASSERT_TRUE(published_base.has_value()) << published_base.error().detail;
 
     // Save base state to DB
@@ -873,6 +928,10 @@ TEST(ReobservationTest,
             .height = prepared_base->commit.height,
             .commit_id = published_base->head.commit_id,
             .ciphertext_id = published_base->head.ciphertext_id,
+            .history_root = hroot,
+            .head_object_id = published_base->head_object_id,
+            .retention_id = g0->reference().retention_id,
+            .retention_sequence = 0,
         }));
 
     // Prepare and publish remote commit updating file.txt to "CCCC"
@@ -883,6 +942,7 @@ TEST(ReobservationTest,
         kasumi::application::sync::publication::prepare_commit(
             remote_tree,
             true,
+            hroot,
             prepared_base->commit.height,
             base_parents,
             101,
@@ -890,7 +950,7 @@ TEST(ReobservationTest,
     ASSERT_TRUE(prepared_remote.has_value()) << prepared_remote.error().detail;
     const auto published_remote =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_remote, profile);
+            *storage, key, *prepared_remote, g0->state, profile);
     ASSERT_TRUE(published_remote.has_value())
         << published_remote.error().detail;
 
@@ -987,14 +1047,18 @@ TEST(ReobservationTest,
     const kasumi::Snapshot base_tree{
         .rows = {dir_row(""), file_row("file.txt", hash_a, 4)}};
 
+    const auto hroot = test_history_root(key);
     // Prepare and publish base commit
     const auto prepared_base =
         kasumi::application::sync::publication::prepare_commit(
-            base_tree, false, 0, {}, 100, key);
+            base_tree, false, hroot, 0, {}, 100, key);
     ASSERT_TRUE(prepared_base.has_value()) << prepared_base.error().detail;
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, prepared_base->commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value()) << g0.error().detail;
     const auto published_base =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_base, profile);
+            *storage, key, *prepared_base, g0->state, profile);
     ASSERT_TRUE(published_base.has_value()) << published_base.error().detail;
 
     // Save base state to DB
@@ -1005,6 +1069,10 @@ TEST(ReobservationTest,
             .height = prepared_base->commit.height,
             .commit_id = published_base->head.commit_id,
             .ciphertext_id = published_base->head.ciphertext_id,
+            .history_root = hroot,
+            .head_object_id = published_base->head_object_id,
+            .retention_id = g0->reference().retention_id,
+            .retention_sequence = 0,
         }));
 
     // Prepare and publish remote commit deleting file.txt
@@ -1014,6 +1082,7 @@ TEST(ReobservationTest,
         kasumi::application::sync::publication::prepare_commit(
             remote_tree,
             true,
+            hroot,
             prepared_base->commit.height,
             base_parents,
             101,
@@ -1021,7 +1090,7 @@ TEST(ReobservationTest,
     ASSERT_TRUE(prepared_remote.has_value()) << prepared_remote.error().detail;
     const auto published_remote =
         kasumi::application::sync::publication::publish_commit(
-            *storage, key, *prepared_remote, profile);
+            *storage, key, *prepared_remote, g0->state, profile);
     ASSERT_TRUE(published_remote.has_value())
         << published_remote.error().detail;
 
@@ -1089,14 +1158,18 @@ TEST(ReobservationTest,
     auto base_tree = make_snapshot({
         auth_row,
     });
-    const auto commit = kasumi::history::make_bootstrap(base_tree, 0);
+    const auto hroot = test_history_root(key);
+    const auto commit = kasumi::history::make_bootstrap(hroot, base_tree, 0);
     ASSERT_TRUE(commit.has_value());
     const auto commit_id = authenticated_commit_id(key, *commit);
+    const auto g0 = kasumi::application::history_storage::retention::
+        make_genesis_retention(hroot, {}, commit_id, 0, key);
+    ASSERT_TRUE(g0.has_value());
 
     auto base = open_initialized_storage(storage_path);
     ASSERT_TRUE(base.has_value());
     const auto published = kasumi::application::history_storage::publish_commit(
-        *base, key, *commit, profile);
+        *base, key, *commit, g0->state, profile);
     ASSERT_TRUE(published.has_value());
 
     ASSERT_TRUE(
@@ -1105,6 +1178,10 @@ TEST(ReobservationTest,
                              .height = 0,
                              .commit_id = commit_id,
                              .ciphertext_id = published->head.ciphertext_id,
+                             .history_root = hroot,
+                             .head_object_id = published->head_object_id,
+                             .retention_id = g0->reference().retention_id,
+                             .retention_sequence = 0,
                              .pending_materializations = {auth_row}}));
 
     ReobserveTransportState state{};

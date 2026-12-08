@@ -68,8 +68,6 @@ using Op = InspectionOperation;
             throw HttpError{422, err.detail, "destination_invalid"};
         case E::RemoteContentInvalid:
             throw HttpError{422, err.detail, "remote_content_invalid"};
-        case E::RemoteEpochNotFound:
-            throw HttpError{404, err.detail, "remote_epoch_not_found"};
         case E::RuntimeFailure:
         case E::RemoteObservationFailure:
         default:
@@ -473,7 +471,7 @@ void register_remote_routes(httplib::Server& server, const WebContext& ctx) {
                }));
     server.Get(
         "/v1/remote/([^/]+)/"
-        "(summary|heads|commits|tree|stat|log|objects|orphans|writers|epochs|"
+        "(summary|heads|commits|tree|stat|log|objects|orphans|writers|retention|"
         "health|unknown-objects)(?:/([^/]+))?",
         json_route([ctx](const auto& req) -> Json {
             static const std::map<std::string, Op> operations{
@@ -487,7 +485,7 @@ void register_remote_routes(httplib::Server& server, const WebContext& ctx) {
                 {"unknown-objects", Op::RemoteUnknownObjects},
                 {"orphans", Op::RemoteOrphans},
                 {"writers", Op::RemoteWriters},
-                {"epochs", Op::RemoteEpochs},
+                {"retention", Op::RemoteRetention},
                 {"health", Op::RemoteHealth}};
             InspectionRequest query{.operation =
                                         operations.at(req.matches[2].str()),

@@ -1,7 +1,7 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/journal.hpp"
@@ -1208,17 +1208,20 @@ TEST(ReconciliationTest, UnicodeMissingObjectPathsPreserveRecoverySources) {
 TEST(ReconciliationTest, LogicalHeadOrderDoesNotChangeReconciliationResult) {
     auto tree = make_snapshot({});
 
-    const auto commit_r = kasumi::history::make_commit(0, {}, tree, 1);
+    const auto hroot = std::string(64, 'e');
+    const auto commit_r = kasumi::history::make_commit(hroot, 0, {}, tree, 1);
     ASSERT_TRUE(commit_r.has_value()) << commit_r.error().detail;
     const auto id_r = kasumi::history::compute_id(*commit_r);
     ASSERT_TRUE(id_r.has_value()) << id_r.error().detail;
 
-    const auto commit_a = kasumi::history::make_commit(1, {*id_r}, tree, 2);
+    const auto commit_a =
+        kasumi::history::make_commit(hroot, 1, {*id_r}, tree, 2);
     ASSERT_TRUE(commit_a.has_value()) << commit_a.error().detail;
     const auto id_a = kasumi::history::compute_id(*commit_a);
     ASSERT_TRUE(id_a.has_value()) << id_a.error().detail;
 
-    const auto commit_b = kasumi::history::make_commit(1, {*id_r}, tree, 3);
+    const auto commit_b =
+        kasumi::history::make_commit(hroot, 1, {*id_r}, tree, 3);
     ASSERT_TRUE(commit_b.has_value()) << commit_b.error().detail;
     const auto id_b = kasumi::history::compute_id(*commit_b);
     ASSERT_TRUE(id_b.has_value()) << id_b.error().detail;

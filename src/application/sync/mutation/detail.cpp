@@ -331,13 +331,16 @@ prepare_upload_ciphertext(const transaction::Operation& operation,
         return std::unexpected(ok.error());
     }
 
+    const auto aux_filename = crypto::sanitize_aux_filename(
+        platform::path::to_logical_utf8(operation.path));
     std::string encryption_error;
     auto encrypted_file =
         crypto::encrypt_file_with_hashes(source,
                                          destination,
                                          key,
-                                         crypto::FilePurpose::Content,
-                                         &encryption_error);
+                                         crypto::FilePurpose::LooseFile,
+                                         &encryption_error,
+                                         aux_filename);
     if (!encrypted_file) {
         return std::unexpected(make_error(
             MutationErrorCode::CryptoFailure,

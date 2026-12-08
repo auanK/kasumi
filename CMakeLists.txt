@@ -668,7 +668,7 @@ add_library(kasumi_application STATIC
     src/application/sync/coordinator/content_recovery.cpp
     src/application/sync/coordinator/download_execution.cpp
     src/application/sync/coordinator/downloads.cpp
-    src/application/sync/coordinator/epochs.cpp
+    src/application/sync/coordinator/retention.cpp
     src/application/sync/coordinator/finalization.cpp
     src/application/sync/coordinator/materialization.cpp
     src/application/sync/coordinator/preparation.cpp

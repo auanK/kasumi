@@ -1,7 +1,7 @@
 #include "support.hpp"
 
-#include "history_storage/epoch.hpp"
 #include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/observation/history.hpp"
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/coordinator/detail.hpp"
@@ -236,11 +236,16 @@ TEST(SyncCoordinatorTest,
     record->phase = kasumi::transaction::Phase::CleanupCompleted;
     record->commit_id = std::string(64, 'a');
     record->ciphertext_id = std::string(64, 'b');
-    record->marker_id = kasumi::application::history_storage::marker_identifier(
-        kasumi::application::history_storage::derive_remote_layout(key),
+    const auto verified = set_test_genesis_retention(*record, key);
+    auto sealed = kasumi::application::history_storage::retention::seal_head(
         {.commit_id = record->commit_id,
-         .ciphertext_id = record->ciphertext_id});
-    static_cast<void>(set_test_genesis_epoch(*record, key));
+         .ciphertext_id = record->ciphertext_id,
+         .retention = verified.state},
+        key);
+    ASSERT_TRUE(sealed.has_value());
+    record->head_object_id = kasumi::application::history_storage::head_object(
+        kasumi::application::history_storage::derive_remote_layout(key),
+        sealed->reference);
     ASSERT_TRUE(sync_journal::save(*paths, *record, key));
 
     kasumi::transport::Transport unavailable{};

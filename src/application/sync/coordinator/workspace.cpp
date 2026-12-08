@@ -1082,12 +1082,12 @@ rollback_transaction(const journal::Paths& paths,
     record.commit_id.clear();
     record.ciphertext_id.clear();
     record.parent_ids.clear();
-    record.marker_id.clear();
-    record.epoch_vault_id.clear();
-    record.epoch_id.clear();
-    record.epoch_issued_at = 0;
-    record.epoch_min_history_depth = 0;
-    record.epoch_min_history_age_hours = 0;
+    record.head_object_id.clear();
+    record.history_root.clear();
+    record.retention_id.clear();
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 0;
+    record.retention_min_history_age_hours = 0;
     for (auto& progress : record.progress) {
         progress.previous_hash.clear();
         progress.state = transaction::OperationState::Pending;

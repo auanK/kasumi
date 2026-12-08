@@ -5,6 +5,7 @@
 #include "application/use_cases/sync.hpp"
 #include "core/hasher.hpp"
 #include "crypto/file_crypto.hpp"
+#include "kasumi/test/counting_transport.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/temp_workspace.hpp"
 #include "platform/path.hpp"
@@ -171,7 +172,7 @@ kasumi::transport::Result fi_get(void* context,
         std::lock_guard lock(state->mutex);
         const auto n = ++state->get_calls;
         if (state->active && state->fail_content_gets &&
-            identifier.find('/') == std::string_view::npos) {
+            kasumi::test::is_content_identifier(identifier)) {
             return std::unexpected(
                 injected_error("injected content get fault"));
         }

@@ -3,10 +3,11 @@
 #include "application/sync/coordinator/coordinator.hpp"
 #include "application/sync/journal.hpp"
 #include "application/sync/publication.hpp"
+#include "core/history.hpp"
 #include "content_recovery.hpp"
 #include "detail.hpp"
-#include "epochs.hpp"
 #include "publication_recovery.hpp"
+#include "retention.hpp"
 #include "state.hpp"
 
 #include <algorithm>
@@ -144,22 +145,31 @@ bool is_publication_transaction_resumable(
 
     // 3. Check that remote heads have not advanced concurrently
     const auto layout = history_storage::derive_remote_layout(key);
-    auto remote_heads =
-        publication::list_remote_head_commit_ids(storage, layout);
-    if (!remote_heads) {
-        return false;
-    }
     if (!record.observed_head_id.empty()) {
-        if (remote_heads->size() != 1 ||
-            remote_heads->front() != record.observed_head_id) {
+        auto loaded = history_storage::load_history_scoped(
+            storage, key, runtime_data.database_path.parent_path());
+        if (!loaded) {
             return false;
         }
-    } else if (record.storage_generation > 0) {
-        if (remote_heads->empty()) {
+        auto resolved = history::resolve_authenticated(loaded->commits,
+                                                       loaded->marked_heads);
+        if (!resolved || resolved->heads.size() != 1 ||
+            resolved->heads.front() != record.observed_head_id) {
             return false;
         }
-    } else if (!remote_heads->empty()) {
-        return false;
+    } else {
+        auto remote_heads =
+            publication::list_remote_head_identifiers(storage, layout);
+        if (!remote_heads) {
+            return false;
+        }
+        if (record.storage_generation > 0) {
+            if (remote_heads->empty()) {
+                return false;
+            }
+        } else if (!remote_heads->empty()) {
+            return false;
+        }
     }
 
     return true;
@@ -175,13 +185,7 @@ roll_forward(const journal::Paths& paths,
              const history_storage::RemoteLayout& layout,
              detail::RecoveryPublication publication_evidence) {
     const auto workspace_root = runtime_data.database_path.parent_path();
-    auto pruning_epoch = detail::authenticate_uploaded_pruning_epoch(
-        record, storage, key, workspace_root);
-    if (!pruning_epoch) {
-        return std::unexpected(pruning_epoch.error());
-    }
-
-    auto commit = detail::authenticate_recovered_publication(
+    auto recovered = detail::authenticate_recovered_publication(
         paths,
         record,
         storage,
@@ -189,25 +193,21 @@ roll_forward(const journal::Paths& paths,
         key,
         workspace_root,
         publication_evidence);
-    if (!commit) {
-        return std::unexpected(commit.error());
+    if (!recovered) {
+        return std::unexpected(recovered.error());
     }
 
-    auto accepted_epoch = detail::resume_transaction_epoch(
-        paths,
-        record,
-        storage,
-        key,
-        workspace_root,
-        {.min_history_depth = runtime_data.min_history_depth,
-         .min_history_age_hours = runtime_data.min_history_age_hours},
-        std::move(*pruning_epoch));
-    if (!accepted_epoch) {
-        return std::unexpected(accepted_epoch.error());
-    }
+    const auto accepted_retention =
+        recovered->retention
+            ? std::optional{recovered->retention->reference()}
+            : std::nullopt;
     if (record.phase < transaction::Phase::DatabaseCommitted) {
         if (auto state = detail::persist_recovered_publication(
-                runtime_data.database_path, record, *commit, *accepted_epoch);
+                runtime_data.database_path,
+                record,
+                recovered->commit,
+                accepted_retention,
+                recovered->head_object_id);
             !state) {
             return std::unexpected(state.error());
         }
@@ -218,16 +218,41 @@ roll_forward(const journal::Paths& paths,
         }
     }
     if (auto checked = detail::verify_recovered_publication(
-            runtime_data.database_path, record, *commit);
+            runtime_data.database_path, record, recovered->commit);
         !checked) {
         return std::unexpected(checked.error());
     }
     if (record.phase < transaction::Phase::CleanupCompleted) {
-        auto pruned = publication::prune_current_ancestral_markers(
-            storage, key, runtime_data.database_path.parent_path());
-        if (!pruned) {
+        auto loaded =
+            history_storage::load_history_scoped(storage, key, workspace_root);
+        if (!loaded) {
             return std::unexpected(detail::indeterminate_publication(
-                pruned.error(), "marker cleanup"));
+                loaded.error(), "HEAD cleanup"));
+        }
+        if (loaded->retention) {
+            auto resolved =
+                loaded->trusted_anchor_ids.empty()
+                    ? history::resolve_authenticated(loaded->commits,
+                                                     loaded->marked_heads)
+                    : history::resolve_from_frontier_authenticated(
+                          loaded->commits,
+                          loaded->marked_heads,
+                          loaded->trusted_anchor_ids);
+            if (!resolved) {
+                return std::unexpected(detail::make_error(
+                    ErrorCode::RecoveryConflict, resolved.error().detail));
+            }
+            auto pruned = publication::prune_obsolete_heads(
+                storage,
+                layout,
+                loaded->verified_heads,
+                *loaded->retention,
+                resolved->heads,
+                loaded->commits);
+            if (!pruned) {
+                return std::unexpected(detail::indeterminate_publication(
+                    pruned.error(), "HEAD cleanup"));
+            }
         }
         if (auto saved = detail::save_recovery_phase(
                 paths, record, transaction::Phase::CleanupCompleted, key);
@@ -393,7 +418,7 @@ recover_if_needed(const runtime::RuntimeData& runtime_data,
             }
 
             auto publication_evidence = detail::inspect_interrupted_publication(
-                **record, storage, layout, workspace_root);
+                **record, storage, layout, key, workspace_root);
             if (!publication_evidence) {
                 return std::unexpected(publication_evidence.error());
             }
@@ -404,23 +429,13 @@ recover_if_needed(const runtime::RuntimeData& runtime_data,
             if (**publication_evidence ==
                     detail::RecoveryPublication::VisibleHead &&
                 (*record)->parent_ids.empty() &&
-                (*record)->phase < transaction::Phase::EpochUploaded) {
-                const history_storage::HeadReference reference{
-                    .commit_id = (*record)->commit_id,
-                    .ciphertext_id = (*record)->ciphertext_id};
-                const auto& epoch_id = (*record)->epoch_id;
+                (*record)->phase < transaction::Phase::HeadVerified) {
                 auto admission = history_storage::maintenance_protocol::
                     verify_writer_admission(
                         writer,
                         layout,
                         history_storage::maintenance_protocol::GenesisAdmission{
-                            .expected_head = history_storage::marker_object(
-                                layout, reference),
-                            .expected_epoch =
-                                epoch_id.empty()
-                                    ? std::string{}
-                                    : history_storage::epoch_object(
-                                          layout, 0, epoch_id)});
+                            .expected_head = (*record)->head_object_id});
                 if (!admission)
                     return std::unexpected(protocol_error(admission.error()));
             }

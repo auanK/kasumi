@@ -4,8 +4,8 @@
 #include "application/sync/mutation/mutation.hpp"
 #include "core/hasher.hpp"
 #include "core/reconciliation/plan.hpp"
-#include "epochs.hpp"
 #include "platform/path.hpp"
+#include "retention.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -192,10 +192,10 @@ prepare_execution(const runtime::RuntimeData& runtime_data,
     if (!composition) {
         return std::unexpected(composition.error());
     }
-    auto epoch_policy_presence =
-        validate_epoch_policy_presence(observed_input.storage);
-    if (!epoch_policy_presence) {
-        return std::unexpected(epoch_policy_presence.error());
+    auto retention_policy_presence =
+        validate_retention_policy_presence(observed_input.storage);
+    if (!retention_policy_presence) {
+        return std::unexpected(retention_policy_presence.error());
     }
 
     auto paths = make_journal_paths(runtime_data);

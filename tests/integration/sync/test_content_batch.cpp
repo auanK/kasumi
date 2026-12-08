@@ -1,3 +1,6 @@
+#include "history_storage/history_storage.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/concurrency.hpp"
 #include "application/observation/scanner.hpp"
 #include "application/observation/state.hpp"
@@ -20,6 +23,7 @@
 #include "crypto/file_crypto.hpp"
 #include "crypto/pack.hpp"
 #include "crypto/physical_hash.hpp"
+#include "kasumi/test/counting_transport.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/scoped_environment.hpp"
 #include "kasumi/test/temp_workspace.hpp"
@@ -48,6 +52,42 @@
 namespace {
 
 namespace sync = kasumi::application::sync;
+namespace history_storage = kasumi::application::history_storage;
+
+inline std::string
+k2_content_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+              const kasumi::Hash& hash) {
+    return history_storage::content_object(
+        history_storage::derive_remote_layout(key),
+        kasumi::crypto::content_identifier(key, hash));
+}
+
+inline std::string
+k2_pack_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+           const kasumi::Hash& pack_hash) {
+    return history_storage::content_object(
+        history_storage::derive_remote_layout(key),
+        kasumi::crypto::pack_identifier(key, pack_hash));
+}
+
+inline std::string
+k2_anchor_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+             const kasumi::Hash& file_hash) {
+    return history_storage::content_object(
+        history_storage::derive_remote_layout(key),
+        kasumi::crypto::anchor_identifier(key, file_hash));
+}
+
+inline std::string
+k2_test_root(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key) {
+    constexpr std::string_view label = "test.content_batch.vault";
+    return kasumi::hash_hex(kasumi::crypto::derive_identifier(
+        key,
+        kasumi::crypto::IdentifierPurpose::Namespace,
+        std::span<const std::uint8_t>{
+            reinterpret_cast<const std::uint8_t*>(label.data()),
+            label.size()}));
+}
 
 struct ContentWindowProbe {
     std::mutex mutex;
@@ -185,9 +225,8 @@ kasumi::transport::Result recording_put(void* context,
                                         std::string_view identifier) {
     auto* state = recording_state(context);
     auto* probe = state->probe;
-    const bool content = identifier.find('/') == std::string_view::npos;
-    const bool commit = identifier.find('/') != std::string_view::npos &&
-                        identifier.find('-') == std::string_view::npos;
+    const bool content = kasumi::test::is_content_identifier(identifier);
+    const bool commit = identifier.find("/commits/") != std::string_view::npos;
 
     if (!content) {
         record_event(*state, "put:" + std::string{identifier});
@@ -340,7 +379,7 @@ std::expected<std::string, kasumi::transport::Error> recording_physical_hash(
             .message = "physical hash unavailable"});
     }
 
-    const bool content_object = identifier.find('/') == std::string_view::npos;
+    const bool content_object = kasumi::test::is_content_identifier(identifier);
     if (probe != nullptr) {
         std::unique_lock lock(probe->mutex);
         if (content_object) {
@@ -461,7 +500,7 @@ recording_get(void* context,
               const std::filesystem::path& destination) {
     auto* state = recording_state(context);
     auto* probe = state->probe;
-    if (probe == nullptr || identifier.find('/') != std::string_view::npos) {
+    if (probe == nullptr || !kasumi::test::is_content_identifier(identifier)) {
         return kasumi::transport::get(*state->base, identifier, destination);
     }
 
@@ -508,14 +547,34 @@ kasumi::transport::PresenceResult recording_presence(void* context,
 
 kasumi::transport::Result
 recording_get_batch(void* context, const kasumi::transport::GetBatch& batch) {
-    if (auto* probe = recording_state(context)->probe) {
-        probe->content_get_batches.push_back(batch.identifiers.size());
-        probe->content_get_parallelism.push_back(batch.max_parallel_transfers);
+    auto* state = recording_state(context);
+    if (auto* probe = state->probe;
+        probe != nullptr && !batch.identifiers.empty()) {
+        const auto sample = batch.source_prefix.empty()
+                                ? batch.identifiers.front()
+                                : batch.source_prefix + "/" +
+                                      batch.identifiers.front();
+        if (kasumi::test::is_content_identifier(sample)) {
+            std::lock_guard lock(probe->mutex);
+            probe->content_get_batches.push_back(batch.identifiers.size());
+            probe->content_get_parallelism.push_back(
+                batch.max_parallel_transfers);
+        }
     }
     for (const auto& id : batch.identifiers) {
-        if (auto fetched =
-                recording_get(context, id, batch.destination_root / id);
-            !fetched) {
+        const auto source = batch.source_prefix.empty()
+                                ? id
+                                : batch.source_prefix + "/" + id;
+        const auto dest =
+            batch.destination_root / kasumi::platform::path::from_utf8(id);
+        std::error_code ec;
+        std::filesystem::create_directories(dest.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(kasumi::transport::Error{
+                .code = kasumi::transport::ErrorCode::Io,
+                .message = ec.message()});
+        }
+        if (auto fetched = recording_get(context, source, dest); !fetched) {
             return fetched;
         }
     }
@@ -750,8 +809,7 @@ std::size_t content_put_events(const FixtureData& fixture) {
     return static_cast<std::size_t>(
         std::ranges::count_if(fixture.events, [](std::string_view event) {
             return event.starts_with("put:") &&
-                   std::string_view{event}.substr(4).find('/') ==
-                       std::string_view::npos;
+                   kasumi::test::is_content_identifier(event.substr(4));
         }));
 }
 
@@ -764,12 +822,10 @@ std::size_t history_put_events(const FixtureData& fixture,
             }
             const auto target = std::string_view{event}.substr(4);
             if (kind == "commits") {
-                return target.find('/') != std::string_view::npos &&
-                       target.find('-') == std::string_view::npos;
+                return target.find("/commits/") != std::string_view::npos;
             }
             if (kind == "heads") {
-                return target.find('-') != std::string_view::npos &&
-                       target.substr(target.rfind('/') + 1).size() == 129;
+                return target.find("/heads/") != std::string_view::npos;
             }
             return target.find('/' + std::string{kind} + '/') !=
                        std::string_view::npos ||
@@ -868,7 +924,7 @@ void add_repeated_content_files(FixtureData& fixture, std::size_t count) {
 TEST(SyncContentBatchTest, OneUnavailableChecksumReadsBackOnlyThatObject) {
     auto fixture = make_fixture("one-missing-digest");
     ContentWindowProbe probe;
-    probe.unavailable_hash_identifier = kasumi::crypto::content_identifier(
+    probe.unavailable_hash_identifier = k2_content_id(
         fixture->key, kasumi::hasher::hash_string("payload-0"));
     attach_probe(*fixture, probe);
     add_content_files(*fixture, 100);
@@ -960,8 +1016,9 @@ TEST_P(UploadVerificationTest, PublishesLoosePackedAndChunkedContent) {
     std::size_t physical_objects = 0;
     std::uintmax_t ciphertext_bytes = 0;
     for (const auto& entry :
-         std::filesystem::directory_iterator(fixture->storage_path)) {
-        if (kasumi::hash_from_hex(entry.path().filename().string())) {
+         std::filesystem::recursive_directory_iterator(fixture->storage_path)) {
+        if (entry.is_regular_file() &&
+            kasumi::hash_from_hex(entry.path().filename().string())) {
             ++physical_objects;
             ciphertext_bytes += entry.file_size();
         }
@@ -1011,12 +1068,14 @@ TEST(SyncContentBatchTest, PartialBatchFailureLeavesRemoteButZeroApplied) {
     EXPECT_EQ(history_put_events(*fixture, "commits"), 1U);
     EXPECT_EQ(history_put_events(*fixture, "heads"), 0U);
 
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(fixture->key);
     const auto listed = kasumi::transport::list(fixture->base);
     ASSERT_TRUE(listed.has_value());
     EXPECT_EQ(std::ranges::count_if(*listed,
-                                    [](std::string_view identifier) {
-                                        return identifier.find('/') ==
-                                               std::string_view::npos;
+                                    [&](std::string_view identifier) {
+                                        return history_storage::is_content_object(
+                                            layout, identifier);
                                     }),
               4U);
     EXPECT_FALSE(
@@ -1036,7 +1095,7 @@ TEST(SyncContentBatchTest,
     ASSERT_GE(result->plan.operations.size(), 4U);
 
     const auto target_index = 3U;
-    probe.corrupt_physical_hash_identifier = kasumi::crypto::content_identifier(
+    probe.corrupt_physical_hash_identifier = k2_content_id(
         fixture->key,
         kasumi::hash_from_hex(result->plan.operations[target_index].hash)
             .value());
@@ -1109,7 +1168,7 @@ TEST(SyncContentBatchTest, MissingUploadedObjectCannotPublishHead) {
     ContentWindowProbe probe;
     attach_probe(*fixture, probe);
     add_content_files(*fixture, 6);
-    probe.bulk_missing.push_back(kasumi::crypto::content_identifier(
+    probe.bulk_missing.push_back(k2_content_id(
         fixture->key, kasumi::hasher::hash_string("payload-0")));
 
     EXPECT_FALSE(reconcile_and_execute(*fixture));
@@ -1150,7 +1209,7 @@ TEST(SyncContentBatchTest, BulkFailureChoosesSmallestOperationIndex) {
     ASSERT_TRUE(result.has_value()) << result.error().detail;
     ASSERT_GE(result->plan.operations.size(), 8U);
     const auto remote_id = [&](std::size_t index) {
-        return kasumi::crypto::content_identifier(
+        return k2_content_id(
             fixture->key,
             kasumi::hash_from_hex(result->plan.operations[index].hash).value());
     };
@@ -1588,10 +1647,13 @@ TEST(SyncContentBatchTest, FastCdcDownloadsReuseLocalChunks) {
             if (local_hashes.contains(c.hash)) {
                 reused_bytes += c.size;
             } else if (needed_hashes.insert(c.hash).second) {
-                const auto id =
-                    kasumi::crypto::content_identifier(fixture->key, c.hash);
-                downloaded_bytes +=
-                    std::filesystem::file_size(fixture->storage_path / id);
+                const auto cid = k2_content_id(fixture->key, c.hash);
+                const auto aid =
+                    k2_anchor_id(fixture->key, updated->file_hash);
+                const auto p = std::filesystem::exists(fixture->storage_path / cid)
+                                   ? (fixture->storage_path / cid)
+                                   : (fixture->storage_path / aid);
+                downloaded_bytes += std::filesystem::file_size(p);
             }
         }
         if (reorder_only) {
@@ -1715,14 +1777,18 @@ TEST(SyncContentBatchTest,
     ASSERT_EQ(probe.content_put_batch_count, 2U);
     EXPECT_EQ(history_put_events(*fixture, "heads"), 0U);
 
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(fixture->key);
     auto uploaded = kasumi::transport::list(fixture->base);
     ASSERT_TRUE(uploaded) << uploaded.error().message;
-    std::erase_if(*uploaded, [](std::string_view id) {
-        return !kasumi::hash_from_hex(id);
+    std::erase_if(*uploaded, [&](std::string_view id) {
+        return !history_storage::is_content_object(layout, id);
     });
     ASSERT_GT(uploaded->size(), 1U);
-    kasumi::test::write_text(fixture->storage_path / uploaded->front(),
-                             "damaged");
+    kasumi::test::write_text(
+        fixture->storage_path /
+            kasumi::platform::path::from_utf8(uploaded->front()),
+        "damaged");
 
     kasumi::HashSet all_chunks{0, kasumi::hash_key};
     for (const auto filename : {"a.bin", "b.bin"}) {
@@ -1809,11 +1875,14 @@ TEST(SyncContentBatchTest,
         first_contents += chunk;
         kasumi::test::write_text(plaintext, chunk);
         ASSERT_TRUE(
-            kasumi::crypto::encrypt_file(plaintext, encrypted, fixture->key));
+            kasumi::crypto::encrypt_file(plaintext,
+                                         encrypted,
+                                         fixture->key,
+                                         kasumi::crypto::FilePurpose::Chunk));
         ASSERT_TRUE(kasumi::transport::put(
             fixture->base,
             encrypted,
-            kasumi::crypto::content_identifier(fixture->key, hash)));
+            k2_content_id(fixture->key, hash)));
         ASSERT_TRUE(std::filesystem::remove(encrypted));
     }
     first.chunks.push_back(first.chunks.front());
@@ -1828,6 +1897,39 @@ TEST(SyncContentBatchTest,
         .file_size = second_contents.size(),
         .chunks = {first.chunks[1], first.chunks[2]},
     };
+    const auto publish_anchor_for =
+        [&](const kasumi::history::ChunkedFileEntry& entry,
+            std::string_view body,
+            std::string_view aux_name) {
+            kasumi::crypto::pack::FastCdcResult fastcdc{
+                .file_hash = entry.file_hash,
+                .file_size = entry.file_size,
+                .chunks = {},
+            };
+            fastcdc.chunks.reserve(entry.chunks.size());
+            std::uint64_t offset = 0;
+            for (const auto& ch : entry.chunks) {
+                fastcdc.chunks.push_back(kasumi::crypto::pack::FastCdcChunk{
+                    .hash = ch.hash,
+                    .offset = offset,
+                    .size = ch.size,
+                });
+                offset += ch.size;
+            }
+            const auto whole_path = fixture->workspace->root / "whole.bin";
+            kasumi::test::write_text(whole_path, body);
+            const auto enc = kasumi::crypto::pack::write_encrypted_anchor(
+                whole_path, fastcdc, aux_name, encrypted, fixture->key);
+            ASSERT_TRUE(enc) << enc.error();
+            ASSERT_TRUE(kasumi::transport::put(
+                fixture->base,
+                encrypted,
+                k2_anchor_id(fixture->key, entry.file_hash)));
+            ASSERT_TRUE(std::filesystem::remove(encrypted));
+            ASSERT_TRUE(std::filesystem::remove(whole_path));
+        };
+    publish_anchor_for(first, first_contents, "a.bin");
+    publish_anchor_for(second, second_contents, "b.bin");
     kasumi::Snapshot tree{
         .rows = {
             {.path = "", .is_directory = true},
@@ -1842,11 +1944,15 @@ TEST(SyncContentBatchTest,
     std::ranges::sort(manifest.chunked_files,
                       {},
                       &kasumi::history::ChunkedFileEntry::file_hash);
+    const auto hroot = k2_test_root(fixture->key);
     const auto prepared = sync::publication::prepare_commit(
-        std::move(tree), false, 0, {}, 1, fixture->key, std::move(manifest));
+        std::move(tree), false, hroot, 0, {}, 1, fixture->key, std::move(manifest));
     ASSERT_TRUE(prepared) << prepared.error().detail;
+    const auto g0 = history_storage::retention::make_genesis_retention(
+        hroot, {}, prepared->commit_id, 0, fixture->key);
+    ASSERT_TRUE(g0) << g0.error().detail;
     ASSERT_TRUE(sync::publication::publish_commit(
-        fixture->base, fixture->key, *prepared, fixture->workspace->root));
+        fixture->base, fixture->key, *prepared, g0->state, fixture->workspace->root));
 
     auto input = kasumi::application::observation::collect_reconciliation_input(
         runtime_data(*fixture), fixture->storage, fixture->key, false);
@@ -2033,7 +2139,7 @@ TEST(SyncContentBatchTest, ResumedPublicationVerifiesChangedLayoutAndBlocksGc) {
     const auto saved = kasumi::state_storage::load_state(runtime.database_path);
     ASSERT_TRUE(saved && *saved);
     ASSERT_EQ((*saved)->storage_manifest.packed_blobs.size(), 3U);
-    const auto pack = kasumi::crypto::pack_identifier(
+    const auto pack = k2_pack_id(
         fixture->key,
         (*saved)->storage_manifest.packed_blobs.front().pack_hash);
     EXPECT_TRUE(std::filesystem::exists(fixture->storage_path / pack));
@@ -2089,11 +2195,15 @@ TEST(SyncContentBatchTest,
     add(Action::Download, "pack-copy.txt", "alpha");
     add(Action::Download, "chunk-copy.bin", "left-right");
     kasumi::finalize_snapshot(tree);
+    const auto hroot = k2_test_root(fixture->key);
     const auto prepared = sync::publication::prepare_commit(
-        tree, false, 0, {}, 1, fixture->key, manifest);
+        tree, false, hroot, 0, {}, 1, fixture->key, manifest);
     ASSERT_TRUE(prepared) << prepared.error().detail;
+    const auto g0 = history_storage::retention::make_genesis_retention(
+        hroot, {}, prepared->commit_id, 0, fixture->key);
+    ASSERT_TRUE(g0) << g0.error().detail;
     const auto remote = sync::publication::publish_commit(
-        fixture->base, fixture->key, *prepared, fixture->workspace->root);
+        fixture->base, fixture->key, *prepared, g0->state, fixture->workspace->root);
     ASSERT_TRUE(remote) << remote.error().detail;
     const auto height = prepared->commit.height;
     ASSERT_TRUE(kasumi::state_storage::initialize(runtime.database_path));
@@ -2103,25 +2213,30 @@ TEST(SyncContentBatchTest,
          .height = height,
          .commit_id = remote->head.commit_id,
          .ciphertext_id = remote->head.ciphertext_id,
-         .epoch_id = {},
+         .history_root = hroot,
+         .head_object_id = remote->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0,
          .pending_materializations = {},
          .storage_manifest = manifest}));
 
-    const auto seed = [&](std::string_view bytes) {
+    const auto seed = [&](std::string_view bytes,
+                          kasumi::crypto::FilePurpose purpose) {
         const auto source = fixture->workspace->root / "seed.plain";
         const auto encrypted = fixture->workspace->root / "seed.enc";
         kasumi::test::write_text(source, bytes);
-        ASSERT_TRUE(
-            kasumi::crypto::encrypt_file(source, encrypted, fixture->key));
-        ASSERT_TRUE(
-            kasumi::transport::put(fixture->base,
-                                   encrypted,
-                                   kasumi::crypto::content_identifier(
-                                       fixture->key, hash_string(bytes))));
+        ASSERT_TRUE(kasumi::crypto::encrypt_file(
+            source, encrypted, fixture->key, purpose));
+        ASSERT_TRUE(kasumi::transport::put(
+            fixture->base,
+            encrypted,
+            k2_content_id(fixture->key, hash_string(bytes))));
         ASSERT_TRUE(std::filesystem::remove(encrypted));
     };
-    ASSERT_NO_FATAL_FAILURE(seed("already uploaded"));
-    ASSERT_NO_FATAL_FAILURE(seed("left-"));
+    ASSERT_NO_FATAL_FAILURE(
+        seed("already uploaded", kasumi::crypto::FilePurpose::LooseFile));
+    ASSERT_NO_FATAL_FAILURE(
+        seed("left-", kasumi::crypto::FilePurpose::Chunk));
 
     auto record = sync::journal::create_record(
         height,
@@ -2160,12 +2275,10 @@ TEST(SyncContentBatchTest,
     EXPECT_EQ(kasumi::test::read_text(fixture->local / "chunk-copy.bin"),
               "left-right");
     const auto path_for = [&](const kasumi::Hash& hash) {
-        return fixture->storage_path /
-               kasumi::crypto::content_identifier(fixture->key, hash);
+        return fixture->storage_path / k2_content_id(fixture->key, hash);
     };
     EXPECT_TRUE(std::filesystem::exists(
-        fixture->storage_path /
-        kasumi::crypto::pack_identifier(fixture->key, *pack)));
+        fixture->storage_path / k2_pack_id(fixture->key, *pack)));
     EXPECT_TRUE(std::filesystem::exists(path_for(right)));
     EXPECT_TRUE(std::filesystem::exists(path_for(hash_string("needs repair"))));
     EXPECT_FALSE(std::filesystem::exists(path_for(alpha)));
@@ -2196,8 +2309,7 @@ TEST(SyncContentBatchTest,
         const auto pack = kasumi::crypto::pack::write_encrypted_pack(
             members, encoded, fixture->key);
         ASSERT_TRUE(pack) << pack.error();
-        last_identifier =
-            kasumi::crypto::pack_identifier(fixture->key, pack->pack_hash);
+        last_identifier = k2_pack_id(fixture->key, pack->pack_hash);
         ASSERT_TRUE(
             kasumi::transport::put(fixture->base, encoded, last_identifier));
         manifest.packed_blobs.push_back({hash, 5, pack->pack_hash});
@@ -2283,9 +2395,7 @@ TEST(SyncContentBatchTest,
         members, encoded, fixture->key);
     ASSERT_TRUE(pack) << pack.error();
     ASSERT_TRUE(kasumi::transport::put(
-        fixture->base,
-        encoded,
-        kasumi::crypto::pack_identifier(fixture->key, pack->pack_hash)));
+        fixture->base, encoded, k2_pack_id(fixture->key, pack->pack_hash)));
     const kasumi::history::StorageManifest manifest{
         .packed_blobs = {{hash, 6, pack->pack_hash}}};
 
@@ -2389,7 +2499,7 @@ TEST(SyncContentBatchTest,
         ASSERT_TRUE(kasumi::transport::put(
             fixture->base,
             encoded,
-            kasumi::crypto::pack_identifier(fixture->key, pack->pack_hash)));
+            k2_pack_id(fixture->key, pack->pack_hash)));
         ASSERT_TRUE(std::filesystem::remove(encoded));
 
         manifest.packed_blobs.push_back({hash_a, size_a, pack->pack_hash});
@@ -2404,11 +2514,15 @@ TEST(SyncContentBatchTest,
     std::ranges::sort(manifest.packed_blobs,
                       {},
                       &kasumi::history::PackedBlobEntry::blob_hash);
+    const auto hroot = k2_test_root(fixture->key);
     const auto prepared = sync::publication::prepare_commit(
-        std::move(tree), false, 0, {}, 1, fixture->key, std::move(manifest));
+        std::move(tree), false, hroot, 0, {}, 1, fixture->key, std::move(manifest));
     ASSERT_TRUE(prepared) << prepared.error().detail;
+    const auto g0 = history_storage::retention::make_genesis_retention(
+        hroot, {}, prepared->commit_id, 0, fixture->key);
+    ASSERT_TRUE(g0) << g0.error().detail;
     ASSERT_TRUE(sync::publication::publish_commit(
-        fixture->base, fixture->key, *prepared, fixture->workspace->root));
+        fixture->base, fixture->key, *prepared, g0->state, fixture->workspace->root));
 
     auto input = kasumi::application::observation::collect_reconciliation_input(
         runtime_data(*fixture), fixture->storage, fixture->key, false);
@@ -2493,14 +2607,19 @@ void setup_repair_download_recovery(PreparedRepairDownloadRecovery& out,
     add(Action::Download, "loose-copy.txt", "already uploaded");
     kasumi::finalize_snapshot(tree);
 
+    const auto hroot = k2_test_root(out.fixture->key);
     const auto prepared = sync::publication::prepare_commit(
-        tree, false, 0, {}, 1, out.fixture->key, manifest);
+        tree, false, hroot, 0, {}, 1, out.fixture->key, manifest);
     ASSERT_TRUE(prepared) << prepared.error().detail;
-    const auto remote =
-        sync::publication::publish_commit(out.fixture->base,
-                                          out.fixture->key,
-                                          *prepared,
-                                          out.fixture->workspace->root);
+    const auto g0 = history_storage::retention::make_genesis_retention(
+        hroot, {}, prepared->commit_id, 0, out.fixture->key);
+    ASSERT_TRUE(g0) << g0.error().detail;
+    const auto remote = sync::publication::publish_commit(
+        out.fixture->base,
+        out.fixture->key,
+        *prepared,
+        g0->state,
+        out.fixture->workspace->root);
     ASSERT_TRUE(remote) << remote.error().detail;
     const auto height = prepared->commit.height;
     ASSERT_TRUE(kasumi::state_storage::initialize(out.runtime.database_path));
@@ -2510,7 +2629,10 @@ void setup_repair_download_recovery(PreparedRepairDownloadRecovery& out,
          .height = height,
          .commit_id = remote->head.commit_id,
          .ciphertext_id = remote->head.ciphertext_id,
-         .epoch_id = {},
+         .history_root = hroot,
+         .head_object_id = remote->head_object_id,
+         .retention_id = g0->reference().retention_id,
+         .retention_sequence = 0,
          .pending_materializations = {},
          .storage_manifest = manifest}));
 
@@ -2520,11 +2642,10 @@ void setup_repair_download_recovery(PreparedRepairDownloadRecovery& out,
         kasumi::test::write_text(source, bytes);
         ASSERT_TRUE(
             kasumi::crypto::encrypt_file(source, encrypted, out.fixture->key));
-        ASSERT_TRUE(
-            kasumi::transport::put(out.fixture->base,
-                                   encrypted,
-                                   kasumi::crypto::content_identifier(
-                                       out.fixture->key, hash_string(bytes))));
+        ASSERT_TRUE(kasumi::transport::put(
+            out.fixture->base,
+            encrypted,
+            k2_content_id(out.fixture->key, hash_string(bytes))));
         ASSERT_TRUE(std::filesystem::remove(encrypted));
     };
     ASSERT_NO_FATAL_FAILURE(seed("already uploaded"));
@@ -2641,12 +2762,12 @@ TEST(SyncContentBatchTest,
     kasumi::test::write_text(loose_src, "loose payload content");
     const auto loose_hash =
         kasumi::hasher::hash_string("loose payload content");
-    const auto loose_id =
-        kasumi::crypto::content_identifier(fixture->key, loose_hash);
+    const auto loose_id = k2_content_id(fixture->key, loose_hash);
     const kasumi::Operation loose_op{.action = kasumi::Action::Upload,
                                      .path = "loose.bin",
                                      .hash = kasumi::hash_hex(loose_hash),
                                      .size = 21};
+    std::filesystem::create_directories((staging / loose_id).parent_path());
     const auto loose_staged = sync::mutation::detail::prepare_upload_ciphertext(
         loose_op, 0, loose_src, staging / loose_id, fixture->key);
     ASSERT_TRUE(loose_staged) << loose_staged.error().detail;
@@ -2663,8 +2784,8 @@ TEST(SyncContentBatchTest,
     const auto pack_written = kasumi::crypto::pack::write_encrypted_pack(
         pack_members, pack_tmp, fixture->key);
     ASSERT_TRUE(pack_written) << pack_written.error();
-    const auto pack_id =
-        kasumi::crypto::pack_identifier(fixture->key, pack_written->pack_hash);
+    const auto pack_id = k2_pack_id(fixture->key, pack_written->pack_hash);
+    std::filesystem::create_directories((staging / pack_id).parent_path());
     std::filesystem::rename(pack_tmp, staging / pack_id);
     const auto pack_sha256 =
         kasumi::crypto::physical::hash_file(staging / pack_id, "sha256");
@@ -2700,7 +2821,7 @@ TEST(SyncContentBatchTest,
                     .plaintext_size = 21,
                     .ciphertext_digest = loose_staged->ciphertext_digest,
                     .operation_indices = {0},
-                    .is_pack = false,
+                    .purpose = kasumi::crypto::FilePurpose::LooseFile,
                 },
                 sync::mutation::StagedUploadObject{
                     .identifier = pack_id,
@@ -2708,7 +2829,7 @@ TEST(SyncContentBatchTest,
                     .plaintext_size = 10,
                     .ciphertext_digest = pack_digest,
                     .operation_indices = {1},
-                    .is_pack = true,
+                    .purpose = kasumi::crypto::FilePurpose::Pack,
                 },
             },
     };
@@ -2772,7 +2893,7 @@ TEST(
                                    std::string_view id,
                                    const std::filesystem::path& destination) {
             auto res = recording_get(context, id, destination);
-            if (res && kasumi::hash_from_hex(id)) {
+            if (res && kasumi::test::is_content_identifier(id)) {
                 auto bytes = kasumi::test::read_text(destination);
                 if (!bytes.empty()) {
                     bytes.pop_back();
@@ -2790,7 +2911,7 @@ TEST(
                    std::string_view id,
                    const std::filesystem::path& destination) {
                     auto res = recording_get(context, id, destination);
-                    if (res && kasumi::hash_from_hex(id)) {
+                    if (res && kasumi::test::is_content_identifier(id)) {
                         auto bytes = kasumi::test::read_text(destination);
                         if (!bytes.empty()) {
                             bytes.back() ^= 1;
@@ -2817,7 +2938,7 @@ TEST(
                    std::string_view id,
                    const std::filesystem::path& destination) {
                     auto res = recording_get(context, id, destination);
-                    if (res && kasumi::hash_from_hex(id)) {
+                    if (res && kasumi::test::is_content_identifier(id)) {
                         kasumi::platform::cancellation::request();
                     }
                     return res;
@@ -2836,7 +2957,7 @@ TEST(SyncContentBatchTest,
     kasumi::test::write_text(src, "authenticated fallback payload");
     const auto hash =
         kasumi::hasher::hash_string("authenticated fallback payload");
-    const auto id = kasumi::crypto::content_identifier(fixture->key, hash);
+    const auto id = k2_content_id(fixture->key, hash);
     const auto ws = kasumi::platform::create_workspace("fallback-verify-ws");
     ASSERT_TRUE(ws) << ws.error();
     struct WsGuard {
@@ -2871,7 +2992,7 @@ TEST(SyncContentBatchTest,
         *ws,
         0,
         non_sha256,
-        false,
+        kasumi::crypto::FilePurpose::LooseFile,
         0,
         std::nullopt);
     ASSERT_TRUE(valid) << valid.error().detail;
@@ -2893,7 +3014,7 @@ TEST(SyncContentBatchTest,
             *ws,
             0,
             non_sha256,
-            false,
+            kasumi::crypto::FilePurpose::LooseFile,
             0,
             std::nullopt);
     ASSERT_FALSE(corrupted);
@@ -2969,7 +3090,7 @@ TEST(SyncContentBatchTest,
             kasumi::test::write_text(
                 fixture->local / ("batch-" + std::to_string(i) + ".bin"), body);
             if (i == 0) {
-                first_id = kasumi::crypto::content_identifier(
+                first_id = k2_content_id(
                     fixture->key, kasumi::hasher::hash_string(body));
             }
         }
@@ -3021,7 +3142,7 @@ TEST(SyncContentBatchTest,
                std::string_view id,
                const std::filesystem::path& destination) {
                 auto res = recording_get(context, id, destination);
-                if (res && kasumi::hash_from_hex(id)) {
+                if (res && kasumi::test::is_content_identifier(id)) {
                     kasumi::platform::cancellation::request();
                 }
                 return res;
@@ -3030,7 +3151,7 @@ TEST(SyncContentBatchTest,
         const auto src = fixture->local / "cancel.bin";
         kasumi::test::write_text(src, body);
         const auto hash = kasumi::hasher::hash_string(body);
-        const auto id = kasumi::crypto::content_identifier(fixture->key, hash);
+        const auto id = k2_content_id(fixture->key, hash);
         const auto ws = kasumi::platform::create_workspace("metrics-cancel-ws");
         ASSERT_TRUE(ws) << ws.error();
         struct WsGuard {
@@ -3041,7 +3162,7 @@ TEST(SyncContentBatchTest,
         } ws_guard{*ws};
 
         const auto staging = ws->root / "staging";
-        ASSERT_TRUE(std::filesystem::create_directories(staging));
+        ASSERT_TRUE(std::filesystem::create_directories((staging / id).parent_path()));
         const kasumi::Operation op{.action = kasumi::Action::Upload,
                                    .path = "cancel.bin",
                                    .hash = kasumi::hash_hex(hash),
@@ -3060,7 +3181,7 @@ TEST(SyncContentBatchTest,
                 .plaintext_size = body.size(),
                 .ciphertext_digest = staged->ciphertext_digest,
                 .operation_indices = {0},
-                .is_pack = false,
+                .purpose = kasumi::crypto::FilePurpose::LooseFile,
             }},
         };
         const auto res =

@@ -29,8 +29,7 @@ enum class InspectionOperation {
     RemoteStat,
     RemoteCommit,
     RemoteGet,
-    RemoteEpochs,
-    RemoteEpoch,
+    RemoteRetention,
     RemoteContents,
     RemoteContentsAudit,
     RemoteContent,
@@ -57,7 +56,6 @@ struct InspectionRequest {
     std::optional<std::string> logical_path;
     std::optional<std::string> commit_id;
     std::optional<std::string> destination_path;
-    std::optional<std::string> epoch_selector;
     std::optional<std::string> content_id;
     bool dry_run = false;
     std::optional<std::string> bandwidth_limit = std::nullopt;

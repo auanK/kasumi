@@ -71,8 +71,8 @@ std::expected<void, Error>
 discard_staged_handoff(std::optional<StagedExecutionHandoff>& staged,
                        std::span<const std::uint8_t, crypto::KEY_SIZE> key);
 
-// Controls whether a sync may advance an existing remote pruning Epoch.
-enum class EpochAdvancementPolicy {
+// Controls whether a sync may advance the authenticated retention frontier.
+enum class RetentionAdvancementPolicy {
     DeferMultiWriter,
     ExclusivePublisher,
 };
@@ -103,8 +103,8 @@ execute(const runtime::RuntimeData& runtime_data,
         history::CommitAuthorship authorship = {},
         std::string* accepted_commit_id = nullptr,
         bool enforce_empty_local_guard = false,
-        EpochAdvancementPolicy epoch_advancement =
-            EpochAdvancementPolicy::DeferMultiWriter);
+        RetentionAdvancementPolicy retention_advancement =
+            RetentionAdvancementPolicy::DeferMultiWriter);
 
 // Recovers an interrupted transaction, if any.
 std::expected<RecoveryResult, Error>

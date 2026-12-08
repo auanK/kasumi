@@ -2,7 +2,6 @@
 
 #include "history_storage/activity.hpp"
 #include "history_storage/content_reachability.hpp"
-#include "history_storage/epoch.hpp"
 #include "history_storage/reachability.hpp"
 #include "history_storage/remote_layout.hpp"
 #include "core/history.hpp"
@@ -22,7 +21,7 @@ RemoteObjectInfo classify_object(const history_storage::RemoteLayout& layout,
     RemoteObjectInfo result{.identifier = std::move(identifier),
                             .relation = "not audited"};
     const auto& id = result.identifier;
-    if (history::valid_commit_id(id)) {
+    if (history_storage::is_content_object(layout, id)) {
         result.category = RemoteObjectCategory::Content;
         result.structurally_valid = true;
     } else if (history_storage::parse_commit_object(layout, id)) {
@@ -31,12 +30,7 @@ RemoteObjectInfo classify_object(const history_storage::RemoteLayout& layout,
     } else if (id.starts_with(layout.heads_prefix)) {
         result.category = RemoteObjectCategory::HeadMarker;
         result.structurally_valid =
-            history_storage::parse_marker_object(layout, id).has_value();
-    } else if (id.starts_with(layout.epochs_prefix)) {
-        result.category = RemoteObjectCategory::Epoch;
-        result.structurally_valid =
-            history_storage::epoch::parse_object_identifier(layout, id)
-                .has_value();
+            history_storage::parse_head_object(layout, id).has_value();
     } else if (id.starts_with(layout.barriers_prefix)) {
         result.category = RemoteObjectCategory::Barrier;
         result.structurally_valid =
@@ -227,12 +221,6 @@ RemoteOrphansReport make_orphans_report(
             RemoteOrphanInfo{.identifier = identifier,
                              .kind = RemoteOrphanKind::Content,
                              .removal_candidate = true});
-    }
-    for (const auto& identifier : history_inventory.orphan_epochs) {
-        report.objects.push_back(
-            RemoteOrphanInfo{.identifier = identifier,
-                             .kind = RemoteOrphanKind::ProtectedEpoch,
-                             .removal_candidate = false});
     }
     std::set<std::string> unknown{
         history_inventory.unknown_history_objects.begin(),

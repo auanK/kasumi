@@ -18,27 +18,32 @@ finalize_local_only(PreparedExecution& execution,
                     const std::filesystem::path& database_path,
                     std::span<const std::uint8_t, crypto::KEY_SIZE> key,
                     const reconciliation::Input& observed_input,
+                    const observation::LocalObservationSession* session,
                     const history::LoadedCommit& head,
                     const std::vector<NodeRow>& pending_materializations,
                     std::string* accepted_commit_id,
                     ProgressMeter* meter) {
     auto& record = execution.record;
     std::string ciphertext_id = record.ciphertext_id;
-    if (ciphertext_id.empty()) {
-        auto it =
-            std::ranges::find(observed_input.storage.marked_heads, head.id);
-        if (it != observed_input.storage.marked_heads.end()) {
-            const auto layout = history_storage::derive_remote_layout(key);
-            for (const auto& identifier :
-                 observed_input.storage.marked_head_identifiers) {
-                const auto parsed =
-                    history_storage::parse_marker_object(layout, identifier);
-                if (parsed && parsed->commit_id == head.id) {
-                    ciphertext_id = parsed->ciphertext_id;
-                    break;
+    std::string head_object_id = record.head_object_id;
+    if (session != nullptr) {
+        for (const auto& vh : session->observed_heads) {
+            if (vh.certificate.commit_id == head.id) {
+                if (ciphertext_id.empty()) {
+                    ciphertext_id = vh.certificate.ciphertext_id;
                 }
+                if (head_object_id.empty()) {
+                    head_object_id = vh.object_identifier;
+                }
+                break;
             }
         }
+    }
+    if (head_object_id.empty() &&
+        observed_input.storage.marked_head_identifiers.size() == 1 &&
+        observed_input.storage.logical_heads.size() == 1 &&
+        observed_input.storage.logical_heads.front() == head.id) {
+        head_object_id = observed_input.storage.marked_head_identifiers.front();
     }
     if (meter) {
         notify_progress(*meter, SyncProgress{.stage = SyncStage::Finalizing});
@@ -58,8 +63,10 @@ finalize_local_only(PreparedExecution& execution,
                 .height = head.commit.height,
                 .commit_id = head.id,
                 .ciphertext_id = ciphertext_id,
-                .epoch_id = observed_input.storage.epoch_id,
-                .epoch_sequence = observed_input.storage.epoch_sequence,
+                .history_root = observed_input.storage.history_root,
+                .head_object_id = head_object_id,
+                .retention_id = observed_input.storage.retention_id,
+                .retention_sequence = observed_input.storage.retention_sequence,
                 .pending_materializations = pending_materializations,
                 .storage_manifest = head.commit.storage},
             accepted_meta);

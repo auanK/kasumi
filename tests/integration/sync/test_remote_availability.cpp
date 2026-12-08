@@ -14,6 +14,8 @@
 #include "core/reconciliation/plan.hpp"
 #include "crypto/content.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
+#include "kasumi/test/counting_transport.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/history_storage.hpp"
 #include "kasumi/test/temp_workspace.hpp"
@@ -49,6 +51,30 @@ namespace kasumi::application::detail {
 }
 
 namespace {
+
+std::string
+k2_content_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+              const kasumi::Hash& hash) {
+    return kasumi::application::history_storage::content_object(
+        kasumi::application::history_storage::derive_remote_layout(key),
+        kasumi::crypto::content_identifier(key, hash));
+}
+
+std::string
+k2_pack_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+           const kasumi::Hash& pack_hash) {
+    return kasumi::application::history_storage::content_object(
+        kasumi::application::history_storage::derive_remote_layout(key),
+        kasumi::crypto::pack_identifier(key, pack_hash));
+}
+
+std::string
+k2_anchor_id(std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+             const kasumi::Hash& file_hash) {
+    return kasumi::application::history_storage::content_object(
+        kasumi::application::history_storage::derive_remote_layout(key),
+        kasumi::crypto::anchor_identifier(key, file_hash));
+}
 
 struct CountingStorageState {
     kasumi::transport::Transport* base = nullptr;
@@ -97,7 +123,7 @@ kasumi::transport::Result counting_put(void* context,
                                        std::string_view identifier) {
     auto* state = static_cast<CountingStorageState*>(context);
     ++state->puts;
-    if (identifier.find('/') == std::string_view::npos) {
+    if (kasumi::test::is_content_identifier(identifier)) {
         ++state->content_puts;
         if (state->before_next_content_put) {
             auto callback = std::move(state->before_next_content_put);
@@ -135,7 +161,7 @@ counting_get(void* context,
              const std::filesystem::path& destination) {
     auto* state = static_cast<CountingStorageState*>(context);
     ++state->gets;
-    if (identifier.find('/') == std::string_view::npos) {
+    if (kasumi::test::is_content_identifier(identifier)) {
         ++state->content_gets;
         if (std::exchange(state->fail_next_content_get, false)) {
             return std::unexpected(kasumi::transport::Error{
@@ -156,7 +182,7 @@ counting_get(void* context,
 kasumi::transport::PresenceResult
 counting_presence(void* context, std::string_view identifier) {
     auto* state = static_cast<CountingStorageState*>(context);
-    if (identifier.find('/') == std::string_view::npos) {
+    if (kasumi::test::is_content_identifier(identifier)) {
         ++state->presences;
     }
     auto result = kasumi::transport::presence(*state->base, identifier);
@@ -371,9 +397,8 @@ struct SyncHarness {
 
     [[nodiscard]] std::filesystem::path
     content_path(const kasumi::Hash& hash) const {
-        return storage_root_ /
-               kasumi::platform::path::from_utf8(
-                   kasumi::crypto::content_identifier(key_, hash));
+        return storage_root_ / kasumi::platform::path::from_utf8(
+                                   k2_content_id(key_, hash));
     }
 
     void write_remote(std::string_view identifier,
@@ -398,8 +423,7 @@ struct SyncHarness {
         if (!result) {
             return std::nullopt;
         }
-        const auto identifier =
-            kasumi::crypto::content_identifier(key_, result->plaintext_hash);
+        const auto identifier = k2_content_id(key_, result->plaintext_hash);
         if (!kasumi::transport::put(base_storage_, encrypted, identifier)) {
             return std::nullopt;
         }
@@ -517,8 +541,7 @@ struct SyncHarness {
     }
 
     void fail_next_content_readback(const kasumi::Hash& hash) {
-        counting_state_.fail_get_identifier =
-            kasumi::crypto::content_identifier(key_, hash);
+        counting_state_.fail_get_identifier = k2_content_id(key_, hash);
     }
 
     void fail_next_content_readback() noexcept {
@@ -530,8 +553,7 @@ struct SyncHarness {
     }
 
     void hide_from_listing(const kasumi::Hash& hash) {
-        counting_state_.hidden_list_identifier =
-            kasumi::crypto::content_identifier(key_, hash);
+        counting_state_.hidden_list_identifier = k2_content_id(key_, hash);
     }
 
     void place_barrier_after_writer_admission() {
@@ -1294,8 +1316,7 @@ TEST(SyncRemoteAvailabilityTest, MissingMicroPackIsRepairedAndPassesFsck) {
     const auto& members = (*before)->storage_manifest.packed_blobs;
     ASSERT_EQ(members.size(), 17U);
     const auto pack_hash = members.front().pack_hash;
-    const auto pack_id =
-        kasumi::crypto::pack_identifier(publisher.key(), pack_hash);
+    const auto pack_id = k2_pack_id(publisher.key(), pack_hash);
     const auto* initial_summary =
         std::get_if<kasumi::application::SyncCompleted>(&initial->data);
     ASSERT_NE(initial_summary, nullptr);
@@ -1314,7 +1335,8 @@ TEST(SyncRemoteAvailabilityTest, MissingMicroPackIsRepairedAndPassesFsck) {
     EXPECT_FALSE(completed->partial);
     EXPECT_EQ(receiver.content_puts(), 1U);
     EXPECT_EQ(completed->physical_objects_uploaded, 1U);
-    EXPECT_EQ(completed->wire_upload_bytes, encoded_size);
+    EXPECT_EQ(completed->wire_upload_bytes,
+              std::filesystem::file_size(publisher.remote_path(pack_id)));
     EXPECT_EQ(receiver.read("copy.txt"), "packed member 0");
     EXPECT_TRUE(
         std::filesystem::is_regular_file(publisher.remote_path(pack_id)));
@@ -1349,8 +1371,8 @@ TEST(SyncRemoteAvailabilityTest, IncompleteMicroPackRepairRequiresPublication) {
     ASSERT_TRUE(before && *before);
     const auto& members = (*before)->storage_manifest.packed_blobs;
     ASSERT_EQ(members.size(), 16U);
-    const auto pack_id = kasumi::crypto::pack_identifier(
-        publisher.key(), members.front().pack_hash);
+    const auto pack_id =
+        k2_pack_id(publisher.key(), members.front().pack_hash);
     ASSERT_TRUE(std::filesystem::remove(publisher.remote_path(pack_id)));
 
     const auto rejected = receiver.sync();
@@ -1435,9 +1457,8 @@ TEST(SyncRemoteAvailabilityTest, PublicationPreservesPendingPackReferences) {
     ASSERT_TRUE(before);
     const auto& packed = before->storage_manifest.packed_blobs;
     ASSERT_EQ(packed.size(), file_count);
-    ASSERT_TRUE(std::filesystem::remove(
-        publisher.remote_path(kasumi::crypto::pack_identifier(
-            publisher.key(), packed.front().pack_hash))));
+    ASSERT_TRUE(std::filesystem::remove(publisher.remote_path(
+        k2_pack_id(publisher.key(), packed.front().pack_hash))));
 
     receiver.write("unrelated.txt", "ordinary upload");
     const auto summary = sync_completed(receiver);
@@ -1840,8 +1861,7 @@ TEST(SyncGcCertificationTest, LocalDeletionDoesNotAuditMissingRemoteContent) {
     const auto before = require_loaded_state(harness);
     ASSERT_TRUE(before.has_value());
     const auto hash = kasumi::hasher::hash_string("unrecoverable content");
-    const auto content_id =
-        kasumi::crypto::content_identifier(harness.key(), hash);
+    const auto content_id = k2_content_id(harness.key(), hash);
     const auto* required = kasumi::find_row(before->tree, "lost.txt");
     ASSERT_NE(required, nullptr);
     EXPECT_EQ(required->hash, hash);
@@ -1889,7 +1909,7 @@ TEST(SyncGcCertificationTest,
     ASSERT_TRUE(source.valid());
     source.write("protected.txt", "authenticated content");
     ASSERT_TRUE(source.sync().has_value());
-    const auto content_id = kasumi::crypto::content_identifier(
+    const auto content_id = k2_content_id(
         source.key(), kasumi::hasher::hash_string("authenticated content"));
     source.write_remote(content_id, "replacement bytes");
 
@@ -2048,14 +2068,28 @@ TEST(SyncRemoteAvailabilityTest,
                 if (list_failure) {
                     state->fail_list = kasumi::transport::ErrorCode::Timeout;
                 }
+                std::vector<kasumi::crypto::pack::AnchorChunkDescriptor>
+                    descriptors;
+                descriptors.reserve(chunk_count);
                 for (std::size_t i = 0; i < chunk_count; ++i) {
                     const auto ch = kasumi::hasher::hash_string(
                         "chunk-" + std::to_string(i));
                     entry.chunks.push_back(
                         {.hash = ch, .size = 2U * 1024U * 1024U});
+                    descriptors.push_back(
+                        {.hash = ch, .size = 2U * 1024U * 1024U});
+                }
+                const auto anchor_idx =
+                    kasumi::crypto::pack::select_anchor_chunk_index(
+                        descriptors);
+                ASSERT_TRUE(anchor_idx.has_value());
+                for (std::size_t i = 0; i < chunk_count; ++i) {
                     if (!missing_chunk || i != 0U) {
-                        state->objects[kasumi::crypto::content_identifier(
-                            key, ch)] = {};
+                        const auto cid =
+                            (i == *anchor_idx)
+                                ? k2_anchor_id(key, hash)
+                                : k2_content_id(key, entry.chunks[i].hash);
+                        state->objects[cid] = {};
                     }
                 }
                 input.storage.storage_manifest.chunked_files.push_back(
@@ -2105,7 +2139,7 @@ TEST(SyncRemoteAvailabilityTest,
                                 .is_directory = false});
             items.emplace_back(hash, size);
             if (i % 2U == 0U) {
-                const auto id = kasumi::crypto::content_identifier(key, hash);
+                const auto id = k2_content_id(key, hash);
                 state->objects[id] = {1U};
                 remote_ids.insert(id);
             }
@@ -2184,7 +2218,7 @@ TEST(SyncRemoteAvailabilityTest, LocalCopyStillProbesRequiredContent) {
 TEST(SyncRemoteAvailabilityTest, ListPresentPresenceAbsentFailsClosed) {
     const auto key = test_key();
     const auto hash = kasumi::hasher::hash_string("missing");
-    const auto identifier = kasumi::crypto::content_identifier(key, hash);
+    const auto identifier = k2_content_id(key, hash);
     const auto remote = remote_tree_with(hash, 7);
     auto input = availability_input(remote, true);
     input.storage.object_identifiers.insert(identifier);
@@ -2206,7 +2240,7 @@ TEST(SyncRemoteAvailabilityTest, ListPresentPresenceAbsentFailsClosed) {
 TEST(SyncRemoteAvailabilityTest, ListAbsentPresencePresentFailsClosed) {
     const auto key = test_key();
     const auto hash = kasumi::hasher::hash_string("present");
-    const auto identifier = kasumi::crypto::content_identifier(key, hash);
+    const auto identifier = k2_content_id(key, hash);
     const auto remote = remote_tree_with(hash, 7);
     auto input = availability_input(remote, true);
     const auto result = downloads_for(remote);
@@ -2229,10 +2263,8 @@ TEST(SyncRemoteAvailabilityTest,
     const auto key = test_key();
     const auto present_hash = kasumi::hasher::hash_string("present");
     const auto absent_hash = kasumi::hasher::hash_string("absent");
-    const auto present_identifier =
-        kasumi::crypto::content_identifier(key, present_hash);
-    const auto absent_identifier =
-        kasumi::crypto::content_identifier(key, absent_hash);
+    const auto present_identifier = k2_content_id(key, present_hash);
+    const auto absent_identifier = k2_content_id(key, absent_hash);
     kasumi::Snapshot tree;
     tree.rows = {
         kasumi::NodeRow{.path = "", .is_directory = true},
@@ -2280,7 +2312,7 @@ TEST(SyncRemoteAvailabilityTest, MissingProbeCapabilityFailsClosed) {
 TEST(SyncRemoteAvailabilityTest, PresenceFailureIsNotClassifiedAsMissing) {
     const auto key = test_key();
     const auto hash = kasumi::hasher::hash_string("transport failure");
-    const auto identifier = kasumi::crypto::content_identifier(key, hash);
+    const auto identifier = k2_content_id(key, hash);
     const auto prior_missing =
         kasumi::hasher::hash_string("prior confirmed missing");
     const auto remote = remote_tree_with(hash, 17);
@@ -2313,7 +2345,7 @@ TEST(SyncRemoteAvailabilityTest, CancelledPresenceBatchDoesNotBecomeMissing) {
 TEST(SyncRemoteAvailabilityTest, InitialSyncPerformsGetVerification) {
     const auto key = test_key();
     const auto hash = kasumi::hasher::hash_string("verify-me");
-    const auto identifier = kasumi::crypto::content_identifier(key, hash);
+    const auto identifier = k2_content_id(key, hash);
     const auto local = remote_tree_with(hash, 9);
     auto input = availability_input(local, true);
     input.storage.object_identifiers.insert(identifier);
@@ -2340,7 +2372,7 @@ TEST(SyncRemoteAvailabilityTest,
      EnrollmentDoesNotAllowUnreferencedContentReuse) {
     const auto key = test_key();
     const auto hash = kasumi::hasher::hash_string("orphan-in-enrollment");
-    const auto identifier = kasumi::crypto::content_identifier(key, hash);
+    const auto identifier = k2_content_id(key, hash);
     const auto local = remote_tree_with(hash, 20);
     auto input = availability_input(local, true);
     input.storage.history_present = true;
@@ -2368,7 +2400,7 @@ TEST(SyncRemoteAvailabilityTest, InitialSyncCorruptedOrphanIsOverwritten) {
 
     const auto key = harness.key();
     const auto hash = kasumi::hasher::hash_string(text);
-    const auto id = kasumi::crypto::content_identifier(key, hash);
+    const auto id = k2_content_id(key, hash);
 
     // Write corrupted bytes to remote matching the content ID
     harness.write_remote(id, "corrupted-unauthenticated-ciphertext");
