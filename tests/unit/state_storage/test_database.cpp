@@ -769,7 +769,7 @@ TEST(StateStorageDatabaseTest, CorruptHashReturnsControlledError) {
                 "INSERT INTO nodes (path, hash, size, mtime, is_dir) VALUES "
                 "('docs/bad.txt', 'not-a-hash', 3, 0, 0); "
                 "INSERT INTO metadata (key, value) VALUES ('generation', '1'), "
-                "('commit_id', '" +
+                "('commit_id', X'" +
                     std::string(64, 'a') + "')");
     const auto result = kasumi::state_storage::load_state(database_path);
     ASSERT_FALSE(result.has_value());
@@ -1135,9 +1135,13 @@ TEST(StateStorageDatabaseTest, UnicodePathRoundTrip) {
               node_rows.end());
 
     const auto commit_rows = query_text(
-        database_path, "SELECT value FROM metadata WHERE key='commit_id'");
+        database_path, "SELECT lower(hex(value)) FROM metadata WHERE key='commit_id'");
     ASSERT_EQ(commit_rows.size(), 1U);
     EXPECT_EQ(commit_rows[0], commit_hash);
+    EXPECT_EQ(query_text(database_path,
+                         "SELECT typeof(value) || ':' || length(value) "
+                         "FROM metadata WHERE key='commit_id'"),
+              std::vector<std::string>{"blob:32"});
 }
 
 TEST(StateStorageDatabaseTest, UnifiedMetadataCachePersistenceFullFidelity) {
@@ -1219,32 +1223,33 @@ TEST(StateStorageDatabaseTest,
     execute_sql(database_path,
                 "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
                 "fp0, fp1, fp2, fp3) "
-                "VALUES ('platform_kind_one.txt', '" +
+                "VALUES ('platform_kind_one.txt', X'" +
                     dummy_hash +
                     "', 100, 1, "
-                    "'0000000000000001', '0000000000000002', "
-                    "'0000000000000003', '0000000000000004')");
+                    "X'0100000000000000', X'0200000000000000', "
+                    "X'0300000000000000', X'0400000000000000')");
     execute_sql(database_path,
                 "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
                 "fp0, fp1, fp2, fp3) "
-                "VALUES ('platform_kind_two.txt', '" +
+                "VALUES ('platform_kind_two.txt', X'" +
                     dummy_hash +
                     "', 200, 2, "
-                    "'0000000000000005', '0000000000000006', "
-                    "'0000000000000007', '0000000000000008')");
+                    "X'0500000000000000', X'0600000000000000', "
+                    "X'0700000000000000', X'0800000000000000')");
 
     execute_sql(database_path,
-                "INSERT INTO file_cache VALUES ('future.txt', 'hash', 1, 99, "
-                "'0', '0', '0', '0')");
+                "INSERT INTO file_cache VALUES ('future.txt', X'" + dummy_hash +
+                    "', 1, 99, X'0000000000000000', X'0000000000000000', "
+                    "X'0000000000000000', X'0000000000000000')");
 
     execute_sql(database_path,
                 "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
                 "fp0, fp1, fp2, fp3) "
-                "VALUES ('unified.txt', '" +
+                "VALUES ('unified.txt', X'" +
                     dummy_hash +
                     "', 300, 3, "
-                    "'0000000000000009', '000000000000000a', "
-                    "'000000000000000b', '000000000000000c')");
+                    "X'0900000000000000', X'0a00000000000000', "
+                    "X'0b00000000000000', X'0c00000000000000')");
 
     const auto loaded = kasumi::state_storage::load_file_cache(database_path);
     ASSERT_TRUE(loaded.has_value());
@@ -1278,19 +1283,30 @@ TEST(StateStorageDatabaseTest, CorruptedCacheEntriesIgnoredFailClosed) {
     execute_sql(database_path,
                 "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
                 "fp0, fp1, fp2, fp3) "
-                "VALUES ('bad_hex.txt', '" +
-                    dummy_hash + "', 10, 3, 'NOT_HEX_VALUE!!', '0', '0', '0')");
-    execute_sql(database_path,
-                "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
-                "fp0, fp1, fp2, fp3) "
-                "VALUES ('bad_hash.txt', 'short_hash', 10, 3, "
-                "'0000000000000001', '0', '0', '0')");
-    execute_sql(database_path,
-                "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
-                "fp0, fp1, fp2, fp3) "
-                "VALUES ('neg_size.txt', '" +
+                "VALUES ('wrong_fp_type.txt', X'" +
                     dummy_hash +
-                    "', -5, 3, '0000000000000001', '0', '0', '0')");
+                    "', 10, 3, 'NOT_BLOB_VALUE!', X'0000000000000000', "
+                    "X'0000000000000000', X'0000000000000000')");
+    execute_sql(database_path,
+                "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
+                "fp0, fp1, fp2, fp3) "
+                "VALUES ('short_fp.txt', X'" +
+                    dummy_hash +
+                    "', 10, 3, X'01020304050607', X'0000000000000000', "
+                    "X'0000000000000000', X'0000000000000000')");
+    execute_sql(database_path,
+                "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
+                "fp0, fp1, fp2, fp3) "
+                "VALUES ('bad_hash.txt', X'00112233', 10, 3, "
+                "X'0100000000000000', X'0000000000000000', "
+                "X'0000000000000000', X'0000000000000000')");
+    execute_sql(database_path,
+                "INSERT INTO file_cache (path, hash, size, fingerprint_kind, "
+                "fp0, fp1, fp2, fp3) "
+                "VALUES ('neg_size.txt', X'" +
+                    dummy_hash +
+                    "', -5, 3, X'0100000000000000', X'0000000000000000', "
+                    "X'0000000000000000', X'0000000000000000')");
 
     const auto loaded = kasumi::state_storage::load_file_cache(database_path);
     ASSERT_TRUE(loaded.has_value());
@@ -1700,12 +1716,360 @@ TEST(StateStorageDatabaseTest,
 
     execute_sql(db,
                 "INSERT INTO nodes(path, hash, size, mtime, is_dir) "
-                "VALUES ('../escape', '" +
+                "VALUES ('../escape', X'" +
                     kasumi::hash_hex(kasumi::hasher::hash_string("bad")) +
                     "', 3, 12, 0);");
     const auto corrupt_tree =
         kasumi::state_storage::load_local_tree_snapshot(db);
     EXPECT_FALSE(corrupt_tree.has_value());
+}
+
+TEST(StateStorageDatabaseTest,
+     BinaryBlobsStoreExactTypesLengthsAndEmbeddedNullBytes) {
+    auto [workspace, db] = make_db("persistence-blob-types-nulls");
+
+    kasumi::Hash zero_hash{};
+    kasumi::Hash nulled_hash{};
+    for (std::size_t i = 0; i < kasumi::HASH_SIZE; ++i) {
+        nulled_hash[i] = static_cast<std::byte>(
+            (i % 2U == 0U) ? 0x00U : (0xF0U | (i & 0x0FU)));
+    }
+    kasumi::Hash commit_bytes{};
+    commit_bytes[0] = std::byte{0x00};
+    commit_bytes[15] = std::byte{0xAB};
+    commit_bytes[31] = std::byte{0x00};
+    const auto commit_hex = kasumi::hash_hex(commit_bytes);
+    const auto cipher_hex = std::string(64, '1');
+    const auto hist_root_hex = std::string(64, '2');
+    const auto ret_id_hex = std::string(64, '3');
+
+    kasumi::Snapshot snapshot{
+        .rows = {
+            kasumi::NodeRow{.path = "", .is_directory = true},
+            kasumi::NodeRow{.path = "bin", .is_directory = true},
+            kasumi::NodeRow{.path = "bin/zero.bin",
+                            .hash = zero_hash,
+                            .size = 4,
+                            .mtime = 1000,
+                            .is_directory = false},
+            kasumi::NodeRow{.path = "bin/nulled.bin",
+                            .hash = nulled_hash,
+                            .size = 8'000'000ULL,
+                            .mtime = 2000,
+                            .is_directory = false},
+        }};
+    kasumi::finalize_snapshot(snapshot);
+
+    std::vector<kasumi::history::PackedBlobEntry> packed{
+        {.blob_hash = zero_hash,
+         .size = 4,
+         .pack_hash = nulled_hash},
+    };
+    std::vector<kasumi::history::ChunkedFileEntry> chunked{
+        {.file_hash = nulled_hash,
+         .file_size = 8'000'000ULL,
+         .chunks =
+             {
+                 {.hash = kasumi::hasher::hash_string("chunk-a"),
+                  .size = 4'000'000U},
+                 {.hash = kasumi::hasher::hash_string("chunk-b"),
+                  .size = 4'000'000U},
+             }},
+    };
+    const kasumi::history::StorageManifest manifest{
+        .packed_blobs = packed,
+        .chunked_files = chunked,
+    };
+    const auto binary_manifest =
+        kasumi::history::serialize_storage_manifest(manifest);
+    ASSERT_TRUE(binary_manifest.has_value());
+
+    ASSERT_TRUE(kasumi::state_storage::save_state(
+        db,
+        kasumi::state_storage::StoredState{
+            .tree = snapshot,
+            .height = 7,
+            .commit_id = commit_hex,
+            .ciphertext_id = cipher_hex,
+            .history_root = hist_root_hex,
+            .head_object_id = "history/heads/0001",
+            .retention_id = ret_id_hex,
+            .retention_sequence = 42,
+            .pending_materializations = {*kasumi::find_row(
+                snapshot, "bin/zero.bin")},
+            .storage_manifest = manifest,
+        }));
+
+    EXPECT_EQ(query_text(db,
+                         "SELECT typeof(hash) || ':' || length(hash) "
+                         "FROM nodes WHERE path='bin/zero.bin'"),
+              std::vector<std::string>{"blob:32"});
+    EXPECT_EQ(query_text(db,
+                         "SELECT typeof(hash) || ':' || length(hash) "
+                         "FROM pending_materializations "
+                         "WHERE path='bin/zero.bin'"),
+              std::vector<std::string>{"blob:32"});
+    for (const auto* id_key :
+         {"commit_id", "ciphertext_id", "history_root", "retention_id"}) {
+        EXPECT_EQ(query_text(db,
+                             "SELECT typeof(value) || ':' || length(value) "
+                             "FROM metadata WHERE key='" +
+                                 std::string{id_key} + "'"),
+                  std::vector<std::string>{"blob:32"});
+    }
+    for (const auto* txt_key :
+         {"generation", "retention_sequence", "head_object_id"}) {
+        EXPECT_EQ(query_text(db,
+                             "SELECT typeof(value) FROM metadata WHERE key='" +
+                                 std::string{txt_key} + "'"),
+                  std::vector<std::string>{"text"});
+    }
+    EXPECT_EQ(query_text(db,
+                         "SELECT typeof(value) || ':' || length(value) "
+                         "FROM metadata WHERE key='storage_manifest'"),
+              std::vector<std::string>{"blob:" +
+                                       std::to_string(binary_manifest->size())});
+
+    const auto loaded = kasumi::state_storage::load_state(db);
+    ASSERT_TRUE(loaded.has_value() && *loaded) << loaded.error();
+    EXPECT_EQ((*loaded)->commit_id, commit_hex);
+    EXPECT_EQ((*loaded)->ciphertext_id, cipher_hex);
+    EXPECT_EQ((*loaded)->history_root, hist_root_hex);
+    EXPECT_EQ((*loaded)->retention_id, ret_id_hex);
+    EXPECT_EQ((*loaded)->retention_sequence, 42U);
+    EXPECT_EQ((*loaded)->head_object_id, "history/heads/0001");
+    EXPECT_EQ((*loaded)->storage_manifest, manifest);
+    EXPECT_EQ(kasumi::find_row((*loaded)->tree, "bin/zero.bin")->hash,
+              zero_hash);
+    EXPECT_EQ(kasumi::find_row((*loaded)->tree, "bin/nulled.bin")->hash,
+              nulled_hash);
+    EXPECT_EQ((*loaded)->pending_materializations.front().hash, zero_hash);
+
+    // Local API still emits lowercase hex hashes for external consumers.
+    const auto mapped =
+        kasumi::state_storage::lookup_mapped_path(db, "bin/nulled.bin");
+    ASSERT_TRUE(mapped.has_value() && *mapped);
+    EXPECT_EQ((*mapped)->hash_hex, kasumi::hash_hex(nulled_hash));
+}
+
+TEST(StateStorageDatabaseTest,
+     FileCacheStoresExtreme64BitFingerprintsInExactLittleEndianBlob) {
+    auto [workspace, db] = make_db("persistence-extreme-fp-blob");
+
+    kasumi::Hash zero_hash{};
+    const kasumi::state_storage::FileCacheRow row_max{
+        .path = "extreme/max.bin",
+        .hash = zero_hash,
+        .size = 123,
+        .mtime_nanoseconds = std::numeric_limits<std::int64_t>::max(),
+        .volume = std::numeric_limits<std::uint64_t>::max(),
+        .file_low = 0x8000000000000000ULL,
+        .file_high = 0x0123456789abcdefULL,
+    };
+    const kasumi::state_storage::FileCacheRow row_min{
+        .path = "extreme/min.bin",
+        .hash = kasumi::hasher::hash_string("min"),
+        .size = 0,
+        .mtime_nanoseconds = std::numeric_limits<std::int64_t>::min(),
+        .volume = 0ULL,
+        .file_low = 1ULL,
+        .file_high = static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max()),
+    };
+    const kasumi::state_storage::FileCacheRow row_neg1{
+        .path = "extreme/neg1.bin",
+        .hash = kasumi::hasher::hash_string("neg1"),
+        .size = 1,
+        .mtime_nanoseconds = -1LL,
+        .volume = 0x0102030405060708ULL,
+        .file_low = 0x1122334455667788ULL,
+        .file_high = 0ULL,
+    };
+    const std::array rows{row_max, row_min, row_neg1};
+    ASSERT_TRUE(kasumi::state_storage::save_file_cache_delta(db, rows));
+
+    EXPECT_EQ(query_text(db,
+                         "SELECT typeof(hash) || ':' || length(hash) || '|' || "
+                         "typeof(fp0) || ':' || length(fp0) || '|' || "
+                         "typeof(fp3) || ':' || length(fp3) "
+                         "FROM file_cache WHERE path='extreme/max.bin'"),
+              std::vector<std::string>{"blob:32|blob:8|blob:8"});
+    EXPECT_EQ(
+        query_text(db,
+                   "SELECT hex(fp0) || ':' || hex(fp1) || ':' || hex(fp2) "
+                   "|| ':' || hex(fp3) FROM file_cache "
+                   "WHERE path='extreme/max.bin'"),
+        std::vector<std::string>{
+            "FFFFFFFFFFFFFFFF:0000000000000080:EFCDAB8967452301:FFFFFFFFFFFFFF7F"});
+    EXPECT_EQ(
+        query_text(db,
+                   "SELECT hex(fp0) || ':' || hex(fp3) FROM file_cache "
+                   "WHERE path='extreme/min.bin'"),
+        std::vector<std::string>{"0000000000000000:0000000000000080"});
+
+    const auto loaded = kasumi::state_storage::load_file_cache(db);
+    ASSERT_TRUE(loaded.has_value());
+    ASSERT_EQ(loaded->size(), 3U);
+    EXPECT_EQ((*loaded)[0], row_max);
+    EXPECT_EQ((*loaded)[1], row_min);
+    EXPECT_EQ((*loaded)[2], row_neg1);
+}
+
+TEST(StateStorageDatabaseTest,
+     RejectsTruncatedOversizedWrongTypeBlobsAndCorruptManifestOnLightweightReads) {
+    // 1. Nodes wrong type / 31-byte / 33-byte hash fails closed.
+    const std::array<std::string, 4> bad_node_sqls{
+        "UPDATE nodes SET hash = 42 WHERE path = 'docs/a.txt'",
+        "UPDATE nodes SET hash = '" + std::string(64, 'a') +
+            "' WHERE path = 'docs/a.txt'",
+        "UPDATE nodes SET hash = X'" + std::string(62, 'a') +
+            "' WHERE path = 'docs/a.txt'",
+        "UPDATE nodes SET hash = X'" + std::string(66, 'a') +
+            "' WHERE path = 'docs/a.txt'",
+    };
+    for (const auto& bad_sql : bad_node_sqls) {
+        auto [ws, db] = make_db("persistence-bad-node-blob");
+        ASSERT_TRUE(kasumi::state_storage::save_state(
+            db,
+            {.tree = make_snapshot("docs/a.txt", "a", 10),
+             .height = 1,
+             .commit_id = std::string(64, 'a')}));
+        execute_sql(db, bad_sql);
+        EXPECT_FALSE(kasumi::state_storage::load_state(db).has_value());
+        EXPECT_FALSE(
+            kasumi::state_storage::load_local_tree_snapshot(db).has_value());
+        EXPECT_FALSE(kasumi::state_storage::lookup_mapped_path(db, "docs/a.txt")
+                         .has_value());
+    }
+
+    // 2. Metadata wrong type / bad length (commit_id, generation,
+    // storage_manifest) fails closed even on lightweight reads.
+    const std::array<std::string, 8> bad_meta_sqls{
+        "UPDATE metadata SET value = '" + std::string(64, 'a') +
+            "' WHERE key = 'commit_id'",
+        "UPDATE metadata SET value = X'" + std::string(62, 'a') +
+            "' WHERE key = 'commit_id'",
+        "UPDATE metadata SET value = X'" + std::string(66, 'a') +
+            "' WHERE key = 'commit_id'",
+        "UPDATE metadata SET value = 1 WHERE key = 'generation'",
+        "UPDATE metadata SET value = X'31' WHERE key = 'generation'",
+        "INSERT INTO metadata (key, value) VALUES ('storage_manifest', '')",
+        "INSERT INTO metadata (key, value) VALUES ('storage_manifest', "
+        "X'')",
+        "INSERT INTO metadata (key, value) VALUES ('storage_manifest', "
+        "'deadbeef')",
+    };
+    for (const auto& bad_sql : bad_meta_sqls) {
+        auto [ws, db] = make_db("persistence-bad-meta-blob");
+        ASSERT_TRUE(kasumi::state_storage::save_state(
+            db,
+            {.tree = make_snapshot("docs/a.txt", "a", 10),
+             .height = 1,
+             .commit_id = std::string(64, 'a')}));
+        execute_sql(db, bad_sql);
+        EXPECT_FALSE(kasumi::state_storage::load_state(db).has_value());
+        EXPECT_FALSE(kasumi::state_storage::load_state_and_activity_summary(db)
+                         .has_value());
+        EXPECT_FALSE(
+            kasumi::state_storage::load_local_tree_snapshot(db).has_value());
+    }
+
+    // 3. Corrupted cache rows (wrong type, 7B/9B fp, 31B/33B hash) are skipped
+    // cleanly without breaking healthy rows.
+    {
+        auto [ws, db] = make_db("persistence-skip-bad-cache-blob");
+        const kasumi::state_storage::FileCacheRow valid_row{
+            .path = "good.txt",
+            .hash = kasumi::hasher::hash_string("good"),
+            .size = 5,
+            .mtime_nanoseconds = 10,
+            .volume = 1,
+            .file_low = 2,
+            .file_high = 3,
+        };
+        ASSERT_TRUE(kasumi::state_storage::save_file_cache_delta(
+            db, std::span{&valid_row, 1}));
+        const std::string h32(64, 'b');
+        const std::string fp8 = "0100000000000000";
+        execute_sql(db,
+                    "INSERT INTO file_cache VALUES "
+                    "('bad_hash31', X'" +
+                        std::string(62, 'b') + "', 1, 3, X'" + fp8 + "', X'" +
+                        fp8 + "', X'" + fp8 + "', X'" + fp8 +
+                        "'),"
+                        "('bad_hash33', X'" +
+                        std::string(66, 'b') + "', 1, 3, X'" + fp8 + "', X'" +
+                        fp8 + "', X'" + fp8 + "', X'" + fp8 +
+                        "'),"
+                        "('bad_fp7', X'" +
+                        h32 + "', 1, 3, X'01020304050607', X'" + fp8 + "', X'" +
+                        fp8 + "', X'" + fp8 +
+                        "'),"
+                        "('bad_fp9', X'" +
+                        h32 + "', 1, 3, X'" + fp8 + "00', X'" + fp8 + "', X'" +
+                        fp8 + "', X'" + fp8 +
+                        "'),"
+                        "('bad_fp_int', X'" +
+                        h32 + "', 1, 3, 123, X'" + fp8 + "', X'" + fp8 +
+                        "', X'" + fp8 + "');");
+        const auto cache = kasumi::state_storage::load_file_cache(db);
+        ASSERT_TRUE(cache.has_value());
+        ASSERT_EQ(cache->size(), 1U);
+        EXPECT_EQ(cache->front(), valid_row);
+    }
+}
+
+TEST(StateStorageDatabaseTest, RejectsLegacySchemaV2WithoutModifyingDatabase) {
+    auto workspace = kasumi::test::make_temp_workspace("persistence-reject-v2");
+    const auto db = kasumi::test::workspace_path(workspace, "state.db");
+    execute_sql(
+        db,
+        "PRAGMA journal_mode=WAL;"
+        "CREATE TABLE nodes (path TEXT PRIMARY KEY, hash TEXT NOT NULL, "
+        "size INTEGER NOT NULL, mtime INTEGER NOT NULL, is_dir INTEGER NOT "
+        "NULL);"
+        "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE pending_materializations (path TEXT PRIMARY KEY NOT "
+        "NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT "
+        "NULL);"
+        "CREATE TABLE file_cache (path TEXT PRIMARY KEY NOT NULL, hash TEXT "
+        "NOT NULL, size INTEGER NOT NULL, fingerprint_kind INTEGER NOT NULL, "
+        "fp0 TEXT NOT NULL, fp1 TEXT NOT NULL, fp2 TEXT NOT NULL, fp3 TEXT NOT "
+        "NULL);"
+        "CREATE TABLE local_executions (execution_id TEXT PRIMARY KEY NOT "
+        "NULL, operation INTEGER NOT NULL, machine_id TEXT NOT NULL, "
+        "machine_name TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at "
+        "INTEGER, duration_ms INTEGER NOT NULL, status INTEGER NOT NULL, "
+        "recovered INTEGER NOT NULL, stage TEXT NOT NULL, detail TEXT NOT "
+        "NULL, commit_id TEXT NOT NULL, summary_a INTEGER NOT NULL, summary_b "
+        "INTEGER NOT NULL, summary_c INTEGER NOT NULL, summary_bytes INTEGER "
+        "NOT NULL, flags INTEGER NOT NULL, remote_publish_state INTEGER NOT "
+        "NULL);"
+        "CREATE TABLE accepted_commit_meta (commit_id TEXT PRIMARY KEY NOT "
+        "NULL, height INTEGER NOT NULL, created_at INTEGER NOT NULL, "
+        "origin_operation INTEGER NOT NULL, machine_id TEXT NOT NULL, "
+        "machine_name TEXT NOT NULL, accepted_at INTEGER NOT NULL);"
+        "CREATE TABLE remote_activity_cache (event_id TEXT PRIMARY KEY NOT "
+        "NULL, operation INTEGER NOT NULL, outcome INTEGER NOT NULL, "
+        "machine_id TEXT NOT NULL, machine_name TEXT NOT NULL, started_at "
+        "INTEGER NOT NULL, finished_at INTEGER NOT NULL, duration_ms INTEGER "
+        "NOT NULL, metric_primary INTEGER NOT NULL, metric_secondary INTEGER "
+        "NOT NULL, metric_bytes INTEGER NOT NULL, flags INTEGER NOT NULL, "
+        "stage TEXT NOT NULL, detail TEXT NOT NULL, cached_at INTEGER NOT "
+        "NULL);"
+        "PRAGMA user_version = 2;",
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+
+    EXPECT_FALSE(kasumi::state_storage::validate(db));
+    EXPECT_FALSE(kasumi::state_storage::initialize(db));
+    EXPECT_FALSE(kasumi::state_storage::load_state(db).has_value());
+    EXPECT_FALSE(kasumi::state_storage::load_local_activity(db).has_value());
+    EXPECT_EQ(query_text(db, "PRAGMA user_version"),
+              std::vector<std::string>{"2"});
+    EXPECT_EQ(query_text(db,
+                         "SELECT name FROM sqlite_master "
+                         "WHERE name='remote_activity_cache'"),
+              std::vector<std::string>{"remote_activity_cache"});
 }
 
 } // namespace

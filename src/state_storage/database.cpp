@@ -1,6 +1,7 @@
 #include "state_storage/database.hpp"
 
 #include "core/history.hpp"
+#include "core/wire.hpp"
 #include "platform/durability.hpp"
 #include "platform/path.hpp"
 #include "platform/private_storage.hpp"
@@ -11,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -22,6 +25,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace kasumi::state_storage {
 namespace {
@@ -39,7 +43,7 @@ struct ColumnDefinition {
 
 constexpr ColumnDefinition node_columns[]{
     {"path", "TEXT", false, 1},
-    {"hash", "TEXT", true, 0},
+    {"hash", "BLOB", true, 0},
     {"size", "INTEGER", true, 0},
     {"mtime", "INTEGER", true, 0},
     {"is_dir", "INTEGER", true, 0},
@@ -47,25 +51,25 @@ constexpr ColumnDefinition node_columns[]{
 
 constexpr ColumnDefinition pending_columns[]{
     {"path", "TEXT", true, 1},
-    {"hash", "TEXT", true, 0},
+    {"hash", "BLOB", true, 0},
     {"size", "INTEGER", true, 0},
     {"mtime", "INTEGER", true, 0},
 };
 
 constexpr ColumnDefinition metadata_columns[]{
     {"key", "TEXT", false, 1},
-    {"value", "TEXT", true, 0},
+    {"value", "BLOB", true, 0},
 };
 
 constexpr ColumnDefinition file_cache_columns[]{
     {"path", "TEXT", true, 1},
-    {"hash", "TEXT", true, 0},
+    {"hash", "BLOB", true, 0},
     {"size", "INTEGER", true, 0},
     {"fingerprint_kind", "INTEGER", true, 0},
-    {"fp0", "TEXT", true, 0},
-    {"fp1", "TEXT", true, 0},
-    {"fp2", "TEXT", true, 0},
-    {"fp3", "TEXT", true, 0},
+    {"fp0", "BLOB", true, 0},
+    {"fp1", "BLOB", true, 0},
+    {"fp2", "BLOB", true, 0},
+    {"fp3", "BLOB", true, 0},
 };
 
 constexpr ColumnDefinition local_execution_columns[]{
@@ -122,9 +126,42 @@ template <typename T> auto sql_arg(const T& value) {
             }
         }
         return static_cast<std::int64_t>(value);
+    } else if constexpr (std::is_same_v<T, Hash>) {
+        return std::span<const std::byte>{value};
+    } else if constexpr (std::is_same_v<T, std::array<std::uint8_t, 8>> ||
+                         std::is_same_v<T, std::vector<std::uint8_t>>) {
+        return std::span<const std::uint8_t>{value};
+    } else if constexpr (std::is_same_v<T, std::span<const std::uint8_t>> ||
+                         std::is_same_v<T, std::span<const std::byte>>) {
+        return value;
     } else {
         return std::string_view{value};
     }
+}
+
+std::optional<Hash> read_fixed_hash(const sqlite::Statement& query,
+                                    int column) noexcept {
+    const auto bytes = sqlite::blob_span(query, column);
+    if (!bytes || bytes->size() != HASH_SIZE) {
+        return std::nullopt;
+    }
+    Hash hash{};
+    std::memcpy(hash.data(), bytes->data(), HASH_SIZE);
+    return hash;
+}
+
+std::array<std::uint8_t, 8> encode_u64_le(std::uint64_t value) noexcept {
+    std::array<std::uint8_t, 8> encoded{};
+    ::wire::encode_le(value, encoded.data());
+    return encoded;
+}
+
+std::optional<std::uint64_t>
+decode_u64_le(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() != 8U) {
+        return std::nullopt;
+    }
+    return ::wire::decode_le<std::uint64_t>(bytes.data());
 }
 
 template <typename... Args>
@@ -354,30 +391,30 @@ void create_schema(sqlite3* database) {
     require(sqlite::execute(database, R"(
         CREATE TABLE nodes (
             path TEXT PRIMARY KEY,
-            hash TEXT NOT NULL,
+            hash BLOB NOT NULL,
             size INTEGER NOT NULL,
             mtime INTEGER NOT NULL,
             is_dir INTEGER NOT NULL
         );
         CREATE TABLE metadata (
             key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
+            value BLOB NOT NULL
         );
         CREATE TABLE pending_materializations (
             path TEXT PRIMARY KEY NOT NULL,
-            hash TEXT NOT NULL,
+            hash BLOB NOT NULL,
             size INTEGER NOT NULL,
             mtime INTEGER NOT NULL
         );
         CREATE TABLE file_cache (
             path TEXT PRIMARY KEY NOT NULL,
-            hash TEXT NOT NULL,
+            hash BLOB NOT NULL,
             size INTEGER NOT NULL,
             fingerprint_kind INTEGER NOT NULL,
-            fp0 TEXT NOT NULL,
-            fp1 TEXT NOT NULL,
-            fp2 TEXT NOT NULL,
-            fp3 TEXT NOT NULL
+            fp0 BLOB NOT NULL,
+            fp1 BLOB NOT NULL,
+            fp2 BLOB NOT NULL,
+            fp3 BLOB NOT NULL
         );
         CREATE TABLE local_executions (
             execution_id TEXT PRIMARY KEY NOT NULL,
@@ -439,19 +476,17 @@ std::vector<NodeRow> load_pending_materializations(sqlite3* database,
         if (rows.size() == maximum_pending_materializations) {
             throw std::runtime_error("too many pending materializations");
         }
-        if (sqlite::is_null(query, 0) || sqlite::is_null(query, 1) ||
-            sqlite::is_null(query, 2) || sqlite::is_null(query, 3)) {
-            throw std::runtime_error("pending materialization contains NULL");
-        }
-        const auto hash = hash_from_hex(sqlite::text(query, 1));
-        const auto size = sqlite::integer(query, 2);
-        if (!hash || size < 0) {
+        auto path = sqlite::strict_text(query, 0);
+        const auto hash = read_fixed_hash(query, 1);
+        const auto size = sqlite::strict_integer(query, 2);
+        const auto mtime = sqlite::strict_integer(query, 3);
+        if (!path || !hash || !size || *size < 0 || !mtime) {
             throw std::runtime_error("invalid pending materialization row");
         }
-        rows.push_back(NodeRow{.path = sqlite::text(query, 0),
+        rows.push_back(NodeRow{.path = std::move(*path),
                                .hash = *hash,
-                               .size = static_cast<std::uint64_t>(size),
-                               .mtime = sqlite::integer(query, 3),
+                               .size = static_cast<std::uint64_t>(*size),
+                               .mtime = *mtime,
                                .is_directory = false});
     }
     std::ranges::sort(rows, path_less, &NodeRow::path);
@@ -494,7 +529,7 @@ void write_pending_materializations(
         "INSERT INTO pending_materializations (path, hash, size, mtime) "
         "VALUES (?, ?, ?, ?)");
     for (const auto& row : pending_materializations) {
-        exec_stmt(insert, row.path, hash_hex(row.hash), row.size, row.mtime);
+        exec_stmt(insert, row.path, row.hash, row.size, row.mtime);
     }
 }
 
@@ -514,7 +549,7 @@ void write_tree_delta(sqlite3* database,
                          [&](const NodeRow& row) {
                              exec_stmt(upsert,
                                        row.path,
-                                       hash_hex(row.hash),
+                                       row.hash,
                                        row.size,
                                        row.mtime,
                                        row.is_directory);
@@ -527,25 +562,20 @@ std::expected<Snapshot, std::string> load_tree(sqlite3* database) {
             database, "SELECT path, hash, size, mtime, is_dir FROM nodes");
         Snapshot snapshot;
         while (step_stmt(query)) {
-            if (sqlite::is_null(query, 0) || sqlite::is_null(query, 1) ||
-                sqlite::is_null(query, 2) || sqlite::is_null(query, 3) ||
-                sqlite::is_null(query, 4)) {
-                throw std::runtime_error("node row contains NULL");
-            }
-            auto hash = hash_from_hex(sqlite::text(query, 1));
-            if (!hash) {
-                throw std::runtime_error(hash.error());
-            }
-            const auto size = sqlite::integer(query, 2);
-            const auto is_directory = sqlite::integer(query, 4);
-            if (size < 0 || is_directory < 0 || is_directory > 1) {
+            auto path = sqlite::strict_text(query, 0);
+            const auto hash = read_fixed_hash(query, 1);
+            const auto size = sqlite::strict_integer(query, 2);
+            const auto mtime = sqlite::strict_integer(query, 3);
+            const auto is_directory = sqlite::strict_integer(query, 4);
+            if (!path || !hash || !size || *size < 0 || !mtime ||
+                !is_directory || *is_directory < 0 || *is_directory > 1) {
                 throw std::runtime_error("invalid node fields");
             }
-            snapshot.rows.push_back({.path = sqlite::text(query, 0),
+            snapshot.rows.push_back({.path = std::move(*path),
                                      .hash = *hash,
-                                     .size = static_cast<std::uint64_t>(size),
-                                     .mtime = sqlite::integer(query, 3),
-                                     .is_directory = is_directory == 1});
+                                     .size = static_cast<std::uint64_t>(*size),
+                                     .mtime = *mtime,
+                                     .is_directory = *is_directory == 1});
         }
         std::ranges::sort(snapshot.rows, path_less, &NodeRow::path);
         return snapshot;
@@ -556,28 +586,6 @@ std::expected<Snapshot, std::string> load_tree(sqlite3* database) {
     }
 }
 
-std::string word_hex(std::uint64_t value) {
-    std::array<char, 16> buffer{};
-    constexpr char digits[] = "0123456789abcdef";
-    for (std::size_t index = buffer.size(); index > 0; --index) {
-        buffer[index - 1] = digits[value & 0x0fU];
-        value >>= 4;
-    }
-    return std::string{buffer.data(), buffer.size()};
-}
-
-std::optional<std::uint64_t> parse_word(std::string_view value) {
-    if (value.size() != 16) {
-        return std::nullopt;
-    }
-    std::uint64_t result = 0;
-    const auto parsed =
-        std::from_chars(value.data(), value.data() + value.size(), result, 16);
-    return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()
-               ? std::optional<std::uint64_t>{result}
-               : std::nullopt;
-}
-
 std::vector<FileCacheRow> read_cache_rows(sqlite3* database) {
     auto query = prepare_stmt(
         database,
@@ -585,31 +593,34 @@ std::vector<FileCacheRow> read_cache_rows(sqlite3* database) {
         "FROM file_cache ORDER BY path");
     std::vector<FileCacheRow> rows;
     while (step_stmt(query)) {
-        if (sqlite::is_null(query, 0) || sqlite::is_null(query, 1) ||
-            sqlite::is_null(query, 2) || sqlite::is_null(query, 3) ||
-            sqlite::is_null(query, 4) || sqlite::is_null(query, 5) ||
-            sqlite::is_null(query, 6) || sqlite::is_null(query, 7)) {
+        auto path = sqlite::strict_text(query, 0);
+        const auto hash = read_fixed_hash(query, 1);
+        const auto size = sqlite::strict_integer(query, 2);
+        const auto kind = sqlite::strict_integer(query, 3);
+        const auto fp0_bytes = sqlite::blob_span(query, 4);
+        const auto fp1_bytes = sqlite::blob_span(query, 5);
+        const auto fp2_bytes = sqlite::blob_span(query, 6);
+        const auto fp3_bytes = sqlite::blob_span(query, 7);
+        if (!path || !hash || !size || *size < 0 || !kind ||
+            *kind != kUnifiedMetadataKind || !fp0_bytes || !fp1_bytes ||
+            !fp2_bytes || !fp3_bytes) {
             continue;
         }
-        const auto size = sqlite::integer(query, 2);
-        const auto kind = sqlite::integer(query, 3);
-        const auto words = std::array{parse_word(sqlite::text(query, 4)),
-                                      parse_word(sqlite::text(query, 5)),
-                                      parse_word(sqlite::text(query, 6)),
-                                      parse_word(sqlite::text(query, 7))};
-        const auto hash = hash_from_hex(sqlite::text(query, 1));
-        if (size < 0 || kind != kUnifiedMetadataKind || !hash || !words[0] ||
-            !words[1] || !words[2] || !words[3]) {
+        const auto fp0 = decode_u64_le(*fp0_bytes);
+        const auto fp1 = decode_u64_le(*fp1_bytes);
+        const auto fp2 = decode_u64_le(*fp2_bytes);
+        const auto fp3 = decode_u64_le(*fp3_bytes);
+        if (!fp0 || !fp1 || !fp2 || !fp3) {
             continue;
         }
-        rows.push_back(FileCacheRow{.path = sqlite::text(query, 0),
+        rows.push_back(FileCacheRow{.path = std::move(*path),
                                     .hash = *hash,
-                                    .size = static_cast<std::uint64_t>(size),
+                                    .size = static_cast<std::uint64_t>(*size),
                                     .mtime_nanoseconds =
-                                        static_cast<std::int64_t>(*words[3]),
-                                    .volume = *words[0],
-                                    .file_low = *words[1],
-                                    .file_high = *words[2]});
+                                        static_cast<std::int64_t>(*fp3),
+                                    .volume = *fp0,
+                                    .file_low = *fp1,
+                                    .file_high = *fp2});
     }
     std::ranges::sort(rows, path_less, &FileCacheRow::path);
     return rows;
@@ -627,22 +638,23 @@ void write_cache_delta(sqlite3* database,
         "size=excluded.size, fingerprint_kind=excluded.fingerprint_kind, "
         "fp0=excluded.fp0, fp1=excluded.fp1, fp2=excluded.fp2, "
         "fp3=excluded.fp3");
-    apply_delta<FileCacheRow>(database,
-                              previous,
-                              current,
-                              "DELETE FROM file_cache WHERE path = ?",
-                              [&](const FileCacheRow& row) {
-                                  exec_stmt(upsert,
-                                            row.path,
-                                            hash_hex(row.hash),
-                                            row.size,
-                                            kUnifiedMetadataKind,
-                                            word_hex(row.volume),
-                                            word_hex(row.file_low),
-                                            word_hex(row.file_high),
-                                            word_hex(static_cast<std::uint64_t>(
-                                                row.mtime_nanoseconds)));
-                              });
+    apply_delta<FileCacheRow>(
+        database,
+        previous,
+        current,
+        "DELETE FROM file_cache WHERE path = ?",
+        [&](const FileCacheRow& row) {
+            exec_stmt(
+                upsert,
+                row.path,
+                row.hash,
+                row.size,
+                kUnifiedMetadataKind,
+                encode_u64_le(row.volume),
+                encode_u64_le(row.file_low),
+                encode_u64_le(row.file_high),
+                encode_u64_le(static_cast<std::uint64_t>(row.mtime_nanoseconds)));
+        });
 }
 
 std::optional<std::uint64_t> parse_canonical_u64(std::string_view value) {
@@ -655,34 +667,6 @@ std::optional<std::uint64_t> parse_canonical_u64(std::string_view value) {
     return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()
                ? std::optional<std::uint64_t>{result}
                : std::nullopt;
-}
-
-std::string encode_lowercase_hex(std::span<const std::uint8_t> bytes) {
-    constexpr char digits[] = "0123456789abcdef";
-    std::string out;
-    out.resize(bytes.size() * 2);
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        out[2 * i] = digits[(bytes[i] >> 4) & 0x0fU];
-        out[2 * i + 1] = digits[bytes[i] & 0x0fU];
-    }
-    return out;
-}
-
-std::optional<std::vector<std::uint8_t>>
-decode_lowercase_hex(std::string_view text) {
-    if (text.size() % 2 != 0 || !kasumi::is_lowercase_hex(text)) {
-        return std::nullopt;
-    }
-    const auto nibble = [](char ch) noexcept -> std::uint8_t {
-        return ch >= 'a' ? static_cast<std::uint8_t>(ch - 'a' + 10)
-                         : static_cast<std::uint8_t>(ch - '0');
-    };
-    std::vector<std::uint8_t> out(text.size() / 2);
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = static_cast<std::uint8_t>((nibble(text[2 * i]) << 4) |
-                                           nibble(text[2 * i + 1]));
-    }
-    return out;
 }
 
 bool valid_optional_id(std::string_view id) {
@@ -839,20 +823,21 @@ struct ParsedStateMetadata {
     std::string head_object_id;
     std::string retention_id;
     std::uint64_t retention_sequence = 0;
-    std::string storage_manifest_hex;
+    std::vector<std::uint8_t> storage_manifest_bytes;
 };
 
 std::expected<ParsedStateMetadata, std::string>
 read_state_metadata_in_txn(sqlite3* database,
                            bool include_storage_manifest = false) {
-    // Keep the manifest row visible to metadata validation while avoiding
-    // reading its payload for tree, path and activity queries.
+    // Keep the manifest row visible to metadata type/length validation while
+    // avoiding loading multi-MB payloads for tree, path and activity queries.
     auto metadata = prepare_stmt(
         database,
         include_storage_manifest
             ? "SELECT key, value FROM metadata ORDER BY key"
             : "SELECT key, CASE "
-              "WHEN key = 'storage_manifest' AND value IS NOT NULL THEN '' "
+              "WHEN key = 'storage_manifest' AND typeof(value) = 'blob' AND "
+              "length(value) > 0 THEN x'00' "
               "ELSE value END FROM metadata ORDER BY key");
     std::string generation;
     std::string commit_id;
@@ -861,34 +846,66 @@ read_state_metadata_in_txn(sqlite3* database,
     std::string head_object_id;
     std::string retention_id;
     std::string retention_sequence;
-    std::string storage_manifest_hex;
-    std::size_t metadata_count = 0;
-    const std::pair<std::string_view, std::string*> fields[]{
-        {"generation", &generation},
-        {"commit_id", &commit_id},
-        {"ciphertext_id", &ciphertext_id},
-        {"history_root", &history_root},
-        {"head_object_id", &head_object_id},
-        {"retention_id", &retention_id},
-        {"retention_sequence", &retention_sequence},
-        {"storage_manifest", &storage_manifest_hex},
+    std::vector<std::uint8_t> storage_manifest_bytes;
+    enum class MetaFieldKind { Text, Hash32Blob, ManifestBlob };
+    struct MetaSlot {
+        std::string_view key;
+        MetaFieldKind kind;
+        std::string* target;
     };
+    const MetaSlot fields[]{
+        {"generation", MetaFieldKind::Text, &generation},
+        {"commit_id", MetaFieldKind::Hash32Blob, &commit_id},
+        {"ciphertext_id", MetaFieldKind::Hash32Blob, &ciphertext_id},
+        {"history_root", MetaFieldKind::Hash32Blob, &history_root},
+        {"head_object_id", MetaFieldKind::Text, &head_object_id},
+        {"retention_id", MetaFieldKind::Hash32Blob, &retention_id},
+        {"retention_sequence", MetaFieldKind::Text, &retention_sequence},
+        {"storage_manifest", MetaFieldKind::ManifestBlob, nullptr},
+    };
+    std::array<bool, std::size(fields)> seen{};
+    std::size_t metadata_count = 0;
     while (step_stmt(metadata)) {
-        if (sqlite::is_null(metadata, 0) || sqlite::is_null(metadata, 1)) {
-            return std::unexpected("state.db contains NULL metadata");
+        const auto key = sqlite::strict_text(metadata, 0);
+        if (!key || sqlite::is_null(metadata, 1)) {
+            return std::unexpected("state.db contains NULL or invalid metadata");
         }
-        const auto key = sqlite::text(metadata, 0);
         ++metadata_count;
-        const auto it = std::ranges::find(
-            fields, key, &std::pair<std::string_view, std::string*>::first);
+        const auto it = std::ranges::find(fields, *key, &MetaSlot::key);
         if (it == std::end(fields)) {
             return std::unexpected("state.db contains unknown metadata");
         }
-        if (!it->second->empty()) {
+        const auto index =
+            static_cast<std::size_t>(std::distance(std::begin(fields), it));
+        if (seen[index]) {
             return std::unexpected("state.db contains duplicate metadata: " +
-                                   std::string{key});
+                                   *key);
         }
-        *it->second = sqlite::text(metadata, 1);
+        seen[index] = true;
+        if (it->kind == MetaFieldKind::Text) {
+            auto text = sqlite::strict_text(metadata, 1);
+            if (!text) {
+                return std::unexpected("state.db metadata must be text: " +
+                                       *key);
+            }
+            *it->target = std::move(*text);
+        } else if (it->kind == MetaFieldKind::Hash32Blob) {
+            const auto hash = read_fixed_hash(metadata, 1);
+            if (!hash) {
+                return std::unexpected("state.db metadata must be 32-byte "
+                                       "BLOB: " +
+                                       *key);
+            }
+            *it->target = hash_hex(*hash);
+        } else {
+            const auto blob = sqlite::blob_span(metadata, 1);
+            if (!blob || blob->empty()) {
+                return std::unexpected("state.db storage_manifest is invalid");
+            }
+            if (include_storage_manifest) {
+                storage_manifest_bytes.assign(blob->begin(), blob->end());
+            }
+        }
     }
     if (metadata_count == 0) {
         auto nodes = prepare_stmt(database, "SELECT 1 FROM nodes LIMIT 1");
@@ -939,7 +956,7 @@ read_state_metadata_in_txn(sqlite3* database,
         .head_object_id = std::move(head_object_id),
         .retention_id = std::move(retention_id),
         .retention_sequence = parsed_retention_sequence,
-        .storage_manifest_hex = std::move(storage_manifest_hex),
+        .storage_manifest_bytes = std::move(storage_manifest_bytes),
     };
 }
 
@@ -980,30 +997,27 @@ with_readonly_snapshot_txn(const std::filesystem::path& database_path,
 
 std::expected<LocalMappedEntry, std::string>
 decode_mapped_entry_row(sqlite::Statement& query) {
-    if (sqlite::is_null(query, 0) || sqlite::is_null(query, 1) ||
-        sqlite::is_null(query, 2) || sqlite::is_null(query, 3) ||
-        sqlite::is_null(query, 4)) {
-        return std::unexpected("node row contains NULL");
-    }
-    const auto path = sqlite::text(query, 0);
-    if (!valid_logical_path(path)) {
+    auto path = sqlite::strict_text(query, 0);
+    if (!path || !valid_logical_path(*path)) {
         return std::unexpected("invalid node path");
     }
-    const auto hash_str = sqlite::text(query, 1);
-    if (!hash_from_hex(hash_str)) {
+    const auto hash = read_fixed_hash(query, 1);
+    if (!hash) {
         return std::unexpected("invalid node hash");
     }
-    const auto size = sqlite::integer(query, 2);
-    const auto is_directory = sqlite::integer(query, 4);
-    if (size < 0 || is_directory < 0 || is_directory > 1) {
+    const auto size = sqlite::strict_integer(query, 2);
+    const auto mtime = sqlite::strict_integer(query, 3);
+    const auto is_directory = sqlite::strict_integer(query, 4);
+    if (!size || *size < 0 || !mtime || !is_directory || *is_directory < 0 ||
+        *is_directory > 1) {
         return std::unexpected("invalid node fields");
     }
     return LocalMappedEntry{
-        .path = path,
-        .is_directory = is_directory == 1,
-        .size = static_cast<std::uint64_t>(size),
-        .mtime = sqlite::integer(query, 3),
-        .hash_hex = hash_str,
+        .path = std::move(*path),
+        .is_directory = *is_directory == 1,
+        .size = static_cast<std::uint64_t>(*size),
+        .mtime = *mtime,
+        .hash_hex = hash_hex(*hash),
     };
 }
 
@@ -1034,14 +1048,9 @@ load_state(const std::filesystem::path& database_path) {
                 return std::unexpected("state.db state is invalid");
             }
             history::StorageManifest manifest;
-            if (!meta->storage_manifest_hex.empty()) {
-                auto decoded = decode_lowercase_hex(meta->storage_manifest_hex);
-                if (!decoded) {
-                    return std::unexpected(
-                        "state.db storage_manifest is invalid");
-                }
-                auto parsed =
-                    history::deserialize_storage_manifest(*decoded, *tree);
+            if (!meta->storage_manifest_bytes.empty()) {
+                auto parsed = history::deserialize_storage_manifest(
+                    meta->storage_manifest_bytes, *tree);
                 if (!parsed || history::is_storage_manifest_empty(*parsed)) {
                     return std::unexpected(
                         "state.db storage_manifest is invalid");
@@ -1106,15 +1115,22 @@ bool save_state_impl(const std::filesystem::path& database_path,
                               state.retention_sequence)) {
         return false;
     }
-    std::string encoded_manifest_hex;
+    std::vector<std::uint8_t> encoded_manifest;
     if (!history::is_storage_manifest_empty(state.storage_manifest)) {
-        auto encoded_manifest =
+        auto serialized =
             history::serialize_storage_manifest(state.storage_manifest);
-        if (!encoded_manifest) {
+        if (!serialized || serialized->empty()) {
             return false;
         }
-        encoded_manifest_hex = encode_lowercase_hex(*encoded_manifest);
+        encoded_manifest = std::move(*serialized);
     }
+    const auto parse_id = [](std::string_view hex) -> Hash {
+        auto parsed = hash_from_hex(hex);
+        if (!parsed) {
+            throw std::runtime_error(parsed.error());
+        }
+        return *parsed;
+    };
     try {
         auto opened = detail::open_state_database_readwrite(database_path);
         if (!opened) {
@@ -1139,24 +1155,27 @@ bool save_state_impl(const std::filesystem::path& database_path,
             opened->get(),
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)");
         exec_stmt(upsert_meta, "generation", std::to_string(state.height));
-        exec_stmt(upsert_meta, "commit_id", state.commit_id);
+        exec_stmt(upsert_meta, "commit_id", parse_id(state.commit_id));
         if (!state.ciphertext_id.empty()) {
-            exec_stmt(upsert_meta, "ciphertext_id", state.ciphertext_id);
+            exec_stmt(
+                upsert_meta, "ciphertext_id", parse_id(state.ciphertext_id));
         }
         if (!state.history_root.empty()) {
-            exec_stmt(upsert_meta, "history_root", state.history_root);
+            exec_stmt(
+                upsert_meta, "history_root", parse_id(state.history_root));
         }
         if (!state.head_object_id.empty()) {
             exec_stmt(upsert_meta, "head_object_id", state.head_object_id);
         }
         if (!state.retention_id.empty()) {
-            exec_stmt(upsert_meta, "retention_id", state.retention_id);
+            exec_stmt(
+                upsert_meta, "retention_id", parse_id(state.retention_id));
             exec_stmt(upsert_meta,
                       "retention_sequence",
                       std::to_string(state.retention_sequence));
         }
-        if (!encoded_manifest_hex.empty()) {
-            exec_stmt(upsert_meta, "storage_manifest", encoded_manifest_hex);
+        if (!encoded_manifest.empty()) {
+            exec_stmt(upsert_meta, "storage_manifest", encoded_manifest);
         }
         if (accepted_meta != nullptr) {
             write_accepted_commit_meta_in_txn(opened->get(), *accepted_meta);

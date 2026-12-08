@@ -3,11 +3,14 @@
 
 #include "platform/path.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
@@ -156,6 +159,101 @@ inline std::expected<void, std::string> bind_null(Statement& statement,
         return std::unexpected(error(sqlite3_db_handle(statement.get())));
     }
     return {};
+}
+
+// Binds binary bytes as a BLOB (non-null sentinel preserves 0-byte BLOB type).
+inline std::expected<void, std::string>
+bind_blob(Statement& statement, int index, std::span<const std::uint8_t> value) {
+    if (value.size() >
+        static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return std::unexpected("sqlite blob binding exceeds integer size");
+    }
+    const void* data = value.empty() ? static_cast<const void*>("")
+                                     : static_cast<const void*>(value.data());
+    if (sqlite3_bind_blob(statement.get(),
+                          index,
+                          data,
+                          static_cast<int>(value.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        return std::unexpected(error(sqlite3_db_handle(statement.get())));
+    }
+    return {};
+}
+
+inline std::expected<void, std::string>
+bind_blob(Statement& statement, int index, std::span<const std::byte> value) {
+    return bind_blob(statement,
+                     index,
+                     std::span<const std::uint8_t>{
+                         reinterpret_cast<const std::uint8_t*>(value.data()),
+                         value.size()});
+}
+
+inline std::expected<void, std::string>
+bind(Statement& statement, int index, std::span<const std::uint8_t> value) {
+    return bind_blob(statement, index, value);
+}
+
+inline std::expected<void, std::string>
+bind(Statement& statement, int index, std::span<const std::byte> value) {
+    return bind_blob(statement, index, value);
+}
+
+// Returns the SQLite storage class (SQLITE_INTEGER, SQLITE_TEXT, SQLITE_BLOB, ...).
+inline int column_type(const Statement& statement, int column) noexcept {
+    return sqlite3_column_type(statement.get(), column);
+}
+
+// Reads a BLOB strictly when the column has SQLITE_BLOB type.
+inline std::optional<std::span<const std::uint8_t>>
+blob_span(const Statement& statement, int column) noexcept {
+    if (sqlite3_column_type(statement.get(), column) != SQLITE_BLOB) {
+        return std::nullopt;
+    }
+    const auto size = sqlite3_column_bytes(statement.get(), column);
+    if (size < 0) {
+        return std::nullopt;
+    }
+    if (size == 0) {
+        return std::span<const std::uint8_t>{};
+    }
+    const auto* value = sqlite3_column_blob(statement.get(), column);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return std::span<const std::uint8_t>{
+        static_cast<const std::uint8_t*>(value),
+        static_cast<std::size_t>(size)};
+}
+
+// Reads TEXT strictly when the column has SQLITE_TEXT type.
+inline std::optional<std::string> strict_text(const Statement& statement,
+                                              int column) {
+    if (sqlite3_column_type(statement.get(), column) != SQLITE_TEXT) {
+        return std::nullopt;
+    }
+    const auto size = sqlite3_column_bytes(statement.get(), column);
+    if (size < 0) {
+        return std::nullopt;
+    }
+    if (size == 0) {
+        return std::string{};
+    }
+    const auto* value = sqlite3_column_text(statement.get(), column);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return std::string{reinterpret_cast<const char*>(value),
+                       static_cast<std::size_t>(size)};
+}
+
+// Reads a 64-bit integer strictly when the column has SQLITE_INTEGER type.
+inline std::optional<std::int64_t> strict_integer(const Statement& statement,
+                                                  int column) noexcept {
+    if (sqlite3_column_type(statement.get(), column) != SQLITE_INTEGER) {
+        return std::nullopt;
+    }
+    return sqlite3_column_int64(statement.get(), column);
 }
 
 // Reads text; converts NULL to an empty string.
