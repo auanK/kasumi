@@ -24,10 +24,17 @@ template <typename T> struct WipeGuard {
                               target->data();
                               target->size();
                           }) {
+                static_assert(
+                    std::is_trivially_copyable_v<
+                        std::remove_cvref_t<decltype((*target)[0])>>,
+                    "WipeGuard container element type must be trivially copyable");
                 if (!target->empty()) {
                     wipe(target->data(), target->size() * sizeof((*target)[0]));
                 }
             } else {
+                static_assert(
+                    std::is_trivially_copyable_v<T>,
+                    "WipeGuard raw memory wipe requires a trivially copyable type");
                 wipe(target, sizeof(T));
             }
         }

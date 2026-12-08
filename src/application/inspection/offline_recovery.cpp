@@ -467,9 +467,14 @@ validate_offline_recovery_destination(std::string_view destination_path,
 
 std::expected<OfflineRecoveryReport, InspectionError>
 recover_offline_vault(OfflineRecoveryInput input) {
-    crypto::secure_memory::WipeGuard creds_guard{input.credentials};
+    struct CredentialsWipeGuard {
+        Credentials& value;
+        ~CredentialsWipeGuard() noexcept {
+            wipe_credentials(value);
+        }
+    } creds_guard{input.credentials};
+
     if (input.request.source_location.empty()) {
-        wipe_credentials(input.credentials);
         return inspection::fail(kRecoveryOp,
                                 InspectionErrorCode::InvalidRequest,
                                 "offline recovery source is required");
@@ -477,7 +482,6 @@ recover_offline_vault(OfflineRecoveryInput input) {
     if (auto valid_loc =
             transport::validate_transport_location(input.request.source_location);
         !valid_loc) {
-        wipe_credentials(input.credentials);
         return inspection::fail(kRecoveryOp,
                                 InspectionErrorCode::InvalidRequest,
                                 valid_loc.error().message);
@@ -490,7 +494,6 @@ recover_offline_vault(OfflineRecoveryInput input) {
     auto destination = inspection::resolve_empty_destination_path(
         input.request.destination_path, overlap_root, kRecoveryOp);
     if (!destination) {
-        wipe_credentials(input.credentials);
         return std::unexpected(destination.error());
     }
 
