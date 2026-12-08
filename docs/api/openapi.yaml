@@ -1162,7 +1162,7 @@ paths:
     get:
       operationId: getRemoteSummary
       tags: [Remote explorer]
-      summary: Read vault history, activity and space usage
+      summary: Read vault history and space usage
       responses:
         '200':
           description: Success.
@@ -2559,7 +2559,7 @@ components:
       type: string
       enum: [scanning, staging, uploading, downloading, verifying, installing, reobserving, listing, authenticating,
         auditing, removing, comparing_snapshots, checking_remote_content, preparing_plan, preparing_remote, checking_controls,
-        establishing_barrier, probing_consistency, analyzing_reachability, loading_activities, releasing_barrier]
+        establishing_barrier, probing_consistency, analyzing_reachability, releasing_barrier]
     ActivityProgress:
       type: object
       properties:
@@ -2998,7 +2998,6 @@ components:
         candidate_content_objects: {type: integer, format: int64, minimum: 0}
         candidate_commit_variants: {type: integer, format: int64, minimum: 0}
         candidate_expired_commits: {type: integer, format: int64, minimum: 0}
-        candidate_activities: {type: integer, format: int64, minimum: 0}
         deferred_recent_objects: {type: integer, format: int64, minimum: 0}
         candidate_bytes: {type: integer, format: int64, minimum: 0}
         removed_objects: {type: integer, format: int64, minimum: 0}
@@ -3011,7 +3010,7 @@ components:
         planned_pruned_commits: {type: integer, format: int64, minimum: 0}
         warning: {type: string}
       required: [candidate_objects, analysis_only, dry_run, candidate_content_objects, candidate_commit_variants,
-        candidate_expired_commits, candidate_activities, deferred_recent_objects, candidate_bytes, removed_objects,
+        candidate_expired_commits, deferred_recent_objects, candidate_bytes, removed_objects,
         removed_bytes, min_age_hours, retention_advanced, retention_advancement_planned, planned_pruned_commits]
     GarbageCollectProgress:
       type: object
@@ -3033,7 +3032,7 @@ components:
     GarbageCollectSubStage:
       type: string
       enum: [none, checking_controls, establishing_barrier, probing_consistency, listing_remote, authenticating_history,
-        analyzing_reachability, loading_activities, removing_objects, releasing_barrier]
+        analyzing_reachability, removing_objects, releasing_barrier]
     IgnoreCheckItem:
       type: object
       properties:
@@ -3419,30 +3418,7 @@ components:
         recent_executions:
           type: array
           items: {$ref: '#/components/schemas/ProfileExecutionSummary'}
-        cached_remote_activities:
-          type: array
-          items: {$ref: '#/components/schemas/ProfileCachedRemoteActivity'}
-      required: [database_present, accepted_commit, last_attempt, last_complete_sync, recent_executions, cached_remote_activities]
-    ProfileCachedRemoteActivity:
-      type: object
-      properties:
-        event_id: {type: string}
-        operation: {type: integer, format: int64, minimum: 0}
-        outcome: {type: integer, format: int64, minimum: 0}
-        machine_id_hex: {type: string}
-        machine_name: {type: string}
-        started_at: {type: integer, format: int64}
-        finished_at: {type: integer, format: int64}
-        duration_ms: {type: integer, format: int64, minimum: 0}
-        metric_primary: {type: integer, format: int64, minimum: 0}
-        metric_secondary: {type: integer, format: int64, minimum: 0}
-        metric_bytes: {type: integer, format: int64, minimum: 0}
-        flags: {type: integer, format: int64, minimum: 0}
-        stage: {type: string}
-        detail: {type: string}
-        cached_at: {type: integer, format: int64}
-      required: [event_id, operation, outcome, machine_id_hex, machine_name, started_at, finished_at, duration_ms,
-        metric_primary, metric_secondary, metric_bytes, flags, stage, detail, cached_at]
+      required: [database_present, accepted_commit, last_attempt, last_complete_sync, recent_executions]
     ProfileCommitAuthorship:
       type: object
       properties:
@@ -3557,9 +3533,8 @@ components:
         summary_c: {type: integer, format: int64, minimum: 0}
         summary_bytes: {type: integer, format: int64, minimum: 0}
         flags: {type: integer, format: int64, minimum: 0}
-        remote_publish_state: {$ref: '#/components/schemas/ProfileRemotePublishState'}
       required: [execution_id, operation, machine_id_hex, machine_name, started_at, finished_at, duration_ms, status,
-        recovered, stage, detail, commit_id, summary_a, summary_b, summary_c, summary_bytes, flags, remote_publish_state]
+        recovered, stage, detail, commit_id, summary_a, summary_b, summary_c, summary_bytes, flags]
     ProfileLocalProblem:
       type: string
       enum: [none, invalid_name, paths, directory, key, database, lock, sidecar, journal, workspace, snapshot, cleanup,
@@ -3605,9 +3580,6 @@ components:
         allow_empty_local: {type: boolean, default: false}
         verify: {type: boolean, default: false}
       additionalProperties: false
-    ProfileRemotePublishState:
-      type: string
-      enum: [not_applicable, published, pending]
     Profiles:
       type: object
       properties:
@@ -3624,31 +3596,6 @@ components:
           items: {type: string}
         detail: {type: string}
       required: [available, remotes, detail]
-    RemoteActivityInfo:
-      type: object
-      properties:
-        event_id: {type: string}
-        operation: {$ref: '#/components/schemas/RemoteActivityOperation'}
-        outcome: {$ref: '#/components/schemas/RemoteActivityOutcome'}
-        machine_id_hex: {type: string}
-        machine_name: {type: string}
-        started_at: {type: integer, format: int64}
-        finished_at: {type: integer, format: int64}
-        duration_ms: {type: integer, format: int64, minimum: 0}
-        metric_primary: {type: integer, format: int64, minimum: 0}
-        metric_secondary: {type: integer, format: int64, minimum: 0}
-        metric_bytes: {type: integer, format: int64, minimum: 0}
-        flags: {type: integer, format: int64, minimum: 0}
-        stage: {type: string}
-        detail: {type: string}
-      required: [event_id, operation, outcome, machine_id_hex, machine_name, started_at, finished_at, duration_ms,
-        metric_primary, metric_secondary, metric_bytes, flags, stage, detail]
-    RemoteActivityOperation:
-      type: string
-      enum: [fsck, garbage_collect, remove_writer, remove_barrier]
-    RemoteActivityOutcome:
-      type: string
-      enum: [succeeded, issues_found, blocked, cancelled, failed, uncertain]
     RemoteBarrierInfo:
       type: object
       properties:
@@ -3909,7 +3856,7 @@ components:
       required: [path, observed_height, present_in_current_tree, entries]
     RemoteObjectCategory:
       type: string
-      enum: [content, commit_variant, head_marker, writer, barrier, protocol, activity, unknown]
+      enum: [content, commit_variant, head_marker, writer, barrier, protocol, unknown]
     RemoteObjectInfo:
       type: object
       properties:
@@ -4004,16 +3951,12 @@ components:
         missing_content_count: {type: integer, format: int64, minimum: 0}
         orphan_content_count: {type: integer, format: int64, minimum: 0}
         active_writer_count: {type: integer, format: int64, minimum: 0}
-        recent_activities:
-          type: array
-          items: {$ref: '#/components/schemas/RemoteActivityInfo'}
-        invalid_activity_count: {type: integer, format: int64, minimum: 0}
         space_usage:
           anyOf:
           - {$ref: '#/components/schemas/RemoteSpaceUsage'}
           - {type: 'null'}
       required: [history_present, observed_height, reachable_commit_count, logical_head_count, has_conflicts, missing_content_count,
-        orphan_content_count, active_writer_count, recent_activities, invalid_activity_count, space_usage]
+        orphan_content_count, active_writer_count, space_usage]
     RemoteTextDiff:
       type: object
       properties:

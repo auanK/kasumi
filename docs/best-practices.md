@@ -68,8 +68,8 @@ state or transaction evidence merely to make a failing synchronization proceed.
 
 `kasumi gc <profile>` reclaims storage by directly deleting eligible orphan
 Content (loose `KLOS` v2 objects, `KPAK` v2 Micro-Packs with no reachable members, `KANC` v2 FastCDC Anchors, and
-unreferenced FastCDC chunks), redundant CommitVariants, expired unreachable
-Commits behind consensus retention anchors, and pruned `KACT` activity records while preserving
+unreferenced FastCDC chunks), redundant CommitVariants, and expired unreachable
+Commits behind consensus retention anchors while preserving
 required history and active HEADs. Deletions are permanent; keep independent backups.
 
 * **Scheduled vs. Manual Maintenance**: Routine unattended `kasumi gc <profile>`
@@ -134,13 +134,13 @@ Kasumi provides distinct tools for auditing vault integrity and remote storage h
 
 | Tool | Audits Referenced Payloads | Audits Orphan Payloads | Runs Transaction Recovery | Modifies Remote Vault |
 |---|---|---|---|---|
-| `kasumi fsck` | Yes (full download & verify) | No | Yes | Publishes best-effort `KACT` v1 operational record (`FilePurpose::Activity`); preceding recovery may publish Sync changes |
+| `kasumi fsck` | Yes (full download & verify) | No | Yes | No (preceding recovery may publish Sync changes) |
 | `kasumi remote health` | No payload audit | No | No | No |
 | `kasumi remote contents <profile> --audit` | Yes (full download & verify) | Yes | No | No |
 | `kasumi repack` | No payload audit; verifies local sources before staging | No | Yes (`--dry-run` inspects read-only) | `--dry-run`: No. Real run: uploads consolidated packs and publishes Commit/HEAD; zero deletions |
-| `kasumi gc` | No Fsck-style payload audit | No | Yes (`--dry-run` inspects read-only) | `--dry-run`: No. Real run: authorized direct deletions, control cleanup, and `KACT` v1 activity publication; preceding recovery may publish |
+| `kasumi gc` | No Fsck-style payload audit | No | Yes (`--dry-run` inspects read-only) | `--dry-run`: No. Real run: authorized direct deletions and control cleanup; preceding recovery may publish |
 
-Fsck and GC run pending Sync transaction recovery first. Recovery may change local files or complete remote publication; Fsck's audit does not publish or delete file contents or commits, though maintenance operations (`fsck`, `gc`, `gc remove-writer`, and `gc remove-barrier`) publish best-effort encrypted `KACT` v1 activity records inspectable from any client via `kasumi remote summary [--full]`.
+Fsck and GC run pending Sync transaction recovery first. Recovery may change local files or complete remote publication; Fsck's audit does not publish or delete remote objects, and execution history (`local_executions`) is recorded locally on the current device in `db.sqlite`.
 
 Run `kasumi fsck` when you need a full integrity audit of referenced content. It downloads and verifies every payload in the effective remote tree.
 

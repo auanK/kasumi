@@ -57,23 +57,20 @@ the top-level libraries, their CMake targets, and the child subsystems inside
 
 The executor dispatches the prepared request and consumes an internal
 `ExecutionResult`. For tracked operations, the case-specific code supplies the
-status, metrics, accepted Commit ID when available, and any remote activity to
-publish. The executor writes the local execution record and handles best-effort
-publication and cache updates. Sync can signal the start of mutation so the
-executor can record an in-progress run. A post-Sync inventory audit failure keeps
-the Sync metrics and accepted Commit ID in the failed attempt. Preview, Status,
-and supported dry runs skip execution tracking. Profile activity reports an
-`InProgress` row as `Interrupted` when the profile lock is no longer held.
+status, metrics, and accepted Commit ID when available. The executor writes the
+local execution record in `db.sqlite`. Sync can signal the start of mutation so
+the executor can record an in-progress run. A post-Sync inventory audit failure
+keeps the Sync metrics and accepted Commit ID in the failed attempt. Preview,
+Status, and supported dry runs skip execution tracking. Profile activity reports
+an `InProgress` row as `Interrupted` when the profile lock is no longer held.
 [Executor](../../src/application/execute.cpp) ·
 [Execution result](../../src/application/use_cases/execution_result.hpp)
 
-Fsck, GC, manual writer removal, and manual barrier removal return instructions
-for publishing encrypted `KACT` v1 activity when applicable. If publication
-fails, the local record keeps `remote_publish_state = Pending` and the response
-can carry a warning. Successful GC can supply the retained remote records used
-to refresh the local cache.
+Fsck, GC, manual writer removal, and manual barrier removal record only local
+device execution status, stage, detail, and metrics in `db.sqlite` without
+publishing remote activity objects.
 [Maintenance cases](../../src/application/use_cases/maintenance.cpp) ·
-[GC activity retention](garbage-collection.md)
+[GC retention](garbage-collection.md)
 
 ## Daemon scheduling and publication
 
@@ -85,9 +82,8 @@ The private profile directory contains distinct credential, accepted-state, cach
 
 Routine file-hash cache updates are part of Sync. Sync, Repack, and Resolve
 Missing persist accepted state and `accepted_commit_meta` through their own
-acceptance paths. The executor's `local_executions` records describe attempts,
-and `remote_activity_cache` holds an offline copy of remote maintenance records.
-[Local Persistent State](local-state.md)
+acceptance paths, and the executor's `local_executions` records track runs
+performed on the current device. [Local Persistent State](local-state.md)
 
 [Preview and Status](planning-and-status.md) report a plan without execution or
 recovery. [Fsck](fsck.md) and [Garbage Collection](garbage-collection.md) first run
@@ -97,9 +93,8 @@ clean synchronized workspace. Its dry run inspects the journal read-only. A
 real run performs preceding recovery, refuses resumable uploads, and updates
 SQLite `StoredState` and cache deltas when it publishes consolidated packs,
 leaving synchronized files intact. [Remote Inspection](remote-inspection.md)
-reads authenticated remote state without modifying accepted history,
-`remote_activity_cache`, or the local workspace. `remote get` writes the chosen
-destination.
+reads authenticated remote state without modifying accepted history or the local
+workspace. `remote get` writes the chosen destination.
 
 `resolve-missing` also runs recovery, then uses the synchronization coordinator
 to publish validated logical deletions and accept their state. It is an explicit

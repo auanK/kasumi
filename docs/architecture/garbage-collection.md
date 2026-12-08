@@ -11,7 +11,7 @@ The collector preserves this order:
 1. `application::execute` resolves the profile/key, validates retention and `--min-age` (`0..8760` hours), takes the **local** profile lock, and opens the transport. Pending [Sync transaction recovery](transactions-and-recovery.md) runs before live GC (dry-run inspects the journal read-only).
 2. **Pre-barrier read-only busy check (`CheckingControls`)**: Before acquiring or mutating any remote barrier, GC performs a read-only check of writer markers and barrier entries (`<barriers-ns>/<token>`) using a single `control_read_batch` when supported, or sequential fallback. If active/abandoned writers or an existing barrier are present, GC bails out read-only with zero barrier writes (`remote_busy = true` when no uncertain mutation occurred).
 3. **Unique multi-barrier with settle delay (`EstablishingBarrier`)**: GC publishes a unique token-owned barrier under `<barriers-ns>/<32-hex-token>` (carrying diagnostic `started_at`, `pid`, and `machine` metadata — never auto-expired by time), waits a cooperative settle window (`2000 ms` in CLI runs; `0 ms` default in library/unit calls), and verifies exclusivity (only our barrier token present under `<barriers-ns>/`, zero active writers, and our payload SHA-256/bytes intact). If contention appears during the settle window, GC deletes **only its own** `<barriers-ns>/<token>` and aborts read-only without disturbing peer barriers or writers. Cooperative Sync writers register a visible writer marker and check `<barriers-ns>/`, denying admission while any barrier is present.
-4. GC performs **Observation #1** using `transport::list_metadata` (`ListingRemote`, falling back to `list` when `Unsupported`), K2 HEAD/Commit/Retention reachability with batched HEAD/Commit prefetch (`AuthenticatingHistory`), content reachability (`AnalyzingReachability`), and `KACT` activity loading (`LoadingActivities`) with zero orphan payload downloads. Malformed history, unknown objects, missing required content, invalid control state, incompatible `KRET` retention chains, or transport errors stop collection before retention advancement or candidate deletion.
+4. GC performs **Observation #1** using `transport::list_metadata` (`ListingRemote`, falling back to `list` when `Unsupported`), K2 HEAD/Commit/Retention reachability with batched HEAD/Commit prefetch (`AuthenticatingHistory`), and content reachability (`AnalyzingReachability`) with zero orphan payload downloads. Malformed history, unknown objects, missing required content, invalid control state, incompatible `KRET` retention chains, or transport errors stop collection before retention advancement or candidate deletion.
 5. **Retention advancement planning (`plan_pruning`)**: Using the consensus `VerifiedRetention` observed across valid remote K2 HEADs, GC evaluates whether reachable commits satisfy **both** `min_history_depth` (shortest depth from all logical heads and valid HEADs) and `min_history_age_hours` (measured from child superseding timestamp `superseded_at` against `min(local_now, barrier_remote_now)` in live GC, or `min(local_now, newest_reachable_head_created_at)` when `--min-age 0` runs without backend `list_metadata`), while protecting unmerged branch merge bases (`merge_closure`), marked commits, and the collector's locally accepted commit. Under `--dry-run`, if retention advancement to `sequence + 1` is planned, GC simulates reachability at the advanced frontier strictly in memory (`simulate_reachability_at_retention`) so the preview reports `retention_advancement_planned = true`, `target_retention_sequence`, `target_retention_id`, `planned_pruned_commits`, and projected reclaimable candidates without publishing any HEAD or barrier or deleting objects.
 6. **HEAD-embedded retention publication, confirmation, and mandatory Observation #2 (live GC)**: When live GC plans retention `N+1`, it first establishes online provider visibility (`ProbingConsistency`, returning `analysis_only` if unconfirmed), revalidates full barrier exclusivity, re-lists `heads/` to fail closed (`ConcurrentChange`) if another collector or writer published during analysis, seals and publishes the updated K2 HEAD object carrying `KRET` `sequence = N+1` (`publish_head_scoped`), verifies the new HEAD by readback/authentication (`verify_head`), prunes superseded obsolete HEADs for the anchored commit if replaced, advances the collector's local `db.sqlite` retention checkpoint (`retention_id`, `retention_sequence`), revalidates the barrier, and executes a **mandatory Observation #2** under confirmed retention `N+1`. Physical deletions are never planned from an unconfirmed or simulated frontier.
 7. GC builds and validates the global deletion plan from the latest confirmed observation and filters candidates against the remote-clock fail-closed physical grace period (`min_orphan_age`, defaulting to `runtime_data.min_history_age_hours` = 6h, which is separate from `KRET` version retention age). During live mutating GC with positive grace, `effective_now` is clamped to `min(local_now, remote_now)` from the freshly published barrier's `ModTime` (failing closed and deferring all candidates if the barrier timestamp is unavailable or non-positive), so a fast local clock cannot prune recent objects early. When `!candidates.empty()` and consistency was not already probed for retention publication, GC probes online visibility (`ProbingConsistency`) and immediately before Apply revalidates full barrier exclusivity (`verify_barrier_exclusivity`). When `candidates.empty()`, GC releases its barrier immediately (`Finalizing`) while preserving any newly confirmed retention advancement (`retention_advanced = true`).
@@ -29,9 +29,8 @@ The plan is an in-memory candidate list (with byte sizes resolved from metadata 
 | Orphan Content | Physically present Content/Pack not referenced by protected reachable history, passing the grace-period check, eligible for deletion without downloading or auditing its payload |
 | Redundant CommitVariant | Valid ciphertext of a reachable Commit that is not a required variant, passing the remote `ModTime` grace check |
 | Expired Unreachable CommitVariant | Valid ciphertext of a valid unreachable Commit (e.g., superseded strictly behind consensus retention `anchors` or aged orphan commit) not in `PROTECTED_SET`, passing **both** `Commit.created_at` and remote `ModTime` grace checks |
-| Expired `KACT` Activity | Valid remote activity records outside retention (`min_history_depth` and effective age window), not the newest `Succeeded` record for their `(machine_id, operation)` pair, and passing the remote `ModTime` grace check |
 
-GC loads and authenticates all objects under `<activity-ns>/` before deletion; any unreadable, corrupt, or structurally invalid activity identifier/payload causes GC to fail closed before deleting any candidate. After completion, GC (as well as `gc remove-writer` and `gc remove-barrier`) publishes a best-effort `KACT` activity record, and on successful GC refreshes the local `remote_activity_cache` in `db.sqlite` with retained records.
+Maintenance commands record execution telemetry locally in `db.sqlite` (`local_executions`) without writing remote activity objects.
 
 The observation authenticates history and classifies deletion eligibility based strictly on reachability:
 
@@ -61,7 +60,6 @@ The protected set includes:
   - loose Content IDs (`FilePurpose::LooseFile`) referenced by any reachable Commit Snapshot;
   - `KPAK` v2 Pack IDs (`FilePurpose::Pack`) in `StorageManifest.packed_blobs` for which **at least one** packed member `logical_hash` remains referenced by a reachable Commit (a Pack ID becomes an eligible orphan only when zero members of that pack are referenced by any reachable Commit);
   - `KANC` v2 Anchor IDs (`FilePurpose::Anchor`) and non-anchor FastCDC chunk Content IDs (`FilePurpose::Chunk`) in `StorageManifest.chunked_files` referenced by any reachable chunked file (unreferenced old chunks from modified large files become eligible orphans while shared unchanged chunks and anchors remain protected);
-- protected `KACT` operational activity records (newest `Succeeded` per `(machine_id, operation)` plus records retained under `min_history_depth` / `min_history_age_hours`);
 - all protocol/control objects (`heads/`, `gc/` barriers/writers/probes) by construction.
 
 The content reachability limit applies to one million distinct physical IDs. GC stores the type and expected size for each reachable ID, checks each occurrence for conflicting metadata, and discards per-commit reference details as it walks the authenticated history.
@@ -193,14 +191,14 @@ Transport and protocol errors fail the operation.
 By contrast, `kasumi gc <profile> --dry-run` is an explicit read-only preview:
 it inspects the local transaction journal read-only (refusing active or invalid
 journals without running recovery), verifies that no maintenance barrier or active
-writer markers exist, runs the authenticated history/content/activity observation,
+writer markers exist, runs the authenticated history and content observation,
 simulates any eligible retention advancement strictly in memory
 (`simulate_reachability_at_retention`, reporting `retention_advancement_planned`,
 `target_retention_sequence`, `target_retention_id`, and `planned_pruned_commits`),
 and runs global candidate validation—reporting candidate totals broken down into
-content objects, redundant commit variants, expired commits, and expired `KACT`
-activities—while publishing no HEAD or remote barrier, deleting zero objects, and
-publishing no `KACT` activity record. Vaults approaching the `4,096`-commit DAG
+content objects, redundant commit variants, and expired commits—while publishing
+no HEAD or remote barrier and deleting zero objects. Vaults approaching the
+`4,096`-commit DAG
 load budget can advance retention inside K2 HEADs and reclaim history during
 `kasumi gc`; vaults already exceeding `4,096` reachable commits stop with
 `LimitExceeded`.
@@ -330,7 +328,7 @@ GC emits high-level stage events (`Preparing`, `Analyzing`, `Applying`,
 `Finalizing`) paired with granular `GarbageCollectSubStage` progress:
 `CheckingControls`, `EstablishingBarrier`, `ListingRemote`,
 `AuthenticatingHistory` (`commits_processed / commits_total`),
-`AnalyzingReachability`, `LoadingActivities`, `ProbingConsistency`,
+`AnalyzingReachability`, `ProbingConsistency`,
 `RemovingObjects` (confirmed removals, `removed_bytes`, and `candidate_bytes`),
 and `ReleasingBarrier`. Interactive CLI output renders live sub-stage status,
 rates, byte totals, ETA, and elapsed time; plain logs emit spaced 10%
