@@ -248,6 +248,44 @@ application::Credentials from_environment() {
     return application::NoCredentials{};
 }
 
+application::Credentials read_vault_credentials(bool prompt_master_key) {
+    auto env_creds = from_environment();
+    if (!std::holds_alternative<application::NoCredentials>(env_creds)) {
+        return env_creds;
+    }
+    if (prompt_master_key) {
+        auto key_hex = read_secret(
+            "KASUMI_MASTER_KEY",
+            std::string{i18n::tr(i18n::Key::PromptMasterKey)});
+        if (platform::cancellation::requested()) {
+            wipe(key_hex);
+            return application::NoCredentials{};
+        }
+        application::Credentials creds{
+            application::MasterKeyHex{std::move(key_hex)}};
+        wipe(key_hex);
+        return creds;
+    }
+    auto password = read_secret(
+        "KASUMI_PASSWORD", std::string{i18n::tr(i18n::Key::PromptPassword)});
+    if (platform::cancellation::requested()) {
+        wipe(password);
+        return application::NoCredentials{};
+    }
+    auto salt = read_secret("KASUMI_PASSWORD2",
+                            std::string{i18n::tr(i18n::Key::PromptSalt)});
+    if (platform::cancellation::requested()) {
+        wipe(password);
+        wipe(salt);
+        return application::NoCredentials{};
+    }
+    application::Credentials creds{
+        application::PasswordPair{std::move(password), std::move(salt)}};
+    wipe(password);
+    wipe(salt);
+    return creds;
+}
+
 application::Credentials
 for_profile(const application::ExecutionEnvironment& environment,
             std::string_view profile_name) {

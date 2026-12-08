@@ -334,7 +334,7 @@ constexpr std::
              {"tree", application::InspectionOperation::RemoteTree},
              {"commits", application::InspectionOperation::RemoteCommits},
              {"summary", application::InspectionOperation::RemoteSummary},
-             {"epochs", application::InspectionOperation::RemoteEpochs},
+             {"retention", application::InspectionOperation::RemoteRetention},
              {"contents", application::InspectionOperation::RemoteContents},
              {"markers", application::InspectionOperation::RemoteMarkers},
              {"objects", application::InspectionOperation::RemoteObjects},
@@ -1691,12 +1691,6 @@ std::expected<Invocation, ParseError> parse(int argc, char* argv[]) {
                 }
                 return std::nullopt;
             }
-            if (inspection == "epoch" && rargc == 5 && operand(rargv[4])) {
-                return application::InspectionRequest{
-                    .operation = application::InspectionOperation::RemoteEpoch,
-                    .profile_name = rargv[3],
-                    .epoch_selector = std::string{rargv[4]}};
-            }
             if (inspection == "contents" && rargc == 5 &&
                 std::string_view{rargv[4]} == "--audit") {
                 return application::InspectionRequest{
@@ -1727,6 +1721,75 @@ std::expected<Invocation, ParseError> parse(int argc, char* argv[]) {
         parsed_remote->bandwidth_limit = std::move(bandwidth_limit);
         parsed_remote->transfer_concurrency = transfer_concurrency;
         return *parsed_remote;
+    }
+    if (command == "recovery") {
+        RecoveryInvocation rec;
+        bool after_delimiter = false;
+        std::vector<std::string_view> positionals;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg{argv[i]};
+            if (!after_delimiter && arg == "--") {
+                after_delimiter = true;
+                continue;
+            }
+            if (!after_delimiter && arg == "--dry-run") {
+                if (rec.dry_run) {
+                    return std::unexpected(ParseError{});
+                }
+                rec.dry_run = true;
+                continue;
+            }
+            if (!after_delimiter && arg == "--master-key") {
+                if (rec.use_master_key) {
+                    return std::unexpected(ParseError{});
+                }
+                rec.use_master_key = true;
+                continue;
+            }
+            if (!after_delimiter &&
+                (arg == "--rclone-config" ||
+                 arg.starts_with("--rclone-config="))) {
+                if (rec.rclone_config.has_value()) {
+                    return std::unexpected(ParseError{});
+                }
+                const auto val =
+                    read_flag_value(i, argc, argv, "--rclone-config");
+                if (!val || val->value.empty()) {
+                    return std::unexpected(ParseError{});
+                }
+                rec.rclone_config = std::string{val->value};
+                if (val->consumed_next) {
+                    ++i;
+                }
+                continue;
+            }
+            if (!after_delimiter &&
+                (arg == "--bwlimit" || arg.starts_with("--bwlimit="))) {
+                if (rec.bandwidth_limit.has_value()) {
+                    return std::unexpected(ParseError{});
+                }
+                const auto val = read_flag_value(i, argc, argv, "--bwlimit");
+                if (!val || val->value.empty()) {
+                    return std::unexpected(ParseError{});
+                }
+                rec.bandwidth_limit = std::string{val->value};
+                if (val->consumed_next) {
+                    ++i;
+                }
+                continue;
+            }
+            if (after_delimiter ? literal_operand(argv[i]) : operand(argv[i])) {
+                positionals.push_back(arg);
+                continue;
+            }
+            return std::unexpected(ParseError{.detail = unknown_flag_detail(arg)});
+        }
+        if (positionals.size() != 2U) {
+            return std::unexpected(ParseError{});
+        }
+        rec.source_location = std::string{positionals[0]};
+        rec.destination_path = std::string{positionals[1]};
+        return rec;
     }
     return std::unexpected(ParseError{.detail = unknown_flag_detail(command)});
 }

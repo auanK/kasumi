@@ -478,37 +478,34 @@ int present_remote_report(const application::RemoteRestoreReport& report) {
     return 0;
 }
 
-void present_epoch_info(const application::RemoteEpochInfo& epoch) {
-    i18n::println(i18n::Key::FieldSequence, epoch.sequence);
-    i18n::println(i18n::Key::FieldEpochId, single_line_text(epoch.epoch_id));
-    i18n::println(i18n::Key::FieldVaultId, single_line_text(epoch.vault_id));
-    i18n::println(i18n::Key::FieldIssuedAt,
-                  platform::clock::format_local_timestamp(epoch.issued_at));
+int present_remote_report(const application::RemoteRetentionReport& report) {
+    i18n::println(i18n::Key::RemoteRetentionHeader);
+    i18n::println(i18n::Key::FieldHistoryRoot,
+                  single_line_text(dash_or(report.history_root)));
+    i18n::println(i18n::Key::FieldSequence, report.sequence);
+    i18n::println(i18n::Key::FieldRetentionId,
+                  single_line_text(dash_or(report.retention_id)));
     i18n::println(i18n::Key::FieldMinRetention,
-                  epoch.min_history_depth,
-                  epoch.min_history_age_hours);
-    i18n::println(i18n::Key::FieldPreviousEpoch,
-                  single_line_text(dash_or(epoch.previous_epoch_id)));
-    i18n::println(i18n::Key::FieldNextEpoch,
-                  single_line_text(dash_or(epoch.next_epoch_id)));
-    i18n::println(i18n::Key::FieldAnchors, epoch.anchors.size());
-    for (const auto& anchor : epoch.anchors) {
+                  report.min_history_depth,
+                  report.min_history_age_hours);
+    i18n::println(i18n::Key::FieldHeadsCount, report.head_count);
+    i18n::println(i18n::Key::FieldAnchors, report.anchors.size());
+    for (const auto& anchor : report.anchors) {
         std::println("    {}",
                      i18n::format(i18n::Key::FieldAnchorItem,
                                   single_line_text(anchor.commit_id),
                                   anchor.height));
     }
-}
-
-int present_remote_report(const application::RemoteEpochsReport& report) {
-    i18n::println(i18n::Key::RemoteEpochsHeader, report.epochs.size());
-    render_indexed(report.epochs, present_epoch_info);
-    return 0;
-}
-
-int present_remote_report(const application::RemoteEpochReport& report) {
-    i18n::println(i18n::Key::RemoteEpochDetailHeader);
-    present_epoch_info(report.epoch);
+    i18n::println(i18n::Key::FieldRetentionSteps, report.steps.size());
+    for (const auto& step : report.steps) {
+        std::println("{}",
+                     i18n::format(i18n::Key::FieldRetentionStepItem,
+                                  step.sequence,
+                                  single_line_text(step.retention_id),
+                                  step.min_history_depth,
+                                  step.min_history_age_hours,
+                                  single_line_text(step.anchor_commitment)));
+    }
     return 0;
 }
 
@@ -603,11 +600,10 @@ int present_remote_report(const application::RemoteMarkersReport& report) {
 
 std::string_view object_category(application::RemoteObjectCategory category) {
     using C = application::RemoteObjectCategory;
-    static constexpr std::array<std::pair<C, i18n::Key>, 8> kTable{{
+    static constexpr std::array<std::pair<C, i18n::Key>, 7> kTable{{
         {C::Content, i18n::Key::ObjectCategoryContent},
         {C::CommitVariant, i18n::Key::ObjectCategoryCommitVariant},
         {C::HeadMarker, i18n::Key::ObjectCategoryHeadMarker},
-        {C::Epoch, i18n::Key::ObjectCategoryEpoch},
         {C::Writer, i18n::Key::ObjectCategoryWriter},
         {C::Barrier, i18n::Key::ObjectCategoryBarrier},
         {C::Protocol, i18n::Key::ObjectCategoryProtocol},
@@ -636,13 +632,12 @@ int present_remote_report(const application::RemoteObjectsReport& report) {
 
 std::string_view orphan_kind(application::RemoteOrphanKind kind) {
     using K = application::RemoteOrphanKind;
-    static constexpr std::array<std::pair<K, i18n::Key>, 6> kTable{{
+    static constexpr std::array<std::pair<K, i18n::Key>, 5> kTable{{
         {K::Commit, i18n::Key::OrphanKindCommit},
         {K::CommitVariant, i18n::Key::OrphanKindCommitVariant},
         {K::RedundantVariant, i18n::Key::OrphanKindRedundantVariant},
         {K::InvalidVariant, i18n::Key::OrphanKindInvalidVariant},
         {K::Content, i18n::Key::OrphanKindContent},
-        {K::ProtectedEpoch, i18n::Key::OrphanKindProtectedEpoch},
     }};
     return enum_tr(kind, kTable, i18n::Key::OrphanKindUnknown);
 }
@@ -756,8 +751,7 @@ bool inspection_op_matches(
                                     Op::RemoteStat,
                                     Op::RemoteCommit,
                                     Op::RemoteGet,
-                                    Op::RemoteEpochs,
-                                    Op::RemoteEpoch,
+                                    Op::RemoteRetention,
                                     Op::RemoteContents,
                                     Op::RemoteContent,
                                     Op::RemoteMarkers,
@@ -851,6 +845,62 @@ int present(const application::InspectionError& error) {
         }
     }
     return 1;
+}
+
+std::string
+format_compact_summary(const application::OfflineRecoveryReport& report) {
+    const auto files = report.loose_files_recovered +
+                       report.pack_members_recovered +
+                       report.chunked_files_recovered;
+    return std::format("{}{} file(s) ({}), {} issue(s)",
+                       report.dry_run ? "dry-run: " : "",
+                       files,
+                       format_size(report.total_recovered_bytes),
+                       report.issues.size());
+}
+
+int present(const application::OfflineRecoveryReport& report,
+            bool full,
+            bool quiet) {
+    if (quiet) {
+        return 0;
+    }
+    i18n::println(report.dry_run ? i18n::Key::RecoveryDryRunHeader
+                                 : i18n::Key::RecoveryHeader);
+    i18n::println(i18n::Key::RecoverySource,
+                  single_line_text(report.source_location));
+    i18n::println(i18n::Key::RecoveryDestination,
+                  single_line_text(report.destination_path));
+    i18n::println(i18n::Key::RecoveryScanned, report.objects_scanned);
+    i18n::println(i18n::Key::RecoveryLoose, report.loose_files_recovered);
+    i18n::println(i18n::Key::RecoveryPack, report.pack_members_recovered);
+    i18n::println(i18n::Key::RecoveryAnchor, report.chunked_files_recovered);
+    if (report.duplicate_contents_deduplicated > 0 || full) {
+        i18n::println(i18n::Key::RecoveryDeduplicated,
+                      report.duplicate_contents_deduplicated);
+    }
+    i18n::println(i18n::Key::RecoveryBytes,
+                  format_size(report.total_recovered_bytes));
+    if (report.recovered_files.empty()) {
+        i18n::println(i18n::Key::RecoveryNoFiles);
+    } else if (full) {
+        for (const auto& f : report.recovered_files) {
+            std::println("    {} ({})",
+                         single_line_text(f.output_relative_path),
+                         format_size(f.size));
+        }
+    }
+    if (!report.issues.empty()) {
+        i18n::println(i18n::Key::RecoveryIssuesHeader, report.issues.size());
+        for (const auto& issue : report.issues) {
+            std::println("{}",
+                         i18n::format(i18n::Key::RecoveryIssueItem,
+                                      single_line_text(issue.kind),
+                                      single_line_text(issue.object_identifier),
+                                      single_line_text(issue.detail)));
+        }
+    }
+    return 0;
 }
 
 } // namespace kasumi::cli

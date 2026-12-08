@@ -112,6 +112,8 @@ inspection_command_name(application::InspectionOperation op) noexcept {
             return "remote log";
         case Op::RemoteRestore:
             return "remote restore";
+        case Op::RemoteRetention:
+            return "remote retention";
         default:
             return "remote";
     }
@@ -376,7 +378,6 @@ std::string_view inspection_error_code_string(
         case C::RemoteContentNotFound:
         case C::RemoteContentInvalid:
         case C::DestinationFailure:
-        case C::RemoteEpochNotFound:
             return "remote_observation_failed";
     }
     return "runtime_error";
@@ -965,10 +966,12 @@ int present_json_profile_test(
         {"ready", report.ready},
         {"vault_state", vault_state_name(report.vault_state)},
         {"head_count", report.head_count},
-        {"epoch_sequence",
-         report.epoch_sequence ? json(*report.epoch_sequence) : json(nullptr)},
-        {"epoch_id",
-         report.epoch_id.empty() ? json(nullptr) : json(report.epoch_id)},
+        {"history_root",
+         report.history_root.empty() ? json(nullptr) : json(report.history_root)},
+        {"retention_sequence",
+         report.retention_sequence ? json(*report.retention_sequence) : json(nullptr)},
+        {"retention_id",
+         report.retention_id.empty() ? json(nullptr) : json(report.retention_id)},
         {"detail", report.detail},
     };
     if (!report.ready) {
@@ -1219,16 +1222,16 @@ int present_json(std::string_view profile_name,
                     {"removed_objects", payload.removed_objects},
                     {"removed_bytes", payload.removed_bytes},
                     {"min_age_hours", payload.min_age_hours},
-                    {"epoch_advanced", payload.epoch_advanced},
-                    {"epoch_advancement_planned",
-                     payload.epoch_advancement_planned},
-                    {"target_epoch_sequence",
-                     payload.target_epoch_sequence.has_value()
-                         ? json(*payload.target_epoch_sequence)
+                    {"retention_advanced", payload.retention_advanced},
+                    {"retention_advancement_planned",
+                     payload.retention_advancement_planned},
+                    {"target_retention_sequence",
+                     payload.target_retention_sequence.has_value()
+                         ? json(*payload.target_retention_sequence)
                          : json(nullptr)},
-                    {"target_epoch_id",
-                     payload.target_epoch_id.has_value()
-                         ? json(*payload.target_epoch_id)
+                    {"target_retention_id",
+                     payload.target_retention_id.has_value()
+                         ? json(*payload.target_retention_id)
                          : json(nullptr)},
                     {"planned_pruned_commits", payload.planned_pruned_commits},
                 };
@@ -1554,6 +1557,36 @@ int present_json(std::string_view profile_name,
             {"directory_count", restore_report->directory_count},
             {"total_bytes", restore_report->total_bytes},
         };
+    } else if (const auto* retention_report =
+                   std::get_if<application::RemoteRetentionReport>(
+                       &response.payload)) {
+        json anchors = json::array();
+        for (const auto& anchor : retention_report->anchors) {
+            anchors.push_back(json{
+                {"commit_id", anchor.commit_id},
+                {"height", anchor.height},
+            });
+        }
+        json steps = json::array();
+        for (const auto& step : retention_report->steps) {
+            steps.push_back(json{
+                {"sequence", step.sequence},
+                {"retention_id", step.retention_id},
+                {"min_history_depth", step.min_history_depth},
+                {"min_history_age_hours", step.min_history_age_hours},
+                {"anchor_commitment", step.anchor_commitment},
+            });
+        }
+        doc["data"] = json{
+            {"history_root", retention_report->history_root},
+            {"sequence", retention_report->sequence},
+            {"retention_id", retention_report->retention_id},
+            {"min_history_depth", retention_report->min_history_depth},
+            {"min_history_age_hours", retention_report->min_history_age_hours},
+            {"head_count", retention_report->head_count},
+            {"anchors", std::move(anchors)},
+            {"steps", std::move(steps)},
+        };
     } else {
         doc["data"] = json::object();
     }
@@ -1567,6 +1600,77 @@ int present_json(std::string_view profile_name,
                  std::chrono::nanoseconds duration) {
     return emit_json_error(inspection_command_name(error.operation),
                            profile_name,
+                           1,
+                           inspection_error_code_string(error),
+                           error.detail,
+                           duration);
+}
+
+int present_json_offline_recovery(
+    const application::OfflineRecoveryReport& report,
+    std::chrono::nanoseconds duration,
+    bool full) {
+    auto kind_name = [](application::OfflineRecoveryItemKind kind) {
+        using K = application::OfflineRecoveryItemKind;
+        switch (kind) {
+            case K::LooseFile:
+                return "loose_file";
+            case K::PackMember:
+                return "pack_member";
+            case K::ChunkedAnchor:
+                return "chunked_anchor";
+        }
+        return "loose_file";
+    };
+    json files = json::array();
+    if (full || report.recovered_files.size() <= 1000U) {
+        for (const auto& f : report.recovered_files) {
+            files.push_back(json{
+                {"kind", kind_name(f.kind)},
+                {"object_identifier", f.object_identifier},
+                {"aux_filename", f.aux_filename},
+                {"output_relative_path", f.output_relative_path},
+                {"logical_hash", f.logical_hash},
+                {"size", f.size},
+            });
+        }
+    }
+    json issues = json::array();
+    for (const auto& issue : report.issues) {
+        issues.push_back(json{
+            {"object_identifier", issue.object_identifier},
+            {"kind", issue.kind},
+            {"detail", issue.detail},
+            {"missing_chunks", issue.missing_chunks},
+        });
+    }
+    auto doc = make_envelope("recovery", {}, true, 0, duration);
+    doc["data"] = json{
+        {"summary", format_compact_summary(report)},
+        {"dry_run", report.dry_run},
+        {"source_location", report.source_location},
+        {"destination_path", report.destination_path},
+        {"objects_scanned", report.objects_scanned},
+        {"loose_files_recovered", report.loose_files_recovered},
+        {"pack_members_recovered", report.pack_members_recovered},
+        {"chunked_files_recovered", report.chunked_files_recovered},
+        {"skipped_history_objects", report.skipped_history_objects},
+        {"skipped_non_vault_objects", report.skipped_non_vault_objects},
+        {"duplicate_contents_deduplicated",
+         report.duplicate_contents_deduplicated},
+        {"total_recovered_bytes", report.total_recovered_bytes},
+        {"recovered_files", std::move(files)},
+        {"issues", std::move(issues)},
+    };
+    emit_json(doc);
+    return 0;
+}
+
+int present_json_offline_recovery_error(
+    const application::InspectionError& error,
+    std::chrono::nanoseconds duration) {
+    return emit_json_error("recovery",
+                           {},
                            1,
                            inspection_error_code_string(error),
                            error.detail,

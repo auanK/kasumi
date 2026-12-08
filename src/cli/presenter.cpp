@@ -1961,10 +1961,10 @@ int present(const application::Response& response, bool full, bool quiet) {
                     }
                     print_deferred_recent(data.min_age_hours,
                                           data.deferred_recent_objects);
-                    if (data.epoch_advancement_planned &&
-                        data.target_epoch_sequence.has_value()) {
-                        i18n::println(i18n::Key::GcEpochAdvancementPlanned,
-                                      *data.target_epoch_sequence,
+                    if (data.retention_advancement_planned &&
+                        data.target_retention_sequence.has_value()) {
+                        i18n::println(i18n::Key::GcRetentionAdvancementPlanned,
+                                      *data.target_retention_sequence,
                                       data.planned_pruned_commits);
                     }
                     i18n::println(i18n::Key::GcDryRunCompleted);
@@ -2022,10 +2022,10 @@ int present(const application::Response& response, bool full, bool quiet) {
                 }
                 print_deferred_recent(data.min_age_hours,
                                       data.deferred_recent_objects);
-                if (data.epoch_advanced &&
-                    data.target_epoch_sequence.has_value()) {
-                    i18n::println(i18n::Key::GcEpochAdvanced,
-                                  *data.target_epoch_sequence,
+                if (data.retention_advanced &&
+                    data.target_retention_sequence.has_value()) {
+                    i18n::println(i18n::Key::GcRetentionAdvanced,
+                                  *data.target_retention_sequence,
                                   data.planned_pruned_commits);
                 }
                 return 0;
@@ -2149,7 +2149,7 @@ std::string sanitize_error_detail(std::string_view detail) {
     constexpr std::array<TokenReplacement, 4> tokens = {{
         {"CommitUploaded", "commit publicado", "published commit"},
         {"HeadVerified", "head verificada", "verified head"},
-        {"EpochPrepared", "epoch preparado", "prepared epoch"},
+        {"RetentionPrepared", "retenção preparada", "prepared retention"},
         {"DatabaseCommitted", "estado persistido", "persisted state"},
     }};
     const bool is_pt = i18n::current_language() == i18n::Language::Portuguese;

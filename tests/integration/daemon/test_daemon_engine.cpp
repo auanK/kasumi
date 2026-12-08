@@ -1418,7 +1418,8 @@ TEST(DaemonEngineTest,
         << fast_ok.reason;
     EXPECT_FALSE(fast_ok.config_changed);
     ASSERT_TRUE(warm_obs.accepted_frontier.has_value());
-    EXPECT_EQ(warm_obs.accepted_frontier->head.commit_id, heads_a0.front());
+    EXPECT_FALSE(warm_obs.accepted_frontier->head_object_id.empty());
+    EXPECT_EQ(warm_obs.accepted_frontier->history_root, obs_a0->history_root);
 
     const auto repeat_poll = [&] {
         return dd::try_fast_remote_noop_poll(env,
@@ -1460,7 +1461,7 @@ TEST(DaemonEngineTest,
     EXPECT_EQ(fast_switched.verdict, dd::FastPollVerdict::FullSyncRequired);
     EXPECT_TRUE(fast_switched.config_changed);
     EXPECT_TRUE(warm_obs.history_reads.anchors.empty());
-    EXPECT_TRUE(warm_obs.history_reads.observed_markers.empty());
+    EXPECT_TRUE(warm_obs.history_reads.observed_head_identifiers.empty());
     EXPECT_TRUE(warm_obs.cache.empty());
 
     // Execute warm sync with stale borrowed_a/binding_a: must reject A and sync

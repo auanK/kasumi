@@ -39,6 +39,7 @@ struct WebContext {
         integrity::RemoveUnknownObjectsRequest)>
         remove_unknown_objects;
     std::function<nlohmann::json(InspectionRequest)> start_restore_job;
+    std::function<nlohmann::json(OfflineRecoveryInput)> start_recovery_job;
     std::function<std::expected<RemoteTreePair, InspectionError>(
         std::string_view, std::string, std::string, bool)>
         inspect_commit_pair;

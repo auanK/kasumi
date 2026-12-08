@@ -805,6 +805,17 @@ void register_daemon_routes(httplib::Server& server,
                         notify_daemon_status_change(state);
                     });
             },
+        .start_recovery_job =
+            [&state](OfflineRecoveryInput input) {
+                daemon_detail::WebContext inner{
+                    .environment = state.environment,
+                    .stop = state.master_stop.get_token(),
+                };
+                return daemon_detail::start_recovery_job(
+                    inner, state.web_jobs, std::move(input), [&state] {
+                        notify_daemon_status_change(state);
+                    });
+            },
         .inspect_commit_pair =
             [&state](std::string_view profile_name,
                      std::string from_commit_id,

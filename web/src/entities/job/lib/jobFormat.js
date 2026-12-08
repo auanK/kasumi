@@ -24,6 +24,7 @@ const JOB_STEPS = {
   'resolve-missing': ['observing', 'calculating', 'applying', 'publishing', 'finalizing'],
   sync: ['observing', 'calculating', 'applying', 'publishing', 'finalizing'],
   restore: ['preparing', 'observing', 'downloading', 'verifying', 'finalizing'],
+  recovery: ['listing', 'downloading', 'installing'],
 }
 
 export const SIMULATION_OPS = new Set(['gc', 'repack', 'resolve-missing', 'resolve_missing'])
@@ -212,6 +213,13 @@ export function extractJobMetrics(job, t) {
     add('maintenance.restoredDirectories', value.directory_count)
     const bytes = value.total_bytes ?? value.bytes_restored
     add('maintenance.restoredBytes', bytes != null ? formatBytes(bytes) : undefined)
+  } else if (op === 'recovery') {
+    add('maintenance.objectsScanned', value.objects_scanned)
+    add('maintenance.looseFilesRecovered', value.loose_files_recovered)
+    add('maintenance.packMembersRecovered', value.pack_members_recovered)
+    add('maintenance.chunkedFilesRecovered', value.chunked_files_recovered)
+    add('maintenance.recoveryIssuesCount', value.issues_count ?? value.issues?.length)
+    add('maintenance.restoredBytes', value.total_recovered_bytes != null ? formatBytes(value.total_recovered_bytes) : undefined)
   } else {
     add('overview.sendBytes', value.upload_bytes != null ? formatBytes(value.upload_bytes) : (value.wire_upload_bytes != null ? formatBytes(value.wire_upload_bytes) : undefined))
     add('overview.receiveBytes', value.download_bytes != null ? formatBytes(value.download_bytes) : (value.wire_download_bytes != null ? formatBytes(value.wire_download_bytes) : undefined))
@@ -286,6 +294,13 @@ export function formatJobHeadline(job, t) {
     return t('files.restoreCompleted', {
       files: value.file_count ?? value.files_restored ?? 0,
       bytes: formatBytes(value.total_bytes ?? value.bytes_restored ?? 0),
+    })
+  }
+  if (op === 'recovery') {
+    const total = (value.loose_files_recovered ?? 0) + (value.pack_members_recovered ?? 0) + (value.chunked_files_recovered ?? 0)
+    return t('offlineRecovery.summaryHeadline', {
+      files: total,
+      bytes: formatBytes(value.total_recovered_bytes ?? 0),
     })
   }
   return ''

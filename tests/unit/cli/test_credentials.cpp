@@ -382,8 +382,10 @@ TEST(CliWizardTest, ListsAllLocalStatesInBothLanguagesWithoutSideEffects) {
             .height = 1,
             .commit_id = std::string(64, 'a'),
             .ciphertext_id = {},
-            .epoch_id = {},
-            .epoch_sequence = 0,
+            .history_root = {},
+            .head_object_id = {},
+            .retention_id = {},
+            .retention_sequence = 0,
             .pending_materializations = {},
         };
         if (name == "pending") {

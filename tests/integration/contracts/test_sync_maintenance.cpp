@@ -62,7 +62,15 @@ std::string content_identifier(kasumi::transport::Transport& transport) {
     if (!identifiers)
         return {};
     for (const auto& identifier : *identifiers) {
-        if (kasumi::hash_from_hex(identifier).has_value())
+        if (!identifier.starts_with("k2/"))
+            continue;
+        const auto first = identifier.find('/');
+        const auto second = identifier.find('/', first + 1);
+        if (second == std::string::npos)
+            continue;
+        const auto leaf = std::string_view{identifier}.substr(second + 1);
+        if (leaf.find('/') == std::string_view::npos &&
+            kasumi::hash_from_hex(leaf).has_value())
             return identifier;
     }
     return {};
@@ -162,8 +170,8 @@ TEST(ApplicationMaintenanceContract,
         kasumi::application::history_storage::inventory_content_reachability(
             storage, *key, *history, environment.app_data_dir);
     ASSERT_TRUE(content.has_value());
-    ASSERT_EQ(history->valid_epochs.size(), 1U);
-    EXPECT_TRUE(history->orphan_epochs.empty());
+    ASSERT_EQ(history->verified_heads.size(), 1U);
+    EXPECT_TRUE(history->latest_retention.has_value());
     EXPECT_TRUE(content->orphan_content_ids.empty());
     EXPECT_TRUE(history->orphan_commits.empty());
 
@@ -186,8 +194,9 @@ TEST(ApplicationMaintenanceContract,
     const auto fsck = kasumi::application::execute(
         {Request{Operation::Fsck, "demo"}, credentials, environment});
     ASSERT_TRUE(fsck.has_value());
-    for (const auto& identifier : history->valid_epochs) {
-        EXPECT_EQ(kasumi::transport::presence(storage, identifier).value(),
+    for (const auto& verified : history->verified_heads) {
+        EXPECT_EQ(kasumi::transport::presence(storage, verified.object_identifier)
+                      .value(),
                   kasumi::transport::Presence::Present);
     }
     for (const auto& identifier : history->logical_heads) {
@@ -250,7 +259,7 @@ TEST(ApplicationMaintenanceContract, UnknownObjectsArePreserved) {
             .has_value();
     }));
     EXPECT_TRUE(std::ranges::any_of(*identifiers, [&](const auto& identifier) {
-        return kasumi::application::history_storage::parse_marker_object(
+        return kasumi::application::history_storage::parse_head_object(
                    layout, identifier)
             .has_value();
     }));
@@ -383,8 +392,11 @@ TEST(ApplicationMaintenanceContract, NoOpSyncDoesNotRewriteStateOrRemote) {
     EXPECT_EQ((*state_after)->height, (*state_before)->height);
     EXPECT_EQ((*state_after)->commit_id, (*state_before)->commit_id);
     EXPECT_EQ((*state_after)->ciphertext_id, (*state_before)->ciphertext_id);
-    EXPECT_EQ((*state_after)->epoch_id, (*state_before)->epoch_id);
-    EXPECT_EQ((*state_after)->epoch_sequence, (*state_before)->epoch_sequence);
+    EXPECT_EQ((*state_after)->history_root, (*state_before)->history_root);
+    EXPECT_EQ((*state_after)->head_object_id, (*state_before)->head_object_id);
+    EXPECT_EQ((*state_after)->retention_id, (*state_before)->retention_id);
+    EXPECT_EQ((*state_after)->retention_sequence,
+              (*state_before)->retention_sequence);
     EXPECT_EQ((*state_after)->pending_materializations,
               (*state_before)->pending_materializations);
     EXPECT_EQ((*state_after)->storage_manifest,
@@ -675,7 +687,8 @@ TEST(ApplicationMaintenanceContract,
         kasumi::application::history_storage::derive_remote_layout(*key);
     std::size_t history_count = 0;
     for (const auto& object : *listing_before) {
-        if (object.starts_with(layout.history_prefix)) {
+        if (kasumi::application::history_storage::is_history_object(layout,
+                                                                    object)) {
             ++history_count;
             EXPECT_NE(std::ranges::find(*listing_after, object),
                       listing_after->end());
@@ -795,8 +808,12 @@ std::string content_id_for(const std::string& master_hex,
     if (!key) {
         return {};
     }
-    return kasumi::crypto::content_identifier(
-        *key, kasumi::hasher::hash_string(plaintext));
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(*key);
+    return kasumi::application::history_storage::content_object(
+        layout,
+        kasumi::crypto::content_identifier(
+            *key, kasumi::hasher::hash_string(plaintext)));
 }
 
 int run_resolve_missing_cli(std::string profile = "demo",
@@ -1653,23 +1670,26 @@ TEST(ApplicationRecoveryContract,
 
     const auto unauthored_prepared =
         kasumi::application::sync::publication::prepare_commit(
-            (*seed_state)->tree, false, 0, {}, 1700000100, *decoded_key);
+            (*seed_state)->tree, false, {}, 0, {}, 1700000100, *decoded_key);
     ASSERT_TRUE(unauthored_prepared.has_value());
-    const auto target_layout =
-        kasumi::application::history_storage::derive_remote_layout(
+    const auto genesis_retention =
+        kasumi::application::history_storage::retention::make_genesis_retention(
+            unauthored_prepared->commit.history_root,
+            kasumi::application::history_storage::retention::RetentionPolicy{},
+            unauthored_prepared->commit_id,
+            unauthored_prepared->commit.height,
             *decoded_key);
+    ASSERT_TRUE(genesis_retention.has_value());
     const auto stage = kasumi::test::workspace_path(unauthored_ws, "stage");
     ASSERT_TRUE(std::filesystem::create_directories(stage));
     const auto published_obj =
-        kasumi::application::sync::publication::publish_commit_object(
+        kasumi::application::sync::publication::publish_commit(
             target_storage,
-            target_layout,
             *decoded_key,
             *unauthored_prepared,
+            genesis_retention->state,
             stage);
     ASSERT_TRUE(published_obj.has_value());
-    ASSERT_TRUE(kasumi::application::sync::publication::publish_head_marker(
-        target_storage, target_layout, published_obj->head, stage));
 
     const ExecutionEnvironment target_env{
         kasumi::test::workspace_path(unauthored_ws, "app")};

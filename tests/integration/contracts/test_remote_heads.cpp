@@ -1,5 +1,6 @@
 #include "application/environment.hpp"
-#include "history_storage/epoch.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
 #include "application/profile.hpp"
 #include "cli/app.hpp"
 #include "kasumi/test/capture.hpp"
@@ -239,25 +240,16 @@ TEST(RemoteHeadsContractTest,
         kasumi::crypto::encrypt_file(plaintext,
                                      ciphertext,
                                      test_key(),
-                                     kasumi::crypto::FilePurpose::Content));
+                                     kasumi::crypto::FilePurpose::LooseFile));
     const auto content_id = kasumi::crypto::content_identifier(
         test_key(), remote_commit.tree.rows.back().hash);
-    ASSERT_TRUE(
-        kasumi::transport::put(cli.remote.transport, ciphertext, content_id));
-    const kasumi::application::history_storage::epoch::Epoch genesis{
-        .vault_id = std::string(64, 'a'),
-        .sequence = 0,
-        .issued_at = 100,
-        .anchors = {{.commit_id = published.head.commit_id, .height = 0}},
-    };
-    const auto sealed_epoch =
-        kasumi::application::history_storage::epoch::seal(genesis, test_key());
-    ASSERT_TRUE(sealed_epoch.has_value());
-    ASSERT_TRUE(kasumi::application::history_storage::epoch::publish(
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(test_key());
+    ASSERT_TRUE(kasumi::transport::put(
         cli.remote.transport,
-        test_key(),
-        *sealed_epoch,
-        kasumi::test::workspace_root(cli.remote.workspace)));
+        ciphertext,
+        kasumi::application::history_storage::content_object(layout,
+                                                             content_id)));
     const auto before = kasumi::transport::list(cli.remote.transport);
     const auto remote_root =
         kasumi::test::workspace_path(cli.remote.workspace, "storage");
@@ -273,8 +265,7 @@ TEST(RemoteHeadsContractTest,
     std::filesystem::create_directories(destination.parent_path());
     const auto get_output =
         run_cli({"remote", "get", "demo", "file.txt", destination.string()});
-    const auto epochs_output = run_cli({"remote", "epochs", "demo"});
-    const auto epoch_output = run_cli({"remote", "epoch", "demo", "0"});
+    const auto retention_output = run_cli({"remote", "retention", "demo"});
     const auto contents_output = run_cli({"remote", "contents", "demo"});
     const auto audit_output =
         run_cli({"remote", "contents", "demo", "--audit"});
@@ -303,11 +294,14 @@ TEST(RemoteHeadsContractTest,
                 get_output.find("Remote file saved") != std::string::npos);
     EXPECT_TRUE(get_output.find("Caminho: file.txt") != std::string::npos ||
                 get_output.find("Path: file.txt") != std::string::npos);
-    EXPECT_TRUE(epochs_output.find("Epochs remotos: 1") != std::string::npos ||
-                epochs_output.find("Remote epochs: 1") != std::string::npos ||
-                epochs_output.find("Epoch chain") != std::string::npos);
-    EXPECT_TRUE(epoch_output.find("Sequência: 0") != std::string::npos ||
-                epoch_output.find("Sequence: 0") != std::string::npos);
+    EXPECT_TRUE(
+        retention_output.find("Estado de retenção nas HEADs remotas") !=
+            std::string::npos ||
+        retention_output.find("Remote HEAD retention state") !=
+            std::string::npos ||
+        retention_output.find("Retention") != std::string::npos);
+    EXPECT_TRUE(retention_output.find("Sequência: 0") != std::string::npos ||
+                retention_output.find("Sequence: 0") != std::string::npos);
     EXPECT_TRUE(contents_output.find("Referenciados: 1") != std::string::npos ||
                 contents_output.find("Referenced: 1") != std::string::npos ||
                 contents_output.find("Remote contents") != std::string::npos);
@@ -317,8 +311,12 @@ TEST(RemoteHeadsContractTest,
     EXPECT_TRUE(audit_output.find("Válidos: 1") != std::string::npos ||
                 audit_output.find("Valid: 1") != std::string::npos ||
                 audit_output.find("Valid") != std::string::npos);
-    EXPECT_NE(content_output.find("Content ID: " + content_id),
-              std::string::npos);
+    EXPECT_NE(
+        content_output.find(
+            "Content ID: " +
+            kasumi::application::history_storage::content_object(layout,
+                                                                 content_id)),
+        std::string::npos);
     EXPECT_TRUE(markers_output.find("Markers físicos remotos: 1") !=
                     std::string::npos ||
                 markers_output.find("Remote physical markers: 1") !=

@@ -285,4 +285,41 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(RemoteRestoreReport,
                                                   file_count,
                                                   directory_count,
                                                   total_bytes)
+
+NLOHMANN_JSON_SERIALIZE_ENUM(OfflineRecoveryItemKind,
+                             {{OfflineRecoveryItemKind::LooseFile,
+                               "loose_file"},
+                              {OfflineRecoveryItemKind::PackMember,
+                               "pack_member"},
+                              {OfflineRecoveryItemKind::ChunkedAnchor,
+                               "chunked_anchor"}})
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(OfflineRecoveryFileInfo,
+                                                  kind,
+                                                  object_identifier,
+                                                  aux_filename,
+                                                  output_relative_path,
+                                                  logical_hash,
+                                                  size)
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(OfflineRecoveryIssue,
+                                                  object_identifier,
+                                                  kind,
+                                                  detail,
+                                                  missing_chunks)
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(OfflineRecoveryReport,
+                                                  dry_run,
+                                                  source_location,
+                                                  destination_path,
+                                                  objects_scanned,
+                                                  loose_files_recovered,
+                                                  pack_members_recovered,
+                                                  chunked_files_recovered,
+                                                  skipped_history_objects,
+                                                  skipped_non_vault_objects,
+                                                  duplicate_contents_deduplicated,
+                                                  total_recovered_bytes,
+                                                  recovered_files,
+                                                  issues)
 } // namespace kasumi::application

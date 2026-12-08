@@ -141,6 +141,14 @@ struct HelpInvocation {
     std::string topic;
     bool all = false;
 };
+struct RecoveryInvocation {
+    std::string source_location;
+    std::string destination_path;
+    bool dry_run = false;
+    bool use_master_key = false;
+    std::optional<std::string> rclone_config = std::nullopt;
+    std::optional<std::string> bandwidth_limit = std::nullopt;
+};
 
 // Valid command-line parsing result.
 using Invocation = std::variant<application::Request,
@@ -161,7 +169,8 @@ using Invocation = std::variant<application::Request,
                                 ProfileInvocation,
                                 DaemonInvocation,
                                 IgnoreInvocation,
-                                HelpInvocation>;
+                                HelpInvocation,
+                                RecoveryInvocation>;
 
 // Command-line argument parsing failure.
 struct ParseError {

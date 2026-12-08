@@ -7,6 +7,7 @@ import SystemModal from '../../widgets/system-dialog/SystemModal.vue'
 import PreviewChangesModal from '../../features/sync-preview/PreviewChangesModal.vue'
 import UnlockModal from '../../features/unlock-profile/UnlockModal.vue'
 import CreateProfileWizardModal from '../../features/create-profile/CreateProfileWizardModal.vue'
+import OfflineRecoveryModal from '../../features/offline-recovery/OfflineRecoveryModal.vue'
 import HubToolbar from './HubToolbar.vue'
 import HubTopbar from '../../widgets/app-topbar/HubTopbar.vue'
 import ProfileCard from './ProfileCard.vue'
@@ -27,6 +28,7 @@ const search = ref('')
 const selected = ref(props.initialProfile)
 const systemTab = ref('')
 const wizardOpen = ref(false)
+const recoveryOpen = ref(false)
 const unlockTarget = ref(null)
 const previewTarget = ref('')
 const syncingAll = ref(false)
@@ -124,6 +126,9 @@ onMounted(() => {
               >
                 {{ t('hub.syncAll') }}
               </UiButton>
+              <UiButton size="sm" variant="ghost" icon="life-buoy" @click="recoveryOpen = true">
+                {{ t('hub.offlineRecovery') }}
+              </UiButton>
               <UiButton v-if="profiles.length" size="sm" variant="primary" icon="plus" @click="wizardOpen = true">
                 {{ t('hub.newProfile') }}
               </UiButton>
@@ -132,7 +137,10 @@ onMounted(() => {
 
           <UiSkeleton v-if="loading && profiles.length === 0" :rows="4" variant="card" />
           <EmptyState v-else-if="profiles.length === 0 && !error" icon="folder-open" :title="t('hub.emptyTitle')" :description="t('hub.emptyHint')">
-            <UiButton variant="primary" icon="plus" @click="wizardOpen = true">{{ t('hub.newProfile') }}</UiButton>
+            <div class="k-row k-row--sm k-row--center">
+              <UiButton variant="primary" icon="plus" @click="wizardOpen = true">{{ t('hub.newProfile') }}</UiButton>
+              <UiButton variant="ghost" icon="life-buoy" @click="recoveryOpen = true">{{ t('hub.offlineRecovery') }}</UiButton>
+            </div>
           </EmptyState>
           <template v-else-if="profiles.length">
             <EmptyState v-if="filteredRows.length === 0" icon="search-x" :title="t('hub.filterEmptyTitle')" :description="t('hub.filterEmptyHint')" />
@@ -156,6 +164,7 @@ onMounted(() => {
     <SystemModal :open="Boolean(systemTab)" :initial-tab="systemTab" @close="systemTab = ''" />
     <PreviewChangesModal :profile="previewTarget" @close="previewTarget = ''" />
     <CreateProfileWizardModal :open="wizardOpen" @close="wizardOpen = false" @created="onCreated" />
+    <OfflineRecoveryModal :open="recoveryOpen" @close="recoveryOpen = false" />
     <UnlockModal :open="Boolean(unlockTarget)" :profile="unlockTarget" @close="unlockTarget = null" @unlocked="refresh" />
   </div>
 </template>

@@ -100,7 +100,7 @@ const std::vector<std::vector<std::string>> application_commands{
     {"gc",
      "remove-writer",
      "Programação-日本",
-     "2796e9c1/99b74a57/8973/0e7f7095/f51c45986e4bf1accbf45b9e2a14c8ab"},
+     "k2/2796e9c1/gc/8973/writers/f51c45986e4bf1accbf45b9e2a14c8ab"},
     {"gc", "remove-barrier", "Programação-日本", "--confirm-abandoned"},
     {"repack", "Programação-日本"},
     {"repack", "Programação-日本", "--dry-run"},

@@ -8,6 +8,7 @@
 #include "application/profile.hpp"
 #include "core/node.hpp"
 #include "crypto/key_derivation.hpp"
+#include "crypto/pack.hpp"
 #include "kasumi/test/counting_transport.hpp"
 #include "kasumi/test/filesystem.hpp"
 #include "kasumi/test/scoped_environment.hpp"
@@ -219,7 +220,11 @@ TEST(WebApiTest, DownloadsAndRemovesOnlySelectedUnknownRemoteObjects) {
     const std::string bytes{"abc\0def", 7};
     kasumi::test::write_text(source, bytes);
     const std::string identifier = "leftover/object file";
-    const std::string content_id(64, 'a');
+    kasumi::crypto::Key key{};
+    key.fill(0x77);
+    const auto layout = app::history_storage::derive_remote_layout(key);
+    const std::string content_id =
+        app::history_storage::content_object(layout, std::string(64, 'a'));
     ASSERT_TRUE(kasumi::transport::put(*storage, source, identifier));
     ASSERT_TRUE(kasumi::transport::put(*storage, source, content_id));
 
@@ -725,7 +730,7 @@ TEST(WebApiTest, HistoricalTreesDiffRangeRestoreAndManualJobs) {
              {"objects", "objects"},
              {"orphans", "objects"},
              {"writers", "writers"},
-             {"epochs", "epochs"},
+             {"retention", "retention_id"},
              {"health", "state"}}) {
         EXPECT_TRUE(get(api, root + route).contains(field)) << route;
     }
@@ -742,7 +747,8 @@ TEST(WebApiTest, HistoricalTreesDiffRangeRestoreAndManualJobs) {
     restore["dry_run"] = false;
     EXPECT_FALSE(
         post(api, root + "restore", restore).at("dry_run").get<bool>());
-    auto chunks = get(api, root + "stat?path=clip.mp4").at("chunks");
+    const auto clip_stat = get(api, root + "stat?path=clip.mp4");
+    auto chunks = clip_stat.at("chunks");
     ASSERT_GE(chunks.size(), 2U);
     const auto boundary = chunks.at(0).at("size").get<size_t>();
     auto range = [&](std::string path, std::string range_header) {
@@ -793,12 +799,32 @@ TEST(WebApiTest, HistoricalTreesDiffRangeRestoreAndManualJobs) {
                   false);
     }
     post(api, "/v1/maintenance/demo/gc", {{"dry_run", false}}, 400);
-    auto hash =
-        kasumi::hash_from_hex(chunks.back().at("hash").get<std::string>());
+    std::vector<kasumi::crypto::pack::AnchorChunkDescriptor> descriptors;
+    descriptors.reserve(chunks.size());
+    for (const auto& chunk : chunks) {
+        const auto h =
+            kasumi::hash_from_hex(chunk.at("hash").get<std::string>());
+        ASSERT_TRUE(h);
+        descriptors.push_back(kasumi::crypto::pack::AnchorChunkDescriptor{
+            .hash = *h,
+            .size = chunk.at("size").get<std::uint32_t>(),
+        });
+    }
+    const auto anchor_idx =
+        kasumi::crypto::pack::select_anchor_chunk_index(descriptors);
+    ASSERT_TRUE(anchor_idx.has_value());
+    const auto target_hash_hex =
+        (chunks.size() - 1U == *anchor_idx)
+            ? clip_stat.at("logical_hash").get<std::string>()
+            : chunks.back().at("hash").get<std::string>();
+    auto hash = kasumi::hash_from_hex(target_hash_hex);
     ASSERT_TRUE(hash);
     kasumi::crypto::Key key;
     key.fill(0x77);
-    auto id = kasumi::crypto::content_identifier(key, *hash);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    const auto id = kasumi::application::history_storage::content_object(
+        layout, kasumi::crypto::content_identifier(key, *hash));
     ASSERT_TRUE(std::filesystem::remove(api.workspace->root / "remote" / id))
         << id;
     auto partial = range("clip.mp4", "bytes=10-17");
@@ -2388,9 +2414,7 @@ TEST(
     ASSERT_TRUE(listed);
     std::size_t removed_objects = 0;
     for (const auto& id : *listed) {
-        if (!id.starts_with(layout.history_prefix) &&
-            !id.starts_with(layout.activity_prefix) &&
-            id.find('/') == std::string::npos && id.size() == 64U) {
+        if (app::history_storage::is_content_object(layout, id)) {
             ASSERT_TRUE(kasumi::transport::remove(*storage, id));
             ++removed_objects;
             break;
@@ -2647,6 +2671,90 @@ TEST(WebApiTest, StatusReportsTrayDefaultEnabledAndPostTrayPersistsSetting) {
     const auto cfg_enabled = app::read_daemon_tray_config(api.env);
     ASSERT_TRUE(cfg_enabled.has_value());
     EXPECT_TRUE(cfg_enabled->enabled);
+}
+
+TEST(WebApiTest, OfflineRecoveryWorksWithZeroProfilesSyncAndAsync) {
+    // 1. Sync a small vault with one profile, then delete history and local
+    // profile data completely.
+    std::filesystem::path vault_dir;
+    const auto master_hex = std::string(64, '7');
+    {
+        auto producer = start_api();
+        auto local = create(producer);
+        kasumi::test::write_text(local / "alpha.txt", "offline-recovery-alpha");
+        kasumi::test::write_text(local / "beta.txt", "offline-recovery-beta");
+        sync(producer);
+        vault_dir = producer.workspace->root / "remote";
+
+        auto api = start_api();
+        ASSERT_TRUE(get(api, "/v1/profiles").at("profiles").empty());
+
+        const auto vault_utf8 = kasumi::platform::path::to_utf8(vault_dir);
+        const auto dst_dry =
+            kasumi::platform::path::to_utf8(api.workspace->root / "dry-out");
+        const auto dst_real =
+            kasumi::platform::path::to_utf8(api.workspace->root / "real-out");
+        const auto dst_nonempty =
+            kasumi::platform::path::to_utf8(api.workspace->root / "nonempty");
+        std::filesystem::create_directories(api.workspace->root / "nonempty");
+        kasumi::test::write_text(
+            api.workspace->root / "nonempty" / "existing.txt", "keep");
+
+        // Non-empty destination rejected upfront (422).
+        post(api,
+             "/v1/recovery",
+             {{"source", vault_utf8},
+              {"dst", dst_nonempty},
+              {"master_key_hex", master_hex}},
+             422);
+
+        // Wrong master key fails authentication (403).
+        post(api,
+             "/v1/recovery",
+             {{"source", vault_utf8},
+              {"dst", dst_dry},
+              {"master_key_hex", std::string(64, '8')},
+              {"dry_run", true}},
+             403);
+
+        // Sync dry-run works with 0 configured profiles.
+        const auto dry_report = post(api,
+                                     "/v1/recovery",
+                                     {{"source", vault_utf8},
+                                      {"dst", dst_dry},
+                                      {"master_key_hex", master_hex},
+                                      {"dry_run", true}},
+                                     200);
+        EXPECT_TRUE(dry_report.at("dry_run").get<bool>());
+        EXPECT_EQ(dry_report.at("loose_files_recovered").get<std::size_t>(),
+                  2U);
+
+        // Async job runs in background and recovers all files even after
+        // deleting remote history/heads.
+        kasumi::crypto::Key key;
+        key.fill(0x77);
+        const auto layout =
+            kasumi::application::history_storage::derive_remote_layout(key);
+        std::filesystem::remove_all(vault_dir / layout.commits_prefix);
+        std::filesystem::remove_all(vault_dir / layout.heads_prefix);
+
+        const auto job_done = job_result(api,
+                                         "/v1/recovery",
+                                         {{"source", vault_utf8},
+                                          {"dst", dst_real},
+                                          {"master_key_hex", master_hex},
+                                          {"dry_run", false},
+                                          {"async", true}});
+        EXPECT_FALSE(job_done.at("dry_run").get<bool>());
+        EXPECT_EQ(job_done.at("loose_files_recovered").get<std::size_t>(), 2U);
+        EXPECT_EQ(job_done.at("recovered_files").size(), 2U);
+        EXPECT_EQ(kasumi::test::read_text(api.workspace->root / "real-out" /
+                                          "alpha.txt"),
+                  "offline-recovery-alpha");
+        EXPECT_EQ(kasumi::test::read_text(api.workspace->root / "real-out" /
+                                          "beta.txt"),
+                  "offline-recovery-beta");
+    }
 }
 
 } // namespace

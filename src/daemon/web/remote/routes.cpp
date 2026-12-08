@@ -570,6 +570,109 @@ void register_remote_routes(httplib::Server& server, const WebContext& ctx) {
                 result.dump(-1, ' ', false, Json::error_handler_t::replace),
                 "application/json");
         });
+    server.Post(
+        "/v1/recovery",
+        [ctx](const httplib::Request& req, httplib::Response& res) {
+            auto body = parse_body(req);
+            if (!body->contains("source") || !body->at("source").is_string() ||
+                body->at("source").get<std::string>().empty() ||
+                !body->contains("dst") || !body->at("dst").is_string() ||
+                body->at("dst").get<std::string>().empty()) {
+                throw HttpError{
+                    400,
+                    "source and dst must be non-empty strings",
+                    "invalid_request"};
+            }
+            OfflineRecoveryRequest rec_req{
+                .source_location = body->at("source").get<std::string>(),
+                .destination_path = body->at("dst").get<std::string>(),
+                .dry_run = body->value("dry_run", false),
+            };
+            if (body->contains("rclone_config") &&
+                body->at("rclone_config").is_string()) {
+                const auto cfg = body->at("rclone_config").get<std::string>();
+                if (!cfg.empty()) {
+                    rec_req.rclone_config = platform::path::from_utf8(cfg);
+                }
+            }
+            if (body->contains("bandwidth_limit") &&
+                body->at("bandwidth_limit").is_string()) {
+                const auto bw = body->at("bandwidth_limit").get<std::string>();
+                if (!bw.empty()) {
+                    rec_req.bandwidth_limit = bw;
+                }
+            }
+
+            const bool has_key =
+                body->contains("master_key_hex") &&
+                body->at("master_key_hex").is_string() &&
+                !body->at("master_key_hex").get<std::string>().empty();
+            const bool has_pw =
+                body->contains("password") &&
+                body->at("password").is_string() &&
+                !body->at("password").get<std::string>().empty() &&
+                body->contains("salt_password") &&
+                body->at("salt_password").is_string() &&
+                !body->at("salt_password").get<std::string>().empty();
+            if (has_key == has_pw) {
+                throw HttpError{
+                    400,
+                    "provide either master_key_hex or password and salt_password",
+                    "invalid_request"};
+            }
+
+            Credentials creds = NoCredentials{};
+            if (has_key) {
+                creds = MasterKeyHex{
+                    body->at("master_key_hex").get<std::string>()};
+            } else {
+                creds = PasswordPair{
+                    .password = body->at("password").get<std::string>(),
+                    .salt_password =
+                        body->at("salt_password").get<std::string>(),
+                };
+            }
+
+            auto valid_dst = validate_offline_recovery_destination(
+                rec_req.destination_path, rec_req.source_location);
+            if (!valid_dst) {
+                wipe_credentials(creds);
+                throw_inspection_error(valid_dst.error());
+            }
+
+            const bool async_job = body->value("async", false);
+            if (async_job && ctx.start_recovery_job) {
+                auto job = ctx.start_recovery_job(OfflineRecoveryInput{
+                    .request = std::move(rec_req),
+                    .credentials = std::move(creds),
+                });
+                res.status = 202;
+                if (job.contains("id")) {
+                    res.set_header(
+                        "Location",
+                        "/v1/jobs/" +
+                            std::to_string(job.at("id").get<std::uint64_t>()));
+                }
+                res.set_content(
+                    job.dump(-1, ' ', false, Json::error_handler_t::replace),
+                    "application/json");
+                return;
+            }
+
+            auto result = recover_offline_vault(OfflineRecoveryInput{
+                .request = std::move(rec_req),
+                .credentials = std::move(creds),
+                .stop_token = ctx.stop,
+            });
+            wipe_credentials(creds);
+            if (!result) {
+                throw_inspection_error(result.error());
+            }
+            Json out = *result;
+            res.set_content(
+                out.dump(-1, ' ', false, Json::error_handler_t::replace),
+                "application/json");
+        });
 }
 
 } // namespace kasumi::application::daemon_detail

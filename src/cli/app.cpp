@@ -240,6 +240,7 @@ int run(int argc, char* argv[]) {
     const bool is_logs_cmd = cmd == "logs";
     const bool is_start_cmd = cmd == "start";
     const bool is_stop_cmd = cmd == "stop";
+    const bool is_recovery_cmd = cmd == "recovery";
     const bool is_version_cmd =
         cmd == "version" || cmd == "--version" || cmd == "-v";
     const bool is_toggle_cmd = cmd == "pause" || cmd == "resume";
@@ -286,21 +287,23 @@ int run(int argc, char* argv[]) {
     const bool supports_command_full =
         (has_profile_arg && (cmd == "sync" || cmd == "status" ||
                              cmd == "repack" || cmd == "show")) ||
-        cmd == "list" || is_bare_overview || is_logs_cmd || is_start_cmd;
+        cmd == "list" || is_bare_overview || is_logs_cmd || is_start_cmd ||
+        is_recovery_cmd;
     const bool supports_remote_full =
         is_remote_sub && (sanitized[2] == "summary" || sanitized[2] == "log");
     const bool supports_full =
         supports_command_full || supports_remote_full || supports_daemon_full;
     const std::size_t full_start_index =
-        is_bare_overview ? 1U
-                         : ((cmd == "list" || is_logs_cmd || is_start_cmd)
-                                ? 2U
-                                : (supports_remote_full ? 4U : 3U));
+        is_bare_overview
+            ? 1U
+            : ((cmd == "list" || is_logs_cmd || is_start_cmd || is_recovery_cmd)
+                   ? 2U
+                   : (supports_remote_full ? 4U : 3U));
 
     const bool supports_quiet =
         is_bare_overview || is_logs_cmd || is_start_cmd || is_stop_cmd ||
-        is_toggle_cmd || cmd == "list" || cmd == "diagnostics" ||
-        cmd == "web" ||
+        is_recovery_cmd || is_toggle_cmd || cmd == "list" ||
+        cmd == "diagnostics" || cmd == "web" ||
         (has_profile_arg &&
          (cmd == "show" || cmd == "key" || cmd == "sync" || cmd == "status" ||
           cmd == "fsck" || cmd == "repack" || cmd == "resolve-missing" ||
@@ -312,7 +315,8 @@ int run(int argc, char* argv[]) {
         is_bare_overview ? 1U
                          : ((cmd == "list" || cmd == "web" ||
                              (cmd == "diagnostics" && !has_profile_arg) ||
-                             is_logs_cmd || is_start_cmd || is_stop_cmd)
+                             is_logs_cmd || is_start_cmd || is_stop_cmd ||
+                             is_recovery_cmd)
                                 ? 2U
                                 : ((is_gc_subcommand || is_profile_subcommand ||
                                     is_ignore_subcommand ||
@@ -324,14 +328,15 @@ int run(int argc, char* argv[]) {
         is_remote_sub &&
         (sanitized[2] == "summary" || sanitized[2] == "writers" ||
          sanitized[2] == "stat" || sanitized[2] == "get" ||
-         sanitized[2] == "log" || sanitized[2] == "restore");
+         sanitized[2] == "log" || sanitized[2] == "restore" ||
+         sanitized[2] == "retention");
     const bool supports_gc_remove_barrier =
         is_gc_subcommand && sanitized[2] == "remove-barrier";
 
     const bool supports_json =
         is_bare_overview || is_logs_cmd || is_start_cmd || is_stop_cmd ||
-        is_version_cmd || cmd == "list" || cmd == "diagnostics" ||
-        is_toggle_cmd || cmd == "web" ||
+        is_recovery_cmd || is_version_cmd || cmd == "list" ||
+        cmd == "diagnostics" || is_toggle_cmd || cmd == "web" ||
         (has_profile_arg &&
          (cmd == "show" || cmd == "key" || cmd == "sync" || cmd == "status" ||
           cmd == "fsck" || cmd == "repack" || cmd == "resolve-missing" ||
@@ -345,7 +350,7 @@ int run(int argc, char* argv[]) {
             ? 1U
             : ((cmd == "list" || cmd == "web" || is_version_cmd ||
                 (cmd == "diagnostics" && !has_profile_arg) || is_logs_cmd ||
-                is_start_cmd || is_stop_cmd)
+                is_start_cmd || is_stop_cmd || is_recovery_cmd)
                    ? 2U
                    : ((is_profile_subcommand || is_ignore_subcommand ||
                        is_conflicts_subcommand ||
@@ -1757,6 +1762,99 @@ int run(int argc, char* argv[]) {
         return log_text_entry({.status = "OK",
                                .command = "conflicts",
                                .profile = conflicts->profile_name,
+                               .summary = summary,
+                               .duration = elapsed()},
+                              code);
+    }
+    if (const auto* rec = std::get_if<RecoveryInvocation>(&*parse_result)) {
+        auto creds = credentials::read_vault_credentials(rec->use_master_key);
+        struct CredentialsGuard {
+            application::Credentials& value;
+            ~CredentialsGuard() noexcept {
+                application::wipe_credentials(value);
+            }
+        } creds_guard{creds};
+        if (platform::cancellation::requested()) {
+            if (json) {
+                return present_json_cancellation("recovery", {});
+            }
+            const int code =
+                finish(present_cancellation(application::Operation::Preview));
+            return log_text_entry({.status = "CANCELLED",
+                                   .command = "recovery",
+                                   .profile = {},
+                                   .summary = "cancelled",
+                                   .duration = elapsed()},
+                                  code);
+        }
+        std::optional<CommandProgress> display;
+        application::ProgressCallback on_progress;
+        if (!quiet && !json) {
+            display.emplace(full);
+            on_progress = [&](const auto& progress) {
+                update_command_progress(*display, progress);
+            };
+        }
+        application::OfflineRecoveryRequest req{
+            .source_location = rec->source_location,
+            .destination_path = rec->destination_path,
+            .rclone_config =
+                rec->rclone_config
+                    ? std::optional{platform::path::from_utf8(
+                          *rec->rclone_config)}
+                    : std::nullopt,
+            .bandwidth_limit = rec->bandwidth_limit,
+            .dry_run = rec->dry_run,
+        };
+        auto result = application::recover_offline_vault({
+            .request = std::move(req),
+            .credentials = std::move(creds),
+            .on_progress = std::move(on_progress),
+        });
+        if (display) {
+            finish_command_progress(*display,
+                                    result.has_value() &&
+                                        !platform::cancellation::requested());
+        }
+        application::wipe_credentials(creds);
+
+        if (platform::cancellation::requested()) {
+            if (json) {
+                return present_json_cancellation("recovery", {});
+            }
+            const int code =
+                finish(present_cancellation(application::Operation::Preview));
+            return log_text_entry({.status = "CANCELLED",
+                                   .command = "recovery",
+                                   .profile = {},
+                                   .summary = "cancelled",
+                                   .duration = elapsed()},
+                                  code);
+        }
+
+        if (result) {
+            if (json) {
+                return present_json_offline_recovery(*result, elapsed(), full);
+            }
+            const int code = finish(present(*result, full, quiet));
+            const auto summary = format_compact_summary(*result);
+            return log_text_entry({.status = "OK",
+                                   .command = "recovery",
+                                   .profile = {},
+                                   .summary = summary,
+                                   .duration = elapsed()},
+                                  code);
+        }
+        if (json) {
+            return present_json_offline_recovery_error(
+                result.error(), elapsed());
+        }
+        const int code = finish(present(result.error()));
+        const auto summary = std::format(
+            "[{}] {}", json_error_code(result.error()), result.error().detail);
+        return log_text_entry({.status = "ERROR",
+                               .command = "recovery",
+                               .profile = {},
                                .summary = summary,
                                .duration = elapsed()},
                               code);

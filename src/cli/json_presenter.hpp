@@ -120,6 +120,15 @@ int present_json(std::string_view profile_name,
                  const application::InspectionError& error,
                  std::chrono::nanoseconds duration);
 
+int present_json_offline_recovery(
+    const application::OfflineRecoveryReport& report,
+    std::chrono::nanoseconds duration,
+    bool full = false);
+
+int present_json_offline_recovery_error(
+    const application::InspectionError& error,
+    std::chrono::nanoseconds duration);
+
 int present_json_daemon_status(
     std::string_view command,
     const application::DaemonStatusReport& report,

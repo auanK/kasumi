@@ -22,6 +22,7 @@ EXCEPTIONS = {
     "PromptConfirmPassword": "prompts.confirm_password",
     "PromptSalt": "prompts.salt",
     "PromptConfirmSalt": "prompts.confirm_salt",
+    "PromptMasterKey": "prompts.master_key",
     "PasswordsDoNotMatch": "prompts.passwords_do_not_match",
     "SaltsDoNotMatch": "prompts.salts_do_not_match",
 }
@@ -43,6 +44,7 @@ PREFIXES = sorted(
         ("Fsck", "fsck."),
         ("Gc", "gc."),
         ("Repack", "repack."),
+        ("Recovery", "recovery."),
         ("ManualWriterRemoval", "manual_writer_removal."),
         ("ManualBarrierRemoval", "manual_barrier_removal."),
         ("BarrierRemovalStage", "manual_barrier_removal.stage_"),

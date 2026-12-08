@@ -17,7 +17,7 @@ auto parse(std::vector<std::string> arguments) {
 }
 const std::string id(64, 'a');
 const std::string writer =
-    "2796e9c1/99b74a57/8973/0e7f7095/f51c45986e4bf1accbf45b9e2a14c8ab";
+    "k2/2796e9c1/gc/8973/writers/f51c45986e4bf1accbf45b9e2a14c8ab";
 struct ApplicationCase {
     const char* name;
     std::vector<std::string> arguments;
@@ -190,7 +190,6 @@ TEST_P(InspectionGrammarTest, ParsesOperationAndSelectors) {
     EXPECT_EQ(actual.logical_path, test.expected.logical_path);
     EXPECT_EQ(actual.commit_id, test.expected.commit_id);
     EXPECT_EQ(actual.destination_path, test.expected.destination_path);
-    EXPECT_EQ(actual.epoch_selector, test.expected.epoch_selector);
     EXPECT_EQ(actual.content_id, test.expected.content_id);
 }
 INSTANTIATE_TEST_SUITE_P(
@@ -279,20 +278,10 @@ INSTANTIATE_TEST_SUITE_P(
              .profile_name = "demo",
              .logical_path = "--notes.txt",
              .destination_path = "-output.txt"}},
-        InspectionCase{"Epochs",
-                       {"remote", "epochs", "demo"},
-                       {.operation = InspectionOperation::RemoteEpochs,
+        InspectionCase{"Retention",
+                       {"remote", "retention", "demo"},
+                       {.operation = InspectionOperation::RemoteRetention,
                         .profile_name = "demo"}},
-        InspectionCase{"EpochId",
-                       {"remote", "epoch", "demo", id},
-                       {.operation = InspectionOperation::RemoteEpoch,
-                        .profile_name = "demo",
-                        .epoch_selector = id}},
-        InspectionCase{"EpochSequence",
-                       {"remote", "epoch", "demo", "42"},
-                       {.operation = InspectionOperation::RemoteEpoch,
-                        .profile_name = "demo",
-                        .epoch_selector = "42"}},
         InspectionCase{"Contents",
                        {"remote", "contents", "demo"},
                        {.operation = InspectionOperation::RemoteContents,
@@ -1222,5 +1211,29 @@ TEST(ParserTest, ParsesUnifiedCommandsAndHelpAll) {
     ASSERT_FALSE(short_commit.has_value());
     EXPECT_NE(short_commit.error().detail.find("64-character"),
               std::string::npos);
+
+    const auto rec = parse({"recovery",
+                            "/tmp/vault",
+                            "/tmp/out",
+                            "--dry-run",
+                            "--master-key",
+                            "--rclone-config",
+                            "/tmp/rclone.conf",
+                            "--bwlimit",
+                            "2M"});
+    ASSERT_TRUE(rec.has_value());
+    ASSERT_TRUE(std::holds_alternative<kasumi::cli::RecoveryInvocation>(*rec));
+    {
+        const auto& r = std::get<kasumi::cli::RecoveryInvocation>(*rec);
+        EXPECT_EQ(r.source_location, "/tmp/vault");
+        EXPECT_EQ(r.destination_path, "/tmp/out");
+        EXPECT_TRUE(r.dry_run);
+        EXPECT_TRUE(r.use_master_key);
+        EXPECT_EQ(r.rclone_config, std::optional<std::string>{"/tmp/rclone.conf"});
+        EXPECT_EQ(r.bandwidth_limit, std::optional<std::string>{"2M"});
+    }
+    EXPECT_FALSE(parse({"recovery", "/tmp/vault"}).has_value());
+    EXPECT_FALSE(
+        parse({"recovery", "/tmp/vault", "/tmp/out", "extra"}).has_value());
 }
 } // namespace

@@ -218,3 +218,31 @@ export function fetchRemoteWriters(profile, signal) {
 export function fetchRemoteHealth(profile, signal, { refresh = false } = {}) {
   return inspect(profile, `${base(profile)}/health`, signal, { refresh })
 }
+
+export function fetchRemoteRetention(profile, signal, { refresh = false } = {}) {
+  return inspect(profile, `${base(profile)}/retention`, signal, { refresh })
+}
+
+export function startOfflineRecovery({
+  source,
+  dst,
+  masterKeyHex = '',
+  password = '',
+  saltPassword = '',
+  dryRun = false,
+  async = true,
+  rcloneConfig = '',
+  bandwidthLimit = '',
+  signal,
+} = {}) {
+  const body = { source, dst, dry_run: dryRun, async }
+  if (masterKeyHex) {
+    body.master_key_hex = masterKeyHex
+  } else {
+    body.password = password
+    body.salt_password = saltPassword
+  }
+  if (rcloneConfig) body.rclone_config = rcloneConfig
+  if (bandwidthLimit) body.bandwidth_limit = bandwidthLimit
+  return apiRequest('/v1/recovery', { method: 'POST', body, signal })
+}

@@ -16,7 +16,7 @@ _kasumi() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local top_commands="status show logs start stop pause resume sync conflicts config web list diagnostics key profile daemon ignore fsck gc repack resolve-missing remote version help completion"
+    local top_commands="status show logs start stop pause resume sync conflicts config web list diagnostics key profile daemon ignore fsck gc repack resolve-missing recovery remote version help completion"
     local profile_cmds="create edit clone storage rename delete test"
     local daemon_cmds="run stop status sync pause resume unlock lock reload logs autostart tray"
     local autostart_cmds="install uninstall status"
@@ -24,7 +24,7 @@ _kasumi() {
     local ignore_cmds="check init"
     local conflicts_cmds="resolve"
     local gc_cmds="remove-writer remove-barrier"
-    local remote_cmds="heads tree commits summary stat log commit get restore epochs epoch contents content markers objects orphans writers health"
+    local remote_cmds="heads tree commits summary stat log commit get restore retention contents content markers objects orphans writers health"
     local shells="bash zsh fish powershell"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
@@ -254,6 +254,7 @@ _kasumi() {
         'gc:Reclaim eligible remote storage'
         'repack:Consolidate fragmented Micro-Packs'
         'resolve-missing:Resolve missing content as logical deletions'
+        'recovery:Independent offline vault recovery without profiles or history'
         'remote:Read-only remote vault inspection'
         'version:Show Kasumi version'
         'help:Show help information'
@@ -264,7 +265,7 @@ _kasumi() {
     autostart_cmds=(install uninstall status)
     tray_cmds=(enable disable status)
     ignore_cmds=(check init)
-    remote_cmds=(heads tree commits summary stat log commit get restore epochs epoch contents content markers objects orphans writers health)
+    remote_cmds=(heads tree commits summary stat log commit get restore retention contents content markers objects orphans writers health)
     conflicts_cmds=(resolve)
     gc_cmds=(remove-writer remove-barrier)
     shells=(bash zsh fish powershell)
@@ -374,7 +375,7 @@ function __kasumi_profiles
     command kasumi list 2>/dev/null
 end
 
-set -l top_cmds status show logs start stop pause resume sync conflicts config web list diagnostics key profile daemon ignore fsck gc repack resolve-missing remote version help completion
+set -l top_cmds status show logs start stop pause resume sync conflicts config web list diagnostics key profile daemon ignore fsck gc repack resolve-missing recovery remote version help completion
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "status" -d "Preview pending changes against remote"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "version" -d "Show version"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "help" -d "Show help"
@@ -397,6 +398,7 @@ complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "fsck" -
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "gc" -d "Run garbage collection"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "repack" -d "Consolidate Micro-Packs"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "resolve-missing" -d "Resolve missing content"
+complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "recovery" -d "Independent offline vault recovery"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "conflicts" -d "List preserved conflict artifacts"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "remote" -d "Read-only remote inspection"
 complete -c kasumi -f -n "not __fish_seen_subcommand_from $top_cmds" -a "completion" -d "Output shell completion script"
@@ -415,7 +417,7 @@ complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and __fish_seen_su
 complete -c kasumi -f -n "__fish_seen_subcommand_from daemon; and __fish_seen_subcommand_from status sync pause resume unlock lock logs" -a "(__kasumi_profiles)"
 complete -c kasumi -f -n "__fish_seen_subcommand_from ignore; and not __fish_seen_subcommand_from check init" -a "check init"
 complete -c kasumi -f -n "__fish_seen_subcommand_from ignore; and __fish_seen_subcommand_from check init" -a "(__kasumi_profiles)"
-complete -c kasumi -f -n "__fish_seen_subcommand_from remote; and not __fish_seen_subcommand_from heads tree commits summary stat log commit get restore epochs epoch contents content markers objects orphans writers health" -a "heads tree commits summary stat log commit get restore epochs epoch contents content markers objects orphans writers health"
+complete -c kasumi -f -n "__fish_seen_subcommand_from remote; and not __fish_seen_subcommand_from heads tree commits summary stat log commit get restore retention contents content markers objects orphans writers health" -a "heads tree commits summary stat log commit get restore retention contents content markers objects orphans writers health"
 complete -c kasumi -f -n "__fish_seen_subcommand_from remote" -a "(__kasumi_profiles)"
 complete -c kasumi -f -n "__fish_seen_subcommand_from gc" -a "remove-writer remove-barrier (__kasumi_profiles)"
 complete -c kasumi -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish powershell"
@@ -465,13 +467,13 @@ Register-ArgumentCompleter -Native -CommandName kasumi -ScriptBlock {
     $count = $tokens.Count
     if ($wordToComplete -eq '') { $count++ }
 
-    $topCommands = @('status', 'show', 'logs', 'start', 'stop', 'pause', 'resume', 'sync', 'conflicts', 'config', 'web', 'list', 'diagnostics', 'key', 'profile', 'daemon', 'ignore', 'fsck', 'gc', 'repack', 'resolve-missing', 'remote', 'version', 'help', 'completion')
+    $topCommands = @('status', 'show', 'logs', 'start', 'stop', 'pause', 'resume', 'sync', 'conflicts', 'config', 'web', 'list', 'diagnostics', 'key', 'profile', 'daemon', 'ignore', 'fsck', 'gc', 'repack', 'resolve-missing', 'recovery', 'remote', 'version', 'help', 'completion')
     $profileSubs = @('create', 'edit', 'clone', 'storage', 'rename', 'delete', 'test')
     $daemonSubs = @('run', 'stop', 'status', 'sync', 'pause', 'resume', 'unlock', 'lock', 'reload', 'logs', 'autostart', 'tray')
     $autostartSubs = @('install', 'uninstall', 'status')
     $traySubs = @('enable', 'disable', 'status')
     $ignoreSubs = @('check', 'init')
-    $remoteSubs = @('heads', 'tree', 'commits', 'summary', 'stat', 'log', 'commit', 'get', 'restore', 'epochs', 'epoch', 'contents', 'content', 'markers', 'objects', 'orphans', 'writers', 'health')
+    $remoteSubs = @('heads', 'tree', 'commits', 'summary', 'stat', 'log', 'commit', 'get', 'restore', 'retention', 'contents', 'content', 'markers', 'objects', 'orphans', 'writers', 'health')
     $conflictsSubs = @('resolve')
     $gcSubs = @('remove-writer', 'remove-barrier')
     $shells = @('bash', 'zsh', 'fish', 'powershell')

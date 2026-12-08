@@ -71,7 +71,7 @@ TEST(CliIntegrationTest, PublicCommandsKeepTheirDomainResultsWithOneDuration) {
              {"remote", "stat", "demo", "álbum-日本.txt"},
              {"remote", "contents", "demo"},
              {"remote", "contents", "demo", "--audit"},
-             {"remote", "epochs", "demo"},
+             {"remote", "retention", "demo"},
              {"remote", "markers", "demo"},
              {"remote", "objects", "demo"},
              {"remote", "orphans", "demo"},

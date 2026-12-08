@@ -133,6 +133,8 @@ format_compact_summary(const application::ResolveConflictReport& report);
 std::string
 format_compact_summary(const application::InspectionResponse& response);
 std::string
+format_compact_summary(const application::OfflineRecoveryReport& report);
+std::string
 format_compact_summary(const application::DaemonStatusReport& report);
 std::string
 format_compact_summary(const application::DaemonAutostartStatus& status);
@@ -182,6 +184,9 @@ int present(const application::IgnoreInitReport& report, bool quiet = false);
 
 // Displays the result of a remote inspection and returns 0.
 int present(const application::InspectionResponse& response, bool full = false);
+int present(const application::OfflineRecoveryReport& report,
+            bool full = false,
+            bool quiet = false);
 
 // Displays the error and returns 1.
 int present(const application::Error& error);

@@ -1002,19 +1002,21 @@ class CliProcessTest(unittest.TestCase):
         (local / "live.txt").write_text("live-gc-safe", encoding="utf-8")
         self.invoke("sync", "demo")
 
-        # Capture <history>/<gc>/<v1>/<writers> right after sync, before gc
-        # creates the sibling <probes> directory (also 4 path segments deep).
+        # Capture <k2>/<ns8> vault root and its gc writers directory right after sync.
+        vault_dirs = [p for p in (remote / "k2").iterdir() if p.is_dir()]
+        self.assertEqual(len(vault_dirs), 1)
+        vault_root = vault_dirs[0]
         writer_dirs = [
             Path(root_dir)
-            for root_dir, _dirs, _files in os.walk(remote)
-            if len(Path(root_dir).relative_to(remote).parts) == 4
+            for root_dir, _dirs, _files in os.walk(vault_root)
+            if Path(root_dir).name == "writers"
         ]
         self.assertEqual(len(writer_dirs), 1)
         writer_dir = writer_dirs[0]
 
         orphan_id = "a" * 64
         orphan_payload = b"orphan-grace-payload-bytes"
-        (remote / orphan_id).write_bytes(orphan_payload)
+        (vault_root / orphan_id).write_bytes(orphan_payload)
 
         # Default 6h grace period defers freshly created orphan object.
         dry_proc = self.invoke_raw("gc", "demo", "--dry-run", "--json")
@@ -1024,7 +1026,7 @@ class CliProcessTest(unittest.TestCase):
         self.assertEqual(dry_doc["data"]["candidate_objects"], 0)
         self.assertEqual(dry_doc["data"]["deferred_recent_objects"], 1)
         self.assertEqual(dry_doc["data"]["min_age_hours"], 6)
-        self.assertTrue((remote / orphan_id).exists())
+        self.assertTrue((vault_root / orphan_id).exists())
 
         # Explicit --min-age 0 reclaims it cleanly and fsck stays green.
         gc_proc = self.invoke_raw("gc", "demo", "--min-age", "0", "--json")
@@ -1036,10 +1038,10 @@ class CliProcessTest(unittest.TestCase):
         self.assertEqual(gc_doc["data"]["candidate_bytes"], len(orphan_payload))
         self.assertEqual(gc_doc["data"]["removed_bytes"], len(orphan_payload))
         self.assertEqual(gc_doc["data"]["min_age_hours"], 0)
-        self.assertFalse((remote / orphan_id).exists())
+        self.assertFalse((vault_root / orphan_id).exists())
         self.invoke("fsck", "demo")
 
-        # Simulate active writer marker under <history>/<gc>/<v1>/<writers>/<token>
+        # Simulate active writer marker under k2/<ns8>/gc/<v2_4>/writers/<token>
         # and verify [BUSY] text log + remote_busy code without mutating barrier.
         marker = writer_dir / ("0" * 32)
         marker.write_bytes(b"kasumi-gc-v1:writer:" + b"0" * 32)
@@ -1061,21 +1063,13 @@ class CliProcessTest(unittest.TestCase):
         (local / "live.txt").write_text("multi-barrier-cli", encoding="utf-8")
         self.invoke("sync", "demo")
 
-        writer_dirs = [
-            Path(root_dir)
-            for root_dir, _dirs, _files in os.walk(remote)
-            if len(Path(root_dir).relative_to(remote).parts) == 4
-        ]
-        self.assertEqual(len(writer_dirs), 1)
-        writer_dir = writer_dirs[0]
-        # Run an empty live gc so the barriers directory is created under <gc>/<v1>
+        # Run an empty live gc so the barriers directory is created under k2/<ns8>/gc/<v2_4>
         self.invoke("gc", "demo")
-        four_part_dirs = [
+        barrier_dirs = [
             Path(root_dir)
-            for root_dir, _dirs, _files in os.walk(remote)
-            if len(Path(root_dir).relative_to(remote).parts) == 4
+            for root_dir, _dirs, _files in os.walk(remote / "k2")
+            if Path(root_dir).name == "barriers"
         ]
-        barrier_dirs = [d for d in four_part_dirs if d != writer_dir]
         self.assertEqual(len(barrier_dirs), 1)
         barriers_dir = barrier_dirs[0]
         t1 = "1" * 32

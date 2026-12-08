@@ -44,6 +44,10 @@ nlohmann::json start_restore_job(const WebContext& ctx,
                                  WebJobs& jobs,
                                  InspectionRequest request,
                                  const std::function<void()>& on_change = {});
+nlohmann::json start_recovery_job(const WebContext& ctx,
+                                  WebJobs& jobs,
+                                  OfflineRecoveryInput input,
+                                  const std::function<void()>& on_change = {});
 nlohmann::json job_snapshot(WebJobs& jobs);
 std::vector<std::pair<std::string, std::string>>
 active_job_operations(WebJobs& jobs);

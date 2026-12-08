@@ -697,35 +697,39 @@ TEST(CliPresenterTest, PresentsAuthenticatedRemoteFileDownload) {
     EXPECT_EQ(output.find("content-id"), std::string::npos);
 }
 
-TEST(CliPresenterTest, PresentsAuthenticatedEpochChainAndLinks) {
+TEST(CliPresenterTest, PresentsAuthenticatedRetentionAndSteps) {
     const ScopedLanguage lang{Language::Portuguese};
-    RemoteEpochInfo epoch{
-        .vault_id = "vault-id",
-        .sequence = 1,
-        .epoch_id = "epoch-id",
-        .issued_at = 123,
+    RemoteRetentionReport retention{
+        .history_root = "root-hex",
+        .sequence = 2,
+        .retention_id = "ret-id",
         .min_history_depth = 5,
         .min_history_age_hours = 6,
+        .head_count = 1,
         .anchors = {{.commit_id = "commit-id", .height = 9}},
-        .previous_epoch_id = "previous-id",
-        .next_epoch_id = "next-id",
+        .steps = {{.sequence = 2,
+                   .retention_id = "ret-id",
+                   .min_history_depth = 5,
+                   .min_history_age_hours = 6,
+                   .anchor_commitment = "commit-hash"}},
     };
-    const auto list_output = present_out(
-        InspectionResponse{.operation = InspectionOperation::RemoteEpochs,
-                           .payload = RemoteEpochsReport{.epochs = {epoch}}});
-    EXPECT_NE(list_output.find("Epochs remotos: 1"), std::string::npos);
-    EXPECT_NE(list_output.find("Vault ID: vault-id"), std::string::npos);
-    EXPECT_NE(list_output.find("Retenção mínima: 5 commit(s), 6 hora(s)"),
+    const auto output = present_out(
+        InspectionResponse{.operation = InspectionOperation::RemoteRetention,
+                           .payload = std::move(retention)});
+    EXPECT_NE(output.find("Estado de retenção nas HEADs remotas"),
               std::string::npos);
-    EXPECT_NE(list_output.find("commit-id (altura 9)"), std::string::npos);
-    EXPECT_NE(list_output.find("Epoch anterior: previous-id"),
+    EXPECT_NE(output.find("Raiz do histórico: root-hex"), std::string::npos);
+    EXPECT_NE(output.find("Sequência: 2"), std::string::npos);
+    EXPECT_NE(output.find("Retention ID: ret-id"), std::string::npos);
+    EXPECT_NE(output.find("Retenção mínima: 5 commit(s), 6 hora(s)"),
               std::string::npos);
-    EXPECT_NE(list_output.find("Próximo Epoch: next-id"), std::string::npos);
-
-    const auto epoch_output = present_out(InspectionResponse{
-        .operation = InspectionOperation::RemoteEpoch,
-        .payload = RemoteEpochReport{.epoch = std::move(epoch)}});
-    EXPECT_NE(epoch_output.find("Epoch remoto"), std::string::npos);
+    EXPECT_NE(output.find("HEADs autenticadas: 1"), std::string::npos);
+    EXPECT_NE(output.find("commit-id (altura 9)"), std::string::npos);
+    EXPECT_NE(output.find("Cadeia de continuidade da retenção (1):"),
+              std::string::npos);
+    EXPECT_NE(
+        output.find("#2 ret-id (profundidade 5, 6h, compromisso commit-hash)"),
+        std::string::npos);
 }
 
 TEST(CliPresenterTest, PresentsContentInventoryAuditAndDetail) {
@@ -800,10 +804,9 @@ TEST(CliPresenterTest, PresentsEveryPhysicalInspectionReportInPortuguese) {
             .objects = {{.identifier = "commit-órfão",
                          .kind = RemoteOrphanKind::Commit,
                          .removal_candidate = true},
-                        {.identifier = "epoch-protegido",
-                         .kind = RemoteOrphanKind::ProtectedEpoch}}}});
+                        {.identifier = "desconhecido",
+                         .kind = RemoteOrphanKind::Unknown}}}});
     EXPECT_NE(orphans.find("commit lógico órfão"), std::string::npos);
-    EXPECT_NE(orphans.find("Epoch histórico protegido"), std::string::npos);
     EXPECT_NE(orphans.find("não é um plano de GC"), std::string::npos);
 
     const auto writers = present_and_capture(InspectionResponse{
@@ -868,10 +871,9 @@ TEST(CliPresenterTest, PresentsEveryPhysicalInspectionReportInEnglish) {
             .objects = {{.identifier = "orphan-commit",
                          .kind = RemoteOrphanKind::Commit,
                          .removal_candidate = true},
-                        {.identifier = "protected-epoch",
-                         .kind = RemoteOrphanKind::ProtectedEpoch}}}});
+                        {.identifier = "unknown",
+                         .kind = RemoteOrphanKind::Unknown}}}});
     EXPECT_NE(orphans.find("orphan logical commit"), std::string::npos);
-    EXPECT_NE(orphans.find("protected historical Epoch"), std::string::npos);
     EXPECT_NE(orphans.find("not a GC plan"), std::string::npos);
 
     const auto writers = present_and_capture(InspectionResponse{
@@ -901,8 +903,7 @@ TEST(CliPresenterTest, PresentsRemoteLookupErrors) {
                             InspectionErrorCode::RemotePathIsDirectory,
                             InspectionErrorCode::RemoteContentNotFound,
                             InspectionErrorCode::RemoteContentInvalid,
-                            InspectionErrorCode::DestinationFailure,
-                            InspectionErrorCode::RemoteEpochNotFound}) {
+                            InspectionErrorCode::DestinationFailure}) {
         const auto error_output = present_out(
             InspectionError{.operation = InspectionOperation::RemoteStat,
                             .code = code,
@@ -3009,8 +3010,9 @@ TEST(CliPresenterTest, PresentsJsonDiagnosticsIgnoreProfileTestAndKey) {
         .ready = true,
         .vault_state = RemoteVaultState::AuthenticatedVault,
         .head_count = 1U,
-        .epoch_sequence = 2U,
-        .epoch_id = std::string(64, 'c'),
+        .history_root = std::string(64, 'b'),
+        .retention_sequence = 2U,
+        .retention_id = std::string(64, 'c'),
         .detail = "authenticated vault ok",
     };
     const auto test_ok_json = kasumi::test::capture_stdout([&] {
@@ -3342,5 +3344,58 @@ TEST(CliPresenterTest,
         EXPECT_EQ(
             first_deferred,
             gc_out.rfind("recent or timestamp-missing objects deferred."));
+    }
+
+    // K2 OfflineRecoveryReport text + JSON presenter
+    {
+        const ScopedLanguage english{Language::English};
+        OfflineRecoveryReport report{
+            .dry_run = true,
+            .source_location = "/tmp/vault",
+            .destination_path = "/tmp/out",
+            .objects_scanned = 4,
+            .loose_files_recovered = 1,
+            .pack_members_recovered = 1,
+            .chunked_files_recovered = 1,
+            .skipped_history_objects = 1,
+            .duplicate_contents_deduplicated = 1,
+            .total_recovered_bytes = 2048,
+            .recovered_files = {{.kind = OfflineRecoveryItemKind::PackMember,
+                                 .object_identifier = "k2/ns/pack",
+                                 .aux_filename = "doc.txt",
+                                 .output_relative_path = "doc.txt",
+                                 .logical_hash = std::string(64, 'a'),
+                                 .size = 128}},
+            .issues = {{.object_identifier = "k2/ns/broken",
+                        .kind = "missing_chunks",
+                        .detail = "1 chunk(s) absent",
+                        .missing_chunks = 1}},
+        };
+        EXPECT_EQ(kasumi::cli::format_compact_summary(report),
+                  "dry-run: 3 file(s) (2 KB), 1 issue(s)");
+        const auto text_out = kasumi::test::capture_stdout([&] {
+            EXPECT_EQ(kasumi::cli::present(report, true, false), 0);
+        });
+        EXPECT_NE(text_out.find("Offline K2 vault recovery preview:"),
+                  std::string::npos);
+        EXPECT_NE(text_out.find("Loose files recovered: 1"), std::string::npos);
+        EXPECT_NE(text_out.find("Micro-Pack members recovered: 1"),
+                  std::string::npos);
+        EXPECT_NE(text_out.find("Chunked Anchor files recovered: 1"),
+                  std::string::npos);
+        EXPECT_NE(text_out.find("doc.txt"), std::string::npos);
+        EXPECT_NE(text_out.find("Recovery issues (1):"), std::string::npos);
+
+        const auto json_out = kasumi::test::capture_stdout([&] {
+            EXPECT_EQ(kasumi::cli::present_json_offline_recovery(
+                          report, std::chrono::milliseconds{2}, false),
+                      0);
+        });
+        EXPECT_NE(json_out.find("\"command\":\"recovery\""), std::string::npos);
+        EXPECT_NE(json_out.find("\"pack_members_recovered\":1"),
+                  std::string::npos);
+        EXPECT_NE(json_out.find("\"kind\":\"pack_member\""),
+                  std::string::npos);
+        EXPECT_NE(json_out.find("\"missing_chunks\":1"), std::string::npos);
     }
 }

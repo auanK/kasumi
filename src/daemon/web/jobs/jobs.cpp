@@ -47,10 +47,10 @@ Json compact_job_summary(const WebJob& job) {
                                     "deferred_recent_objects",
                                     "removed_objects",
                                     "removed_bytes",
-                                    "epoch_advanced",
-                                    "epoch_advancement_planned",
-                                    "target_epoch_sequence",
-                                    "target_epoch_id",
+                                    "retention_advanced",
+                                    "retention_advancement_planned",
+                                    "target_retention_sequence",
+                                    "target_retention_id",
                                     "planned_pruned_commits",
                                     "live_small_blobs",
                                     "dirty_packs_detected",
@@ -69,7 +69,13 @@ Json compact_job_summary(const WebJob& job) {
                                     "lock_busy",
                                     "file_count",
                                     "directory_count",
-                                    "total_bytes"});
+                                    "total_bytes",
+                                    "objects_scanned",
+                                    "loose_files_recovered",
+                                    "pack_members_recovered",
+                                    "chunked_files_recovered",
+                                    "total_recovered_bytes",
+                                    "issues_count"});
     Json summary = Json::object();
     for (const char* key : kSummaryKeys) {
         if (const auto it = job.result.find(key); it != job.result.end())
@@ -440,6 +446,7 @@ enqueue_job(const WebContext& ctx,
             WebJobs& jobs,
             const std::string& name,
             std::string_view operation,
+            bool dry_run,
             JobRequest request,
             Run run,
             const std::function<void()>& on_change) {
@@ -453,7 +460,11 @@ enqueue_job(const WebContext& ctx,
             if (row.state == "running") {
                 if (row.profile == name)
                     throw HttpError{409,
-                                    "another job is running for this profile",
+                                    name.empty()
+                                        ? "another recovery job is already "
+                                          "running"
+                                        : "another job is running for this "
+                                          "profile",
                                     "lock_busy",
                                     row.operation};
                 ++active;
@@ -476,7 +487,7 @@ enqueue_job(const WebContext& ctx,
         job.profile = name;
         job.operation = operation;
         job.state = "running";
-        job.dry_run = request.dry_run;
+        job.dry_run = dry_run;
         job.started_at = now_unix_seconds();
         job.started_steady = std::chrono::steady_clock::now();
         job.duration_ms = -1;
@@ -499,6 +510,73 @@ enqueue_job(const WebContext& ctx,
     if (on_change)
         on_change();
     return {created_id, std::move(created_payload)};
+}
+
+void run_recovery_job(const WebContext& ctx,
+                      WebJobs& jobs,
+                      std::uint64_t id,
+                      OfflineRecoveryInput input,
+                      std::shared_ptr<std::stop_source> job_stop,
+                      const std::function<void()>& on_change) {
+    Json result;
+    std::string state = "failed";
+    std::stop_callback master_forward{ctx.stop, [&] {
+                                          if (job_stop)
+                                              job_stop->request_stop();
+                                      }};
+    const std::stop_token effective_stop =
+        job_stop ? job_stop->get_token() : ctx.stop;
+    struct CredsGuard {
+        Credentials& creds;
+        ~CredsGuard() noexcept {
+            wipe_credentials(creds);
+        }
+    } creds_guard{input.credentials};
+    try {
+        input.on_progress = [&](const ExecutionProgress& p) {
+            update_job_progress(jobs, id, p, on_change);
+        };
+        input.stop_token = effective_stop;
+        auto response = recover_offline_vault(std::move(input));
+        if (response) {
+            result = *response;
+            result["issues_count"] = response->issues.size();
+            state = "completed";
+        } else {
+            const auto& err = response.error();
+            const auto code = classify_inspection_job_error_code(err);
+            if (effective_stop.stop_requested() || code == "cancelled") {
+                state = "cancelled";
+                result = {{"cancelled", true},
+                          {"code", "cancelled"},
+                          {"error", err.detail}};
+            } else {
+                result = {{"code", code == "restore_failed"
+                                       ? "recovery_failed"
+                                       : code},
+                          {"error", err.detail}};
+            }
+        }
+    } catch (const HttpError& err) {
+        result = {{"code", err.code.empty() ? "recovery_failed" : err.code},
+                  {"error", err.message}};
+    } catch (...) {
+        result = {{"code", "recovery_failed"},
+                  {"error", "offline recovery job failed"}};
+    }
+    {
+        std::lock_guard lock(jobs.mutex);
+        auto& row = jobs.rows.at(id);
+        row.state = std::move(state);
+        row.finished_at = now_unix_seconds();
+        row.duration_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - row.started_steady)
+                .count();
+        row.result = std::move(result);
+    }
+    if (on_change)
+        on_change();
 }
 
 } // namespace
@@ -526,8 +604,10 @@ void register_job_routes(httplib::Server& server,
         auto profiles = require(list_profiles(ctx.environment));
         if (std::ranges::find(profiles, name, &Profile::name) == profiles.end())
             throw HttpError{404, "profile not found"};
+        const bool dry_run = request.dry_run;
         auto [created_id, created_payload] = enqueue_job(
-            ctx, jobs, name, operation, std::move(request), run_job, on_change);
+            ctx, jobs, name, operation, dry_run, std::move(request), run_job,
+            on_change);
         res.status = 202;
         res.set_header("Location", "/v1/jobs/" + std::to_string(created_id));
         res.set_content(created_payload.dump(), "application/json");
@@ -597,12 +677,30 @@ Json start_restore_job(const WebContext& ctx,
     auto profiles = require(list_profiles(ctx.environment));
     if (std::ranges::find(profiles, name, &Profile::name) == profiles.end())
         throw HttpError{404, "profile not found", "profile_not_found"};
+    const bool dry_run = request.dry_run;
     return enqueue_job(ctx,
                        jobs,
                        name,
                        "restore",
+                       dry_run,
                        std::move(request),
                        run_restore_job,
+                       on_change)
+        .second;
+}
+
+Json start_recovery_job(const WebContext& ctx,
+                        WebJobs& jobs,
+                        OfflineRecoveryInput input,
+                        const std::function<void()>& on_change) {
+    const bool dry_run = input.request.dry_run;
+    return enqueue_job(ctx,
+                       jobs,
+                       std::string{},
+                       "recovery",
+                       dry_run,
+                       std::move(input),
+                       run_recovery_job,
                        on_change)
         .second;
 }
