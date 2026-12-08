@@ -1266,7 +1266,7 @@ int present_json(std::string_view profile_name,
 int present_json(std::string_view profile_name,
                  const application::InspectionResponse& response,
                  std::chrono::nanoseconds duration,
-                 bool full) {
+                 bool /*full*/) {
     const auto cmd = inspection_command_name(response.operation);
     auto doc = make_envelope(cmd, profile_name, true, 0, duration);
     if (const auto* summary =

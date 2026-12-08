@@ -222,35 +222,40 @@ void show_context_menu(SystemTrayStateImpl& impl) noexcept {
     }
 
     const UINT autostart_flags =
-        MF_STRING | (state.autostart_enabled ? MF_CHECKED : MF_UNCHECKED) |
-        (state.autostart_supported ? MF_ENABLED : MF_GRAYED);
+        static_cast<UINT>(MF_STRING) |
+        static_cast<UINT>(state.autostart_enabled ? MF_CHECKED : MF_UNCHECKED) |
+        static_cast<UINT>(state.autostart_supported ? MF_ENABLED : MF_GRAYED);
     AppendMenuW(menu, autostart_flags, kCmdAutostart, L"Autostart");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, static_cast<UINT>(MF_SEPARATOR), 0, nullptr);
     AppendMenuW(menu,
-                MF_STRING | (state.daemon_running ? MF_GRAYED : MF_ENABLED),
+                static_cast<UINT>(MF_STRING) |
+                    static_cast<UINT>(state.daemon_running ? MF_GRAYED : MF_ENABLED),
                 kCmdStart,
                 L"Start Kasumi");
     AppendMenuW(menu,
-                MF_STRING | (state.daemon_running ? MF_ENABLED : MF_GRAYED),
+                static_cast<UINT>(MF_STRING) |
+                    static_cast<UINT>(state.daemon_running ? MF_ENABLED : MF_GRAYED),
                 kCmdStop,
                 L"Stop Kasumi");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdOpenWeb, L"Open Kasumi");
-    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"Open Config Folder");
-    AppendMenuW(menu, MF_STRING, kCmdShowLogs, L"Show Logs");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
+    AppendMenuW(menu, static_cast<UINT>(MF_SEPARATOR), 0, nullptr);
+    AppendMenuW(menu, static_cast<UINT>(MF_STRING), kCmdOpenWeb, L"Open Kasumi");
+    AppendMenuW(menu, static_cast<UINT>(MF_STRING), kCmdOpenConfig, L"Open Config Folder");
+    AppendMenuW(menu, static_cast<UINT>(MF_STRING), kCmdShowLogs, L"Show Logs");
+    AppendMenuW(menu, static_cast<UINT>(MF_SEPARATOR), 0, nullptr);
+    AppendMenuW(menu, static_cast<UINT>(MF_STRING), kCmdExit, L"Exit");
 
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd);
-    const UINT selected = TrackPopupMenuEx(
+    const BOOL raw_selected = TrackPopupMenuEx(
         menu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        static_cast<UINT>(TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY),
         pt.x,
         pt.y,
         hwnd,
         nullptr);
+    const UINT selected =
+        raw_selected > 0 ? static_cast<UINT>(raw_selected) : 0U;
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     impl.menu_open = false;

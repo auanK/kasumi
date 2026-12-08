@@ -2,6 +2,7 @@
 
 #include "history_storage/remote_layout.hpp"
 
+#include <algorithm>
 #include <array>
 #include <gtest/gtest.h>
 #include <string>

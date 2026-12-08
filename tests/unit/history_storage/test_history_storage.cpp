@@ -8,6 +8,7 @@
 #include "kasumi/test/history_timestamp_fixture.hpp"
 #include "platform/cancellation.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>

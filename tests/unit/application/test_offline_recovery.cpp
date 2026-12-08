@@ -376,7 +376,6 @@ TEST(OfflineRecoveryTest,
     write_binary(path_a, bytes_a);
     write_binary(path_b, bytes_b);
 
-    const auto hash_a = *kasumi::crypto::content::hash_file(path_a);
     const auto hash_b = *kasumi::crypto::content::hash_file(path_b);
 
     // Put raw objects directly into a flat directory without k2/<ns>/objects/.

@@ -111,23 +111,6 @@ kasumi::Snapshot make_tree(std::initializer_list<kasumi::NodeRow> rows) {
     return tree;
 }
 
-std::vector<std::uint8_t> hex_bytes(std::string_view text) {
-    const auto nibble = [](char value) -> std::uint8_t {
-        if (value >= '0' && value <= '9') {
-            return static_cast<std::uint8_t>(value - '0');
-        }
-        return static_cast<std::uint8_t>(value - 'a' + 10);
-    };
-    EXPECT_EQ(text.size() % 2, 0U);
-    std::vector<std::uint8_t> result;
-    result.reserve(text.size() / 2);
-    for (std::size_t index = 0; index < text.size(); index += 2) {
-        result.push_back(static_cast<std::uint8_t>((nibble(text[index]) << 4) |
-                                                   nibble(text[index + 1])));
-    }
-    return result;
-}
-
 kasumi::history::LoadedCommit load_commit(kasumi::history::Commit commit) {
     auto id = compute_id(commit);
     EXPECT_TRUE(id.has_value());
@@ -166,11 +149,6 @@ void expect_resolution_publishable(const Resolution& resolution) {
 const kasumi::NodeRow* row_at(const kasumi::Snapshot& tree,
                               std::string_view path) {
     return kasumi::find_row(tree, path);
-}
-
-LoadedCommit make_loaded_empty_bootstrap() {
-    const auto commit = make_empty_bootstrap().value();
-    return load_commit(commit);
 }
 
 void expect_same_snapshot(const kasumi::Snapshot& left,

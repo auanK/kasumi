@@ -15,6 +15,7 @@
 #include "core/history.hpp"
 #include "platform/cancellation.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>

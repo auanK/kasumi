@@ -9,6 +9,7 @@
 #include "history_storage/remote_layout.hpp"
 #include "platform/clock.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>

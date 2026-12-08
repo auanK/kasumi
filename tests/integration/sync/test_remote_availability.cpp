@@ -24,6 +24,7 @@
 #include "state_storage/database.hpp"
 #include "transport/transport.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>

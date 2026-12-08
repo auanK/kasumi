@@ -21,6 +21,7 @@
 #include "state_storage/database.hpp"
 #include "transport/transport.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
