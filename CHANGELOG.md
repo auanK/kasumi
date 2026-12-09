@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-09
+
+### Fixed
+
+- Web UI Offline Recovery modal now fetches the full job result (`GET /v1/jobs/:id`) when the SSE status stream delivers a compact terminal summary without `result`, fixing the display of `0` recovered files / empty-result message and surfacing real SSE failure errors (with fallback to `summary`).
+- Daemon SSE compact job summaries now include `duplicate_contents_deduplicated` for offline recovery jobs.
+- Offline recovery now reports corrupted-header 64-hex objects as `corrupted_object` issues when scanning a flat `objects/` directory directly.
+- Release smoke tests now write the ephemeral Web UI listener config to `web/web.json`.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
@@ -35,4 +44,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automation and diagnostics tooling: live terminal progress (speeds, ETA, stages), `--quiet`, `--lang en|pt-BR`, `--json`, timestamped `--log-file` (plain text and NDJSON), `kasumi diagnostics`, and shell completions (`bash`, `zsh`, `fish`, `powershell`).
 - Native Windows x86_64 (`.msi`, `.zip`) and Linux x86_64 (`.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`) packages with `SHA256SUMS.txt` and GitHub build provenance attestations (`GPL-3.0-only`).
 
+[0.1.1]: https://github.com/auanK/kasumi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/auanK/kasumi/releases/tag/v0.1.0

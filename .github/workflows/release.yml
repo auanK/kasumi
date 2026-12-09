@@ -142,8 +142,8 @@ jobs:
           env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$tmp/no-bus" XDG_CONFIG_HOME="$tmp/cfg" \
             KASUMI_LANG=en ./build/kasumi list | grep -q "smoke"
 
-          mkdir -p "$tmp/webcfg/kasumi"
-          printf '{"port":0}\n' > "$tmp/webcfg/kasumi/web.json"
+          mkdir -p "$tmp/webcfg/kasumi/web"
+          printf '{"port":0}\n' > "$tmp/webcfg/kasumi/web/web.json"
           cleanup_smoke() {
             XDG_CONFIG_HOME="$tmp/webcfg" ./build/kasumi stop >/dev/null 2>&1 || true
             rm -rf "$tmp"
@@ -369,7 +369,7 @@ jobs:
           & $exe --help
           if ($LASTEXITCODE -ne 0) { throw "Binary smoke test --help failed with code $LASTEXITCODE" }
           $tmpAppData = Join-Path $env:RUNNER_TEMP ("kasumi-smoke-" + [guid]::NewGuid().ToString("N"))
-          $cfgDir = Join-Path $tmpAppData "kasumi"
+          $cfgDir = Join-Path $tmpAppData "kasumi\web"
           New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $cfgDir "web.json"), '{"port":0}')
           $prevAppData = $env:APPDATA
