@@ -1,0 +1,69 @@
+# Kasumi vault protocol (v1)
+
+## Scope
+
+Kasumi synchronizes directory snapshots between independently running clients through a passive object store. The unit of publication is a commit containing a canonical snapshot, its permanent vault `history_root`, and its storage manifest. The unit of trust is a vault: all devices holding its master key have the same authority. The design allows concurrent branches, verifies their contents on clients, makes interrupted local operations recoverable, and allows independent offline file recovery without protocol history.
+
+This contract fixes the externally observable rules for Protocol v1 clients (`objects/`, `commits/`, `heads/`, `gc/` vault layout). Application releases and protocol revisions have separate numbering. A change in scheduling, parallelism, UI, cache layout, or storage provider can ship independently if it preserves the rules below.
+
+## Participants and assumptions
+
+| Participant | Assumption | Consequence if the assumption fails |
+|---|---|---|
+| Client | Trusted executable, OS account, cryptographic implementation and local checkpoint. One cooperating Kasumi operation holds the profile lock for mutation. | A key holder can author arbitrary valid history. Device names and timestamps cannot establish individual authorship. Local applications can edit files while Sync holds the lock. |
+| Object store | For coordination, successful publication of an object is visible to subsequent GET and prefix LIST on **other devices**. Listings cover all entries in the relevant namespace. An object read yields a complete version or an error. | A stale, incomplete or equivocal listing can hide a peer, a branch, or an entire newer history. A client-side visibility probe can detect some violations. It cannot certify global consistency. |
+| Operator | One vault key per destination. Initialize a new destination with one device. Serialize destructive maintenance across devices and exclude out-of-band writers during it. | A writer that ignores a barrier, a forced removal of a live marker, or another tool deleting objects can invalidate a previously correct plan. |
+
+The remote provider can read object lengths, identifiers, access times, control records and publication patterns. A client can authenticate the bytes it receives. The provider can withhold all copies of valid bytes, replay a previously valid view or present different views to different readers. A new client has no independent freshness witness. A returning client has the checks afforded by its retained local state. Independent backups are required for recovery from storage loss or a compromised vault key. [Security model](../security.md)
+
+## Identities and formats
+
+The CLI, daemon scheduler and authenticated Web API are entry points into the same local application. A browser session authorizes requests to that daemon. On storage, its operations use the profile's vault key (except zero-profile offline recovery `kasumi recovery` / `POST /v1/recovery`, which operates directly on a remote/vault source with credentials). A queued job, watcher notification, warm transport or cached listing cannot substitute for the profile lock or publication checks. The local and rclone backends share the remote object contract. Their filesystem primitives and provider capabilities differ. [Application and runtime](application-and-runtime.md) · [HTTP API](../http-api.md) · [Transport](transport.md)
+
+| Object | Stable interpretation |
+|---|---|
+| Self-describing encrypted files (`KASUMI\x01\x00`) | Every content object binds its 1-byte `FilePurpose` in the header AD (`LooseFile = 0`, `Chunk = 1`, `Anchor = 2`, `Pack = 3`, `History = 4`, `Head = 5`), allowing any vault payload to be decrypted and verified standalone. |
+| Loose file (`KLOS` v1) & FastCDC Anchor (`KANC` v1) | Loose payloads prepend an authenticated `KLOS` v1 header with auxiliary recovery filename hints. Files `> 8 MiB` embed one deterministically selected chunk plus the full ordered reconstruction recipe (`aux_filename`, `file_hash`, `chunks[]`) inside `KANC` v1 (`FilePurpose::Anchor`) alongside `FilePurpose::Chunk` objects. |
+| Micro-Pack (`KPAK` v1) | Consolidated small-file bundle (`FilePurpose::Pack`) recording `(logical_hash, offset, size, aux_filename)` per member and deterministic `pack_hash`. |
+| Commit (`KCOM` v1) | Canonical `KCOM` v1 bytes bind `history_root`, a complete snapshot, sorted parents, height, timestamp, authorship, and manifest. Keyed BLAKE3 Commit ID (`IdentifierPurpose::Commit`) identifies those bytes; Ciphertext ID identifies one encrypted physical variant. |
+| Self-sufficient HEAD (`KHED` + `KRET`) | Encrypted `FilePurpose::Head` object at `heads/<head-id>-<ct16>` binding `commit_id`, `ciphertext_id`, `history_root`, and an authenticated retention continuity chain (`KRET`: policy, historical `anchor_commitment` steps, and current frontier `anchors[]`). |
+| Local recovery and execution log | The authenticated local journal (`db.sqlite` schema v1 + encrypted journal) records intended work and durable progress. Execution traceability (`local_executions`) is stored strictly per device in `db.sqlite`. |
+
+Canonical field order, integer encoding, path validation, BLAKE3 identifier derivations, domain separation, and decoder bounds are interoperability requirements. Upload batching, compression decisions within a supported encoding, and pack composition can change while valid manifests remain readable. Changing an identifier derivation creates a different object namespace. [Data model](data-model.md) · [Remote layout and publication](remote-layout.md) · [Journal format](transaction-journal.md)
+
+## Protocol transitions
+
+Each daemon requires sole ownership of every address it binds. With Web configured for `127.0.0.1` and port zero, one daemon can serve IPC and browser clients on its own ephemeral socket. If another listener owns the configured address, startup fails before the daemon publishes discovery metadata. [HTTP API](../http-api.md)
+
+1. **Bootstrap.** The initializer registers a writer before executing a parentless publication. At admission it must see its own writer as the only writer and read fresh HEAD and commit listings (`heads/` and `commits/` empty). The initializer derives/records the vault's immutable `history_root` inside Commit 0 and publishes HEAD 0 with genesis `KRET` retention (`sequence = 0`). An unexpected HEAD or commit stops publication. On a backend with the visibility properties above, a later overlapping initializer sees either the active writer or the published HEAD and avoids splitting history roots.
+2. **Observe and plan.** A returning client loads its local base (`commit_id`, `history_root`, `head_object_id`, `retention_id`, `retention_sequence`) and authenticates the observed HEADs and reachable commit DAG. All observed `HEAD` objects must agree on a single `history_root` and compatible `KRET` retention prefixes (`select_retention_consensus`). Missing remote history when a local checkpoint exists is a conflict. Failures and cancelled requests preserve uncertainty. Missing required payloads can leave pending materializations; they do not authorize deletion. [Synchronization](synchronization.md)
+3. **Publish.** Verify required content (`LooseFile`, `KPAK` v1, `KANC` v1 + `Chunk`) and the commit representation (`KCOM` v1), then seal, publish, and verify the self-sufficient HEAD (`KHED` + `KRET`), and finally update SQLite `StoredState` (`history_root`, `head_object_id`, `retention_id`, `retention_sequence`). Concurrent writers publish independent commits and HEADs carrying compatible retention state; later reconciliation resolves logical heads cleanly. An offline device returning with its local base strictly behind an advanced retention frontier retains its expired base tree read-only to fast-forward untouched remote updates while preserving local edits and never emitting deletions from the expired base alone. [History and concurrency](history-and-concurrency.md) · [Reconciliation](reconciliation.md)
+4. **Recover.** Use the authenticated local journal and observed publication evidence to choose rollback, roll-forward, or stop for uncertainty. A peer can prune an obsolete HEAD between remote publication and local cleanup; recovery validates ancestry and consensus retention continuity before finishing.
+5. **Retain.** Ordinary Sync keeps `RetentionAdvancementPolicy::DeferMultiWriter` on established vaults: writers never race to advance the retention sequence during normal synchronization, while adopting consensus retention advancements already published in HEADs. Retention frontier advancement (`KRET` `sequence -> N+1`) happens inside [`kasumi gc`](garbage-collection.md) under the cooperative maintenance barrier by publishing a new HEAD carrying the updated `KRET` sequence when superseded commits satisfy both `min_history_depth` (default `5`) and `min_history_age_hours` (default `6h` measured from `superseded_at` against `min(local_now, barrier_remote_now)`), protecting merge bases of unreconciled heads and active branches.
+6. **Maintain & Offline Recover.** Fsck verifies observations and content payloads. GC advances HEAD-embedded retention when eligible and removes only globally validated orphans/redundant variants/expired unreachable commits under the cooperative barrier (`--dry-run` simulates retention advancement in memory without writing HEADs or deleting objects). Repack consolidates `KPAK` v1 packs (`--reclaim-dirty` supported) and publishes a tree-preserving commit/HEAD without remote deletions. Independently of Sync/GC, `kasumi recovery` / `POST /v1/recovery` decrypts all self-describing content objects directly from vault storage without commits, HEADs, profiles, or local databases. [Fsck](fsck.md) · [GC](garbage-collection.md) · [Repack](repack.md)
+
+## Failure cases and accepted costs
+
+Verification at publication can use a provider-reported physical hash (or sequential read on local filesystems), with verified readback as a fallback. Accepting an observed Commit or HEAD requires client-side XChaCha20-Poly1305 AEAD + BLAKE3 authentication. [Remote verification](remote-layout.md)
+
+Three invariants connect the transitions:
+
+- **Publication.** Every published HEAD references a verified commit ciphertext representation and carries an authenticated `history_root` + `KRET` state. Publication order lets any reader discover commit and retention atomically from a single HEAD object.
+- **Continuity.** A client's local `(history_root, retention_sequence, retention_id)` checkpoint must appear as a valid prefix of the remote consensus `VerifiedRetention` (`matches_checkpoint`). Matching sequence numbers alone or mixing `history_root` values fails closed. [History and concurrency](history-and-concurrency.md)
+- **Collection.** Start at every valid HEAD object, walk parent edges to the consensus retention anchors, and mark required commit variants and manifest-referenced objects. Never delete active HEAD-referenced variants or active control records; classify orphans, redundant variants, and expired commits strictly behind retention anchors only after passing dual-clock grace checks. [GC](garbage-collection.md)
+
+The current graph reader permits `4,096` loaded commits, `4,096` levels of graph depth, and `64` HEADs; an individual commit permits `32` parents, and retention permits `64` boundary anchors. Running `kasumi gc` regularly keeps the reachable DAG well within `4,096` commits. [Graph limits](../../include/core/history.hpp)
+
+| Observable situation | Required outcome | Cost or boundary |
+|---|---|---|
+| Two devices observe an empty vault destination | Refuse competing genesis admission via single-writer bootstrap check. Reobserve after peer finishes. | Temporary retry needed if two devices initialize simultaneously. |
+| Two writers publish different children on an established vault | Both children publish distinct HEADs (`<head-id>-<ct16>`). Later Sync reconciles both logical heads cleanly. | Branches and conflict artifacts consume space until merged. |
+| A returning device supplies a local `history_root`/`retention_id` checkpoint and remote storage lists no HEADs | Fail closed (`StorageHistoryRegression`). Preserve local accepted state. | Empty listing cannot distinguish loss, suppression, or misconfiguration. |
+| Two HEADs carry different `history_root`s or incompatible `KRET` histories at the same step | Fail closed (`Conflict`). Do not advance state or delete objects. | Prevents silent vault cross-contamination or forked retention histories. |
+| Commits/HEADs/DBs are completely lost while content objects remain intact | Operator runs `kasumi recovery <vault> <dst>` (or Web UI Offline Recovery) using credentials alone. | Filename metadata comes from encrypted auxiliary names inside `KLOS`/`KPAK`/`KANC`; historical multi-version trees are flattened by unique logical content. |
+
+## Evaluation and test vectors
+
+Protocol v1 interoperability and regression suites (`tests/unit/crypto/`, `tests/unit/history_storage/`, `tests/unit/application/test_offline_recovery.cpp`, `tests/integration/sync/`, `tests/integration/contracts/`, and `tests/integration/daemon/`) cover key/identifier domain separation, `KLOS`/`KPAK`/`KANC` v1 codecs, `KHED` + `KRET` consensus & continuity, `DeferMultiWriter` vs GC advancement, offline recovery without history, and failure recovery on controlled local/rclone backends. [Build and test](../build-and-test.md)
+
+The organization into system model, security assumptions and evaluation follows the supplied UPSS paper as a reference for exposition. Kasumi's shared vault key, commit DAG, HEAD-embedded retention, and maintenance contract are described and tested independently. [Bozorgi, Soleimani Jadidi and Anderson, *UPSS: a User-centric Private Storage System with its applications*, arXiv:2403.15884v1](https://arxiv.org/abs/2403.15884v1)

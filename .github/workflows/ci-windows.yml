@@ -1,0 +1,387 @@
+name: CI - Windows
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  webui:
+    name: Web UI (Vitest + Vite)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test and Build Web UI
+        shell: powershell
+        run: |
+          Push-Location web
+          try {
+            npm ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Web UI build
+        uses: actions/upload-artifact@v7
+        with:
+          name: webui-dist
+          path: web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  msvc:
+    name: MSVC 2022 (Release)
+    needs: webui
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Exclude build and temp paths from Windows Defender
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion: $($_.Exception.Message)"
+          }
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\kasumi-fc-cache
+          key: fetchcontent-windows-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache (MSVC 2022 Release)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\ccache-windows-msvc-release
+          key: ccache-windows-msvc-release-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-msvc-release-
+            ccache-windows-msvc-
+
+      - name: Install ccache
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'ccache-4.14.3-windows-x86_64.zip'
+            $url = 'https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip'
+            $expected = 'c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd'
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "ccache SHA-256 mismatch: expected $expected, got $actual"
+            }
+            $extractDir = Join-Path $env:RUNNER_TEMP 'ccache-dist'
+            Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+            $ccacheDir = (Get-ChildItem -Path $extractDir -Filter 'ccache.exe' -Recurse | Select-Object -First 1).Directory.FullName
+            $ccacheDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Display tool versions
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vsPath "Common7\Tools\Launch-VsDevShell.ps1") -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $vsCmakeDir = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+          $vsNinjaDir = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if (Test-Path $vsCmakeDir) { $env:PATH = "$vsCmakeDir;$vsNinjaDir;$env:PATH" }
+          cl
+          cmake --version
+          ninja --version
+          ccache --version
+
+      - name: Download Web UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist
+          path: web/dist
+
+      - name: Build (Release)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vsPath "Common7\Tools\Launch-VsDevShell.ps1") -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $vsCmakeDir = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+          $vsNinjaDir = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if (Test-Path $vsCmakeDir) { $env:PATH = "$vsCmakeDir;$vsNinjaDir;$env:PATH" }
+          $fcCache = ($env:RUNNER_TEMP -replace '\\', '/') + '/kasumi-fc-cache'
+          $env:CCACHE_DIR = ($env:RUNNER_TEMP -replace '\\', '/') + '/ccache-windows-msvc-release'
+          $env:CCACHE_BASEDIR = ($env:GITHUB_WORKSPACE -replace '\\', '/')
+          $env:CCACHE_NOHASHDIR = '1'
+          $env:CCACHE_MAXSIZE = '2G'
+          cmake -S . -B build-ci-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+            "-DKASUMI_FETCHCONTENT_CACHE_DIR=$fcCache" `
+            -DKASUMI_ENABLE_IPO=OFF `
+            -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-ci-release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ccache -s
+
+      - name: Run Tests (Release)
+        shell: powershell
+        run: |
+          $origTemp = $env:TEMP
+          $origTmp = $env:TMP
+          $fastTemp = Join-Path $env:RUNNER_TEMP 'ctest-tmp'
+          New-Item -ItemType Directory -Force -Path $fastTemp | Out-Null
+          $env:TEMP = $fastTemp
+          $env:TMP = $fastTemp
+          ctest --test-dir build-ci-release --output-on-failure --parallel $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:TEMP = $origTemp
+          $env:TMP = $origTmp
+          ctest --test-dir build-ci-release -R '^PrivateStorageTest\.AtomicWritePreservesOpenReaderSnapshot$' --output-on-failure --no-tests=error
+
+  gcc:
+    name: GCC (MSYS2 UCRT64)
+    needs: webui
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: gcc
+      CXX: g++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Exclude build and temp paths from Windows Defender
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion: $($_.Exception.Message)"
+          }
+
+      - name: Configure MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ccache
+            git
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\kasumi-fc-cache
+          key: fetchcontent-windows-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache (MSYS2 UCRT64)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\ccache-msys2-gcc
+          key: ccache-windows-msys2-gcc-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-msys2-gcc-
+
+      - name: Verify MSYS2 toolchain
+        run: |
+          test "$MSYSTEM" = "UCRT64"
+
+          command -v gcc
+          command -v g++
+          command -v cmake
+          command -v ninja
+          command -v ccache
+
+          gcc --version
+          g++ --version
+          cmake --version
+          ninja --version
+          ccache --version
+
+          for tool in gcc g++ cmake ninja ccache; do
+            tool_path=$(command -v "$tool")
+            echo "$tool path: $tool_path"
+            case "$tool_path" in
+              /ucrt64/bin/*) ;;
+              *)
+                echo "ERROR: $tool is not from /ucrt64/bin/ (found: $tool_path)" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Download Web UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist
+          path: web/dist
+
+      - name: Build (Release)
+        run: |
+          FC_CACHE="$(cygpath -m "$RUNNER_TEMP")/kasumi-fc-cache"
+          export CCACHE_DIR="$(cygpath -m "$RUNNER_TEMP")/ccache-msys2-gcc"
+          export CCACHE_BASEDIR="$(cygpath -m "$GITHUB_WORKSPACE")"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_MAXSIZE=2G
+          cmake --preset default -DBUILD_TESTING=ON \
+            -DKASUMI_FETCHCONTENT_CACHE_DIR="$FC_CACHE" \
+            -DKASUMI_ENABLE_IPO=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset default
+          ccache -s
+
+      - name: Run Tests (Release)
+        run: |
+          ctest --test-dir build --output-on-failure --parallel $(nproc)
+          TMP="${ORIGINAL_TMP:-$TMP}" TEMP="${ORIGINAL_TEMP:-$TEMP}" \
+            ctest --test-dir build -R '^PrivateStorageTest\.AtomicWritePreservesOpenReaderSnapshot$' --output-on-failure --no-tests=error
+
+  clang64:
+    name: Clang (MSYS2 CLANG64)
+    needs: webui
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Exclude build and temp paths from Windows Defender
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion: $($_.Exception.Message)"
+          }
+
+      - name: Configure MSYS2 (CLANG64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ccache
+            mingw-w64-clang-x86_64-python
+            git
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\kasumi-fc-cache
+          key: fetchcontent-windows-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache (MSYS2 CLANG64)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\ccache-msys2-clang
+          key: ccache-windows-msys2-clang-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-msys2-clang-
+
+      - name: Verify MSYS2 toolchain
+        run: |
+          test "$MSYSTEM" = "CLANG64"
+
+          command -v clang
+          command -v clang++
+          command -v cmake
+          command -v ninja
+          command -v ccache
+
+          clang --version
+          clang++ --version
+          cmake --version
+          ninja --version
+          ccache --version
+
+          for tool in clang clang++ cmake ninja ccache; do
+            tool_path=$(command -v "$tool")
+            echo "$tool path: $tool_path"
+            case "$tool_path" in
+              /clang64/bin/*) ;;
+              *)
+                echo "ERROR: $tool is not from /clang64/bin/ (found: $tool_path)" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Download Web UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist
+          path: web/dist
+
+      - name: Build (Release)
+        run: |
+          FC_CACHE="$(cygpath -m "$RUNNER_TEMP")/kasumi-fc-cache"
+          export CCACHE_DIR="$(cygpath -m "$RUNNER_TEMP")/ccache-msys2-clang"
+          export CCACHE_BASEDIR="$(cygpath -m "$GITHUB_WORKSPACE")"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_MAXSIZE=2G
+          cmake -S . -B build-clang64-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DKASUMI_FETCHCONTENT_CACHE_DIR="$FC_CACHE" \
+            -DKASUMI_ENABLE_IPO=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+          cmake --build build-clang64-release
+          ccache -s
+
+      - name: Run Tests (Release)
+        run: |
+          ctest --test-dir build-clang64-release --output-on-failure --parallel $(nproc)
+          TMP="${ORIGINAL_TMP:-$TMP}" TEMP="${ORIGINAL_TEMP:-$TEMP}" \
+            ctest --test-dir build-clang64-release -R '^PrivateStorageTest\.AtomicWritePreservesOpenReaderSnapshot$' --output-on-failure --no-tests=error
+

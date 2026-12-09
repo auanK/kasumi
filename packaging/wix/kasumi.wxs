@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Kasumi"
+           Manufacturer="auanK"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="B9E7C4A2-8D13-4F6E-9A51-2C6D8E4F1B70"
+           Scope="perMachine"
+           InstallerVersion="500">
+    <SummaryInformation Description="Multi-device encrypted bidirectional file synchronization without a dedicated server" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/auanK/kasumi" />
+
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="FindPreviousInstallFolder"
+                      Root="HKLM"
+                      Key="Software\auanK\Kasumi"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="PREVIOUS_VERSION">
+      <RegistrySearch Id="FindPreviousVersion"
+                      Root="HKLM"
+                      Key="Software\auanK\Kasumi"
+                      Name="InstalledVersion"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="KASUMI_WELCOME_TITLE"
+              Value="Welcome to the Kasumi v$(var.ProductVersion) Setup Wizard" />
+    <Property Id="KASUMI_WELCOME_DESC"
+              Value="The Setup Wizard will install Kasumi v$(var.ProductVersion) on your computer, add it to the system PATH, and create a Start Menu shortcut. Click Next to continue or Cancel to exit." />
+    <Property Id="KASUMI_READY_TITLE"
+              Value="Ready to install Kasumi v$(var.ProductVersion)" />
+    <Property Id="KASUMI_READY_TEXT"
+              Value="Click Install to begin the Kasumi v$(var.ProductVersion) installation." />
+    <Property Id="KASUMI_PROGRESS_TITLE"
+              Value="Installing Kasumi v$(var.ProductVersion)" />
+    <Property Id="KASUMI_EXIT_TITLE"
+              Value="Completed the Kasumi v$(var.ProductVersion) Setup Wizard" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <CustomAction Id="SetFreshReadyText"
+                  Property="KASUMI_READY_TEXT"
+                  Value="Click Install to install Kasumi v$(var.ProductVersion) into [INSTALLFOLDER]." />
+    <CustomAction Id="SetFreshExitCheckboxText"
+                  Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+                  Value="Start Kasumi on sign-in and open the Web UI" />
+    <CustomAction Id="SetUpgradeExitCheckboxText"
+                  Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+                  Value="Restart Kasumi and open the Web UI" />
+    <CustomAction Id="SetUpgradeWelcomeTitle"
+                  Property="KASUMI_WELCOME_TITLE"
+                  Value="Update Kasumi to v$(var.ProductVersion)" />
+    <CustomAction Id="SetUpgradeWelcomeDescPrev"
+                  Property="KASUMI_WELCOME_DESC"
+                  Value="Detected Kasumi v[PREVIOUS_VERSION] in [INSTALLFOLDER]. Setup will update it in-place to v$(var.ProductVersion) while preserving your profiles and configuration." />
+    <CustomAction Id="SetUpgradeWelcomeDescNoPrev"
+                  Property="KASUMI_WELCOME_DESC"
+                  Value="An existing Kasumi installation was detected in [INSTALLFOLDER]. Setup will update it in-place to v$(var.ProductVersion) while preserving your profiles and configuration." />
+    <CustomAction Id="SetUpgradeReadyTitle"
+                  Property="KASUMI_READY_TITLE"
+                  Value="Ready to update Kasumi to v$(var.ProductVersion)" />
+    <CustomAction Id="SetUpgradeReadyTextPrev"
+                  Property="KASUMI_READY_TEXT"
+                  Value="Click Install to update Kasumi from v[PREVIOUS_VERSION] to v$(var.ProductVersion) in [INSTALLFOLDER]." />
+    <CustomAction Id="SetUpgradeReadyTextNoPrev"
+                  Property="KASUMI_READY_TEXT"
+                  Value="Click Install to update the existing Kasumi installation in [INSTALLFOLDER] to v$(var.ProductVersion)." />
+    <CustomAction Id="SetUpgradeProgressTitle"
+                  Property="KASUMI_PROGRESS_TITLE"
+                  Value="Updating Kasumi to v$(var.ProductVersion)" />
+    <CustomAction Id="SetUpgradeExitTitle"
+                  Property="KASUMI_EXIT_TITLE"
+                  Value="Kasumi v$(var.ProductVersion) Update Complete" />
+
+    <SetProperty Id="WixQuietExec64CmdLine"
+                 Value="&quot;[INSTALLFOLDER]kasumi.exe&quot; stop"
+                 Before="StopKasumiDaemon"
+                 Sequence="execute"
+                 Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
+    <CustomAction Id="StopKasumiDaemon"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
+                  Execute="immediate"
+                  Return="ignore"
+                  Impersonate="yes" />
+    <CustomAction Id="RunKasumiFinishAction"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
+                  Execute="immediate"
+                  Return="ignore"
+                  Impersonate="yes" />
+
+    <InstallUISequence>
+      <Custom Action="SetFreshReadyText"
+              After="CostFinalize"
+              Condition="NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetFreshExitCheckboxText"
+              After="CostFinalize"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetUpgradeExitCheckboxText"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetUpgradeWelcomeTitle"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetUpgradeWelcomeDescPrev"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED AND PREVIOUS_VERSION" />
+      <Custom Action="SetUpgradeWelcomeDescNoPrev"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED AND NOT PREVIOUS_VERSION" />
+      <Custom Action="SetUpgradeReadyTitle"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetUpgradeReadyTextPrev"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED AND PREVIOUS_VERSION" />
+      <Custom Action="SetUpgradeReadyTextNoPrev"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED AND NOT PREVIOUS_VERSION" />
+      <Custom Action="SetUpgradeProgressTitle"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="SetUpgradeExitTitle"
+              After="CostFinalize"
+              Condition="WIX_UPGRADE_DETECTED" />
+    </InstallUISequence>
+
+    <InstallExecuteSequence>
+      <Custom Action="StopKasumiDaemon"
+              Before="InstallValidate"
+              Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Kasumi">
+        <Component Id="KasumiExecutable">
+          <File Id="KasumiExe" Source="$(var.BinPath)" KeyPath="yes" />
+          <Shortcut Id="KasumiStartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="Kasumi"
+                    Description="Open the Kasumi Web UI"
+                    Arguments="web"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Show="minimized"
+                    Advertise="no" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\auanK\Kasumi"
+                         Name="InstallFolder"
+                         Type="string"
+                         Value="[INSTALLFOLDER]" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\auanK\Kasumi"
+                         Name="InstalledVersion"
+                         Type="string"
+                         Value="$(var.ProductVersion)" />
+          <Environment Id="KasumiSystemPath"
+                       Name="PATH"
+                       Value="[INSTALLFOLDER]"
+                       Permanent="no"
+                       Part="last"
+                       Action="set"
+                       System="yes" />
+        </Component>
+
+        <Component Id="KasumiLicenseFile">
+          <File Id="KasumiLicense" Source="$(var.LicensePath)" KeyPath="yes" />
+        </Component>
+
+        <Component Id="KasumiNoticesFile">
+          <File Id="KasumiNotices" Source="$(var.NoticesPath)" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Kasumi" Level="1">
+      <ComponentRef Id="KasumiExecutable" />
+      <ComponentRef Id="KasumiLicenseFile" />
+      <ComponentRef Id="KasumiNoticesFile" />
+    </Feature>
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg"
+               Control="Next"
+               Event="NewDialog"
+               Value="VerifyReadyDlg"
+               Condition="WIX_UPGRADE_DETECTED"
+               Order="10" />
+      <Publish Dialog="VerifyReadyDlg"
+               Control="Back"
+               Event="NewDialog"
+               Value="WelcomeDlg"
+               Condition="WIX_UPGRADE_DETECTED"
+               Order="10" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Property="WixQuietExec64CmdLine"
+               Value="&quot;[#KasumiExe]&quot; start --autostart"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED"
+               Order="1" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="RunKasumiFinishAction"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED"
+               Order="2" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Property="WixQuietExec64CmdLine"
+               Value="&quot;[#KasumiExe]&quot; web"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND (NOT Installed OR WIX_UPGRADE_DETECTED)"
+               Order="3" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="RunKasumiFinishAction"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND (NOT Installed OR WIX_UPGRADE_DETECTED)"
+               Order="4" />
+    </UI>
+  </Package>
+</Wix>

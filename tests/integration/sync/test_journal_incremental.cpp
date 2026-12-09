@@ -1,0 +1,1487 @@
+#include "history_storage/publication.hpp"
+#include "history_storage/remote_layout.hpp"
+#include "history_storage/retention.hpp"
+#include "application/sync/coordinator/coordinator.hpp"
+#include "application/sync/coordinator/detail.hpp"
+#include "application/sync/journal.hpp"
+#include "application/sync/mutation/mutation.hpp"
+#include "core/hasher.hpp"
+#include "core/reconciliation/plan.hpp"
+#include "core/transaction/codec.hpp"
+#include "core/wire.hpp"
+#include "crypto/file_crypto.hpp"
+#include "crypto/key_derivation.hpp"
+#include "kasumi/test/filesystem.hpp"
+#include "kasumi/test/temp_workspace.hpp"
+#include "platform/clock.hpp"
+#include "platform/durability.hpp"
+#include "platform/metadata.hpp"
+#include "platform/path.hpp"
+#include "transport/transport.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <gtest/gtest.h>
+#include <monocypher.h>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace sync = kasumi::application::sync;
+
+const auto marker_layout = [] {
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+    return kasumi::application::history_storage::derive_remote_layout(key);
+}();
+
+struct JournalTestEnv {
+    kasumi::test::TempWorkspace owner;
+    std::filesystem::path profile;
+    std::optional<sync::journal::Paths> paths;
+    std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+};
+
+JournalTestEnv make_journal_env(std::string_view label) {
+    auto owner = kasumi::test::make_temp_workspace(label);
+    const auto profile = kasumi::test::workspace_path(owner, "profile");
+    EXPECT_TRUE(std::filesystem::create_directories(profile));
+    auto resolved = sync::journal::make_paths(profile);
+    EXPECT_TRUE(resolved.has_value());
+    return {.owner = std::move(owner),
+            .profile = profile,
+            .paths = resolved ? std::optional{*resolved} : std::nullopt};
+}
+
+void set_journal_fail_env(const char* value) {
+#ifdef _WIN32
+    _putenv_s("KASUMI_TEST_JOURNAL_FAIL", value ? value : "");
+#else
+    if (value && *value != '\0') {
+        setenv("KASUMI_TEST_JOURNAL_FAIL", value, 1);
+    } else {
+        unsetenv("KASUMI_TEST_JOURNAL_FAIL");
+    }
+#endif
+}
+
+[[nodiscard]] ::testing::AssertionResult
+save_advance(const sync::journal::Paths& paths,
+             const kasumi::transaction::Record& record,
+             std::span<const std::uint8_t, kasumi::crypto::KEY_SIZE> key,
+             sync::journal::Session& session) {
+    if (!sync::journal::save(
+            paths, record, key, sync::journal::SaveMode::Advance, &session)) {
+        return ::testing::AssertionFailure() << "journal advance save failed";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// RED D: Verifies incremental recovery correctness and security invariants.
+TEST(JournalIncrementalCheckpointTest, IncrementalRecoveryStateReconstruction) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("recovery-reconstruction-test");
+    ASSERT_TRUE(paths.has_value());
+
+    constexpr std::size_t op_count = 50;
+    std::vector<kasumi::Operation> operations;
+    operations.reserve(op_count);
+    const auto dummy_hash =
+        kasumi::hash_hex(kasumi::hasher::hash_string("RECOVERY"));
+    for (std::size_t i = 0; i < op_count; ++i) {
+        operations.push_back(kasumi::Operation{
+            .action = kasumi::Action::Download,
+            .path = "rec/item_" + std::to_string(i) + ".txt",
+            .hash = dummy_hash,
+            .size = 512,
+        });
+    }
+
+    auto record = sync::journal::create_record(
+        1, 2, kasumi::make_sync_plan(operations, 3));
+    ASSERT_TRUE(record.has_value());
+
+    // 1. Initial snapshot
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+
+    // 2. Advance phase to FilesStaged
+    record->phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+
+    // 3. Mark 20 operations as Applied
+    for (std::size_t i = 0; i < 20; ++i) {
+        record->progress[i].state =
+            kasumi::transaction::OperationState::Applied;
+        ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    }
+
+    // 4. Load from disk and verify exact state reconstruction
+    auto loaded = sync::journal::load(*paths, key);
+    ASSERT_TRUE(loaded.has_value() && *loaded);
+    EXPECT_EQ((*loaded)->operation_id, record->operation_id);
+    EXPECT_EQ((*loaded)->phase, kasumi::transaction::Phase::FilesStaged);
+    EXPECT_EQ((*loaded)->local_generation, 1ULL);
+    EXPECT_EQ((*loaded)->storage_generation, 2ULL);
+    EXPECT_EQ((*loaded)->plan.target_generation, 3ULL);
+    EXPECT_EQ((*loaded)->plan.operations.size(), op_count);
+    EXPECT_EQ((*loaded)->progress.size(), op_count);
+
+    for (std::size_t i = 0; i < op_count; ++i) {
+        if (i < 20) {
+            EXPECT_EQ((*loaded)->progress[i].state,
+                      kasumi::transaction::OperationState::Applied);
+        } else {
+            EXPECT_EQ((*loaded)->progress[i].state,
+                      kasumi::transaction::OperationState::Pending);
+        }
+    }
+}
+
+TEST(JournalIncrementalAdversarialTest,
+     MissingSnapshotWithLogPresentFailsClosed) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("missing-snapshot-with-log");
+    ASSERT_TRUE(paths.has_value());
+
+    std::vector<kasumi::Operation> operations{
+        {.action = kasumi::Action::Download,
+         .path = "a.txt",
+         .hash = "abcd",
+         .size = 10}};
+    auto record = sync::journal::create_record(
+        0, 0, kasumi::make_sync_plan(operations, 0));
+
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    ASSERT_TRUE(std::filesystem::exists(paths->log_path));
+
+    // Delete snapshot
+    std::filesystem::remove(paths->final_path);
+
+    auto loaded = sync::journal::load(*paths, key);
+    EXPECT_FALSE(loaded.has_value());
+}
+
+TEST(JournalIncrementalAdversarialTest, CorruptedLogCiphertextFailsClosed) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("corrupted-log-ciphertext");
+    ASSERT_TRUE(paths.has_value());
+
+    std::vector<kasumi::Operation> operations{
+        {.action = kasumi::Action::Download,
+         .path = "a.txt",
+         .hash = "abcd",
+         .size = 10}};
+    auto record = sync::journal::create_record(
+        0, 0, kasumi::make_sync_plan(operations, 0));
+
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+
+    // Corrupt last byte of log file
+    auto bytes = kasumi::test::read_binary(paths->log_path);
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() =
+        static_cast<std::byte>(static_cast<uint8_t>(bytes.back()) ^ 0xffU);
+    kasumi::test::write_binary(paths->log_path, bytes);
+
+    auto loaded = sync::journal::load(*paths, key);
+    EXPECT_FALSE(loaded.has_value());
+}
+
+TEST(JournalIncrementalAdversarialTest, BrokenHashChainFailsClosed) {
+    auto owner = kasumi::test::make_temp_workspace("broken-hash-chain");
+    const auto profile = kasumi::test::workspace_path(owner, "profile");
+    ASSERT_TRUE(std::filesystem::create_directories(profile));
+
+    std::vector<kasumi::Operation> operations{
+        {.action = kasumi::Action::Download,
+         .path = "a.txt",
+         .hash = "abcd",
+         .size = 10},
+        {.action = kasumi::Action::Download,
+         .path = "b.txt",
+         .hash = "abcd",
+         .size = 10}};
+    auto record = sync::journal::create_record(
+        0, 0, kasumi::make_sync_plan(operations, 0));
+    const auto paths = sync::journal::make_paths(profile);
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+    record->progress[1].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(*paths, *record, key));
+
+    // Flip byte in previous_hash field of the first record (offset 12..43)
+    auto bytes = kasumi::test::read_binary(paths->log_path);
+    ASSERT_GT(bytes.size(), 20U);
+    bytes[15] = static_cast<std::byte>(static_cast<uint8_t>(bytes[15]) ^ 0x01U);
+    kasumi::test::write_binary(paths->log_path, bytes);
+
+    auto loaded = sync::journal::load(*paths, key);
+    EXPECT_FALSE(loaded.has_value());
+}
+
+class JournalCorrectionTest : public ::testing::Test {
+protected:
+    decltype(kasumi::test::make_temp_workspace("journal-correction")) owner =
+        kasumi::test::make_temp_workspace("journal-correction");
+    std::filesystem::path profile =
+        kasumi::test::workspace_path(owner, "profile");
+    sync::journal::Paths paths;
+    kasumi::transaction::Record record;
+    std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+
+    void SetUp() override {
+        ASSERT_TRUE(std::filesystem::create_directories(profile));
+        auto resolved = sync::journal::make_paths(profile);
+        ASSERT_TRUE(resolved);
+        paths = *resolved;
+        auto created = sync::journal::create_record(
+            1,
+            1,
+            kasumi::make_sync_plan({{.action = kasumi::Action::Download,
+                                     .path = "one",
+                                     .hash = "abcd",
+                                     .size = 10},
+                                    {.action = kasumi::Action::Download,
+                                     .path = "two",
+                                     .hash = "abcd",
+                                     .size = 10}},
+                                   2));
+        ASSERT_TRUE(created);
+        record = *created;
+        ASSERT_TRUE(sync::journal::save(paths, record, key));
+    }
+
+    void expect_reload(const kasumi::transaction::Record& expected) {
+        auto loaded = sync::journal::load(paths, key);
+        ASSERT_TRUE(loaded) << loaded.error();
+        ASSERT_TRUE(*loaded);
+        EXPECT_EQ(kasumi::transaction::codec::encode(**loaded),
+                  kasumi::transaction::codec::encode(expected));
+    }
+
+    void replace_authenticated_delta(std::span<const std::byte> payload) {
+        auto log = kasumi::test::read_binary(paths.log_path);
+        log.resize(88 + payload.size());
+        auto* bytes = reinterpret_cast<std::uint8_t*>(log.data());
+        auto write_u64 =
+            [](std::uint8_t* output, std::uint64_t value, std::size_t size) {
+                for (std::size_t i = 0; i < size; ++i)
+                    output[i] = static_cast<std::uint8_t>(value >> (8 * i));
+            };
+        write_u64(bytes + 44, payload.size(), 4);
+        auto journal_key = kasumi::crypto::derive_key(
+            key, kasumi::crypto::KeyPurpose::Journal);
+        kasumi::crypto::Key log_key{};
+        constexpr std::string_view domain = "kasumi:journal:log:v1";
+        crypto_blake2b_keyed(
+            log_key.data(),
+            log_key.size(),
+            journal_key.data(),
+            journal_key.size(),
+            reinterpret_cast<const std::uint8_t*>(domain.data()),
+            domain.size());
+        std::vector<std::uint8_t> aad(bytes, bytes + 48);
+        aad.insert(
+            aad.end(), record.operation_id.begin(), record.operation_id.end());
+        crypto_aead_lock(bytes + 88,
+                         bytes + 72,
+                         log_key.data(),
+                         bytes + 48,
+                         aad.data(),
+                         aad.size(),
+                         reinterpret_cast<const std::uint8_t*>(payload.data()),
+                         payload.size());
+        crypto_wipe(log_key.data(), log_key.size());
+        kasumi::test::write_binary(paths.log_path, log);
+        const auto path = paths.final_path.parent_path() / "confirmed.enc";
+        auto confirmation = kasumi::test::read_binary(path);
+        auto* tip = reinterpret_cast<std::uint8_t*>(confirmation.data());
+        write_u64(tip + 36, log.size(), 8);
+        const auto hash = kasumi::hasher::hash_bytes(bytes, log.size());
+        std::copy(hash.begin(), hash.end(), confirmation.begin() + 52);
+        crypto_aead_lock(nullptr,
+                         tip + 108,
+                         journal_key.data(),
+                         tip + 84,
+                         tip,
+                         84,
+                         nullptr,
+                         0);
+        crypto_wipe(journal_key.data(), journal_key.size());
+        kasumi::test::write_binary(path, confirmation);
+    }
+};
+
+TEST_F(JournalCorrectionTest, CompleteConfirmedSuffixRemovalFailsClosed) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto prefix = std::filesystem::file_size(paths.log_path);
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    std::filesystem::resize_file(paths.log_path, prefix);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+}
+
+TEST_F(JournalCorrectionTest, RollbackRoundTripsEveryField) {
+    record.phase = kasumi::transaction::Phase::CommitVerified;
+    record.commit_id = std::string(64, 'a');
+    record.ciphertext_id = std::string(64, 'b');
+    record.head_object_id = kasumi::application::history_storage::head_object(
+        marker_layout,
+        {.head_id = record.commit_id,
+         .ciphertext_tag = std::string(
+             kasumi::application::history_storage::retention::
+                 ciphertext_tag_hex_size,
+             'f')});
+    record.parent_ids = {std::string(64, 'c')};
+    record.history_root = std::string(64, 'd');
+    record.retention_id = std::string(64, 'e');
+    record.retention_sequence = 12;
+    record.retention_min_history_depth = 2;
+    record.retention_min_history_age_hours = 3;
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    record.progress[0].previous_hash = "previous";
+    record.progress[0].had_original = true;
+    record.observed_pending_paths = {"before"};
+    record.pending_paths = {"after"};
+    ASSERT_TRUE(kasumi::transaction::valid(record));
+    auto saved = sync::journal::save(paths, record, key);
+    ASSERT_TRUE(saved) << saved.error();
+    expect_reload(record);
+    record.phase = kasumi::transaction::Phase::Started;
+    record.commit_id.clear();
+    record.ciphertext_id.clear();
+    record.head_object_id.clear();
+    record.parent_ids.clear();
+    record.history_root.clear();
+    record.retention_id.clear();
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 0;
+    record.retention_min_history_age_hours = 0;
+    record.progress[0].state = kasumi::transaction::OperationState::Pending;
+    record.progress[0].previous_hash.clear();
+    record.progress[0].had_original = false;
+    record.pending_paths = {"restored"};
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Rollback));
+    expect_reload(record);
+}
+
+TEST_F(JournalCorrectionTest, WrongKeyCannotReuseSession) {
+    key[0] = 1;
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    EXPECT_FALSE(sync::journal::save(paths, record, key));
+}
+
+TEST_F(JournalCorrectionTest, IncompatibleSnapshotIsRejectedAndPreserved) {
+    auto bytes = kasumi::test::read_binary(paths.final_path);
+    bytes[3] = std::byte{'2'};
+    kasumi::test::write_binary(paths.final_path, bytes);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    EXPECT_FALSE(sync::journal::save(paths, record, key));
+    EXPECT_EQ(kasumi::test::read_binary(paths.final_path), bytes);
+}
+
+TEST_F(JournalCorrectionTest,
+       CleanupRejectsMalformedArtifactBeforeRemovingAuthority) {
+    const auto before = kasumi::test::read_binary(paths.final_path);
+    std::filesystem::create_directory(paths.log_path);
+    EXPECT_FALSE(sync::journal::clear(paths, key));
+    EXPECT_TRUE(std::filesystem::exists(paths.final_path));
+    EXPECT_EQ(kasumi::test::read_binary(paths.final_path), before);
+}
+
+TEST_F(JournalCorrectionTest, ExternalSnapshotReplacementCannotReuseSession) {
+    auto other = sync::journal::make_paths(profile.parent_path() / "other");
+    ASSERT_TRUE(other);
+    std::filesystem::create_directory(profile.parent_path() / "other");
+    ASSERT_TRUE(sync::journal::save(*other, record, key));
+    auto swapped = kasumi::test::read_binary(other->final_path);
+    kasumi::test::write_binary(paths.final_path, swapped);
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    EXPECT_FALSE(sync::journal::save(paths, record, key));
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    EXPECT_EQ(kasumi::test::read_binary(paths.final_path), swapped);
+}
+
+TEST_F(JournalCorrectionTest, TruncationAtEveryCommittedByteFailsClosed) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto bytes = kasumi::test::read_binary(paths.log_path);
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+        SCOPED_TRACE(size);
+        kasumi::test::write_binary(
+            paths.log_path,
+            {bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size)});
+        EXPECT_FALSE(sync::journal::load(paths, key));
+    }
+    kasumi::test::write_binary(paths.log_path, bytes);
+    expect_reload(record);
+}
+
+TEST_F(JournalCorrectionTest,
+       TailIsRetainedOnLoadAndDurablyRemovedBeforeRetry) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto size = std::filesystem::file_size(paths.log_path);
+    {
+        std::ofstream output(paths.log_path, std::ios::binary | std::ios::app);
+        output << "unconfirmed";
+    }
+    expect_reload(record);
+    EXPECT_GT(std::filesystem::file_size(paths.log_path), size);
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    EXPECT_EQ(std::filesystem::file_size(paths.log_path), size);
+    record.progress[1].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    expect_reload(record);
+}
+
+TEST_F(JournalCorrectionTest, EveryDurabilityFailureAllowsVerifiedRetry) {
+    const auto initial = record;
+    auto inject = [](const char* point) {
+#ifdef _WIN32
+        _putenv_s("KASUMI_TEST_JOURNAL_FAIL", point);
+#else
+        if (*point)
+            setenv("KASUMI_TEST_JOURNAL_FAIL", point, 1);
+        else
+            unsetenv("KASUMI_TEST_JOURNAL_FAIL");
+#endif
+    };
+    for (const char* point :
+         {"write", "flush", "close", "sync", "replace", "parent-sync"}) {
+        SCOPED_TRACE(point);
+        record.phase = kasumi::transaction::Phase::FilesStaged;
+        inject(point);
+        auto result = sync::journal::save(paths, record, key);
+        inject("");
+        if (result)
+            GTEST_SKIP() << "Fault injection requires dedicated build";
+        auto persisted = sync::journal::load(paths, key);
+        ASSERT_TRUE(persisted) << persisted.error();
+        ASSERT_TRUE(*persisted);
+        EXPECT_TRUE((*persisted)->phase == initial.phase ||
+                    (*persisted)->phase == record.phase);
+        auto retried = sync::journal::save(paths, record, key);
+        ASSERT_TRUE(retried) << retried.error();
+        expect_reload(record);
+        record.progress[0].state = kasumi::transaction::OperationState::Applied;
+        ASSERT_TRUE(sync::journal::save(paths, record, key));
+        expect_reload(record);
+        record.phase = kasumi::transaction::Phase::Started;
+        record.progress[0].state = kasumi::transaction::OperationState::Pending;
+        ASSERT_TRUE(sync::journal::save(
+            paths, record, key, sync::journal::SaveMode::Rollback));
+        ASSERT_TRUE(sync::journal::clear(paths, key));
+        record = initial;
+        ASSERT_TRUE(sync::journal::save(paths, record, key));
+    }
+}
+
+TEST_F(JournalCorrectionTest,
+       AuthenticatedMalformedDeltasAreRejectedWithoutWrites) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto original_log = kasumi::test::read_binary(paths.log_path);
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto original_tip = kasumi::test::read_binary(tip_path);
+    std::vector<std::vector<std::byte>> payloads{
+        {std::byte{0x80}},
+        {std::byte{0x20}},
+        {std::byte{0}},
+        {std::byte{1}, std::byte{255}},
+        {std::byte{1}, std::byte{4}},
+        {std::byte{1}, std::byte{1}, std::byte{0}}};
+    auto progress = [](std::uint32_t count,
+                       std::uint32_t second_index,
+                       std::uint8_t state,
+                       std::uint32_t slot) {
+        wire::Writer writer;
+        wire::write<std::uint8_t>(writer, 2);
+        wire::write<std::uint32_t>(writer, count);
+        if (count <= 2)
+            for (std::uint32_t i = 0; i < count; ++i) {
+                wire::write<std::uint32_t>(writer, i == 0 ? 0 : second_index);
+                wire::write<std::uint8_t>(writer, state);
+                wire::write<std::uint32_t>(writer, slot);
+                wire::write<std::uint8_t>(writer, 0);
+                wire::write_string(writer, "");
+            }
+        return std::move(writer.buffer);
+    };
+    payloads.push_back(progress(0, 0, 3, 0));
+    payloads.push_back(progress(0xffffffffU, 0, 3, 0));
+    payloads.push_back(progress(2, 0, 3, 0));
+    payloads.push_back(progress(2, 99, 3, 0));
+    payloads.push_back(progress(1, 0, 255, 0));
+    payloads.push_back(progress(1, 0, 3, 99));
+    for (std::size_t index = 0; index < payloads.size(); ++index) {
+        SCOPED_TRACE(index);
+        kasumi::test::write_binary(paths.log_path, original_log);
+        kasumi::test::write_binary(tip_path, original_tip);
+        replace_authenticated_delta(payloads[index]);
+        const auto before = kasumi::test::read_binary(paths.log_path);
+        auto loaded = sync::journal::load(paths, key);
+        ASSERT_FALSE(loaded);
+        EXPECT_EQ(loaded.error().find("authentication failed"),
+                  std::string::npos);
+        EXPECT_EQ(kasumi::test::read_binary(paths.log_path), before);
+    }
+}
+
+TEST_F(JournalCorrectionTest,
+       ConcurrentStaleCheckpointsCannotLoseConfirmedProgress) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    auto first = record, second = record;
+    first.progress[0].state = kasumi::transaction::OperationState::Applied;
+    second.progress[1].state = kasumi::transaction::OperationState::Applied;
+    auto a = std::async(std::launch::async, [&] {
+        return sync::journal::save(paths, first, key);
+    });
+    auto b = std::async(std::launch::async, [&] {
+        return sync::journal::save(paths, second, key);
+    });
+    const auto first_result = a.get(), second_result = b.get();
+    EXPECT_NE(first_result.has_value(), second_result.has_value());
+    expect_reload(first_result ? first : second);
+}
+
+TEST_F(JournalCorrectionTest, CleanupFailuresPreserveAuthorityAndAllowRetry) {
+    for (const char* point : {"retire", "cleanup-parent-sync", "cleanup"}) {
+        SCOPED_TRACE(point);
+        set_journal_fail_env(point);
+        auto cleared = sync::journal::clear(paths, key);
+        set_journal_fail_env(nullptr);
+        if (cleared)
+            GTEST_SKIP() << "Fault injection requires dedicated build";
+        auto active = paths.final_path.parent_path();
+        const auto retired =
+            active.parent_path() / "transaction.bin.enc.cleared";
+        const auto authority =
+            std::filesystem::exists(active) ? active : retired;
+        EXPECT_TRUE(std::filesystem::exists(authority / "snapshot.enc"));
+        EXPECT_TRUE(std::filesystem::exists(authority / "confirmed.enc"));
+        ASSERT_TRUE(sync::journal::clear(paths, key));
+        EXPECT_FALSE(std::filesystem::exists(active));
+        EXPECT_FALSE(std::filesystem::exists(retired));
+        ASSERT_TRUE(sync::journal::save(paths, record, key));
+        expect_reload(record);
+    }
+}
+
+TEST_F(JournalCorrectionTest, DuplicatedOrReorderedConfirmedRecordsFailClosed) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto first = kasumi::test::read_binary(paths.log_path);
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto original = kasumi::test::read_binary(paths.log_path);
+    auto duplicated = first;
+    duplicated.insert(duplicated.end(), original.begin(), original.end());
+    kasumi::test::write_binary(paths.log_path, duplicated);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    std::vector<std::byte> reordered(
+        original.begin() + static_cast<std::ptrdiff_t>(first.size()),
+        original.end());
+    reordered.insert(reordered.end(), first.begin(), first.end());
+    kasumi::test::write_binary(paths.log_path, reordered);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    kasumi::test::write_binary(paths.log_path, original);
+    expect_reload(record);
+}
+
+TEST_F(JournalCorrectionTest,
+       TruncationFailurePreservesTailAndConfirmedPrefix) {
+    {
+        std::ofstream output(paths.log_path, std::ios::binary);
+        output << "partial append";
+    }
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    set_journal_fail_env("rollback-truncate");
+    auto retried = sync::journal::save(paths, record, key);
+    set_journal_fail_env(nullptr);
+    if (retried)
+        GTEST_SKIP() << "Fault injection requires dedicated build";
+    EXPECT_EQ(kasumi::test::read_text(paths.log_path), "partial append");
+    auto persisted = sync::journal::load(paths, key);
+    ASSERT_TRUE(persisted && *persisted);
+    EXPECT_EQ((*persisted)->phase, kasumi::transaction::Phase::Started);
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    expect_reload(record);
+}
+
+TEST_F(JournalCorrectionTest,
+       UnauthenticatedRetirementCannotEraseActiveAuthority) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto active = paths.final_path.parent_path();
+    const auto retired = active.parent_path() / "transaction.bin.enc.cleared";
+    std::filesystem::rename(active, retired);
+    auto loaded = sync::journal::load(paths, key);
+    EXPECT_FALSE(loaded);
+    EXPECT_TRUE(std::filesystem::exists(retired / "snapshot.enc"));
+    EXPECT_TRUE(std::filesystem::exists(retired / "transaction.log.enc"));
+    EXPECT_TRUE(std::filesystem::exists(retired / "confirmed.enc"));
+}
+
+TEST_F(JournalCorrectionTest,
+       ForeignRetirementProofCannotEraseRemainingAuthority) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const auto other_profile = profile.parent_path() / "other-proof";
+    std::filesystem::create_directory(other_profile);
+    auto other = sync::journal::make_paths(other_profile);
+    ASSERT_TRUE(other);
+    auto empty =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan({}, 0));
+    ASSERT_TRUE(empty);
+    ASSERT_TRUE(sync::journal::save(*other, *empty, key));
+    auto proof = kasumi::test::read_binary(other->final_path.parent_path() /
+                                           "confirmed.enc");
+    proof[2] = std::byte{'Q'};
+    auto journal_key =
+        kasumi::crypto::derive_key(key, kasumi::crypto::KeyPurpose::Journal);
+    auto* bytes = reinterpret_cast<std::uint8_t*>(proof.data());
+    crypto_aead_lock(nullptr,
+                     bytes + 108,
+                     journal_key.data(),
+                     bytes + 84,
+                     bytes,
+                     84,
+                     nullptr,
+                     0);
+    crypto_wipe(journal_key.data(), journal_key.size());
+    const auto active = paths.final_path.parent_path();
+    const auto retired = active.parent_path() / "transaction.bin.enc.cleared";
+    std::filesystem::rename(active, retired);
+    kasumi::test::write_binary(retired / "retired.enc", proof);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    EXPECT_TRUE(std::filesystem::exists(retired / "snapshot.enc"));
+    EXPECT_TRUE(std::filesystem::exists(retired / "transaction.log.enc"));
+    EXPECT_TRUE(std::filesystem::exists(retired / "confirmed.enc"));
+    std::filesystem::remove(retired / "snapshot.enc");
+    std::filesystem::remove(retired / "confirmed.enc");
+    EXPECT_FALSE(sync::journal::load(paths, key));
+    EXPECT_TRUE(std::filesystem::exists(retired / "transaction.log.enc"));
+}
+
+TEST_F(JournalCorrectionTest,
+       PartialCleanupRetainsAuthenticatedIntentUntilDataSync) {
+    set_journal_fail_env("cleanup-data-sync");
+    auto cleared = sync::journal::clear(paths, key);
+    set_journal_fail_env(nullptr);
+    if (cleared)
+        GTEST_SKIP() << "Fault injection requires dedicated build";
+    const auto retired = paths.final_path.parent_path().parent_path() /
+                         "transaction.bin.enc.cleared";
+    EXPECT_TRUE(std::filesystem::exists(retired / "retired.enc"));
+    EXPECT_FALSE(std::filesystem::exists(retired / "snapshot.enc"));
+    auto loaded = sync::journal::load(paths, key);
+    ASSERT_TRUE(loaded) << loaded.error();
+    EXPECT_FALSE(*loaded);
+    EXPECT_FALSE(std::filesystem::exists(retired));
+}
+
+TEST_F(JournalCorrectionTest, PendingCountIsBoundedBeforeAllocation) {
+    record.phase = kasumi::transaction::Phase::FilesStaged;
+    ASSERT_TRUE(sync::journal::save(paths, record, key));
+    const std::array<std::byte, 9> payload{std::byte{0x10},
+                                           std::byte{0},
+                                           std::byte{0},
+                                           std::byte{0},
+                                           std::byte{0},
+                                           std::byte{0x41},
+                                           std::byte{0x42},
+                                           std::byte{0x0f},
+                                           std::byte{0}};
+    replace_authenticated_delta(payload);
+    auto loaded = sync::journal::load(paths, key);
+    ASSERT_FALSE(loaded);
+    EXPECT_NE(loaded.error().find("invalid pending_paths count"),
+              std::string::npos);
+}
+
+TEST(JournalSessionOptimizationTest, SessionLifecycleTransitions) {
+    auto [owner, profile, paths, key] = make_journal_env("opt-33b-lifecycle");
+    ASSERT_TRUE(paths.has_value());
+
+    std::vector<kasumi::Operation> operations{kasumi::Operation{
+        .action = kasumi::Action::Download,
+        .path = "doc.txt",
+        .hash = kasumi::hash_hex(kasumi::hasher::hash_string("DATA")),
+        .size = 100,
+    }};
+    auto record = sync::journal::create_record(
+        0, 0, kasumi::make_sync_plan(operations, 0));
+    ASSERT_TRUE(record.has_value());
+
+    sync::journal::Session session;
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Uninitialized);
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Confirmed);
+    EXPECT_TRUE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(sync::journal::session_operation(session), record->operation_id);
+    EXPECT_EQ(kasumi::application::sync::journal::confirmed_record(session)
+                  ->local_generation,
+              0ULL);
+    EXPECT_EQ(kasumi::application::sync::journal::confirmed_record(session)
+                  ->storage_generation,
+              0ULL);
+
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Confirmed);
+    EXPECT_TRUE(sync::journal::is_session_valid(session));
+
+    record->phase = kasumi::transaction::Phase::Started;
+    record->progress[0].state = kasumi::transaction::OperationState::Pending;
+    record->progress[0].had_original = false;
+    record->progress[0].previous_hash.clear();
+    ASSERT_TRUE(sync::journal::save(
+        *paths, *record, key, sync::journal::SaveMode::Rollback, &session));
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Confirmed);
+
+    ASSERT_TRUE(sync::journal::clear(*paths, key, &session));
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Retired);
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+}
+
+TEST(JournalSessionOptimizationTest, DiskAuthorityDivergenceFallback) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("opt-33b-disk-divergence");
+    ASSERT_TRUE(paths.has_value());
+
+    std::vector<kasumi::Operation> ops{
+        kasumi::Operation{
+            .action = kasumi::Action::Download,
+            .path = "a.txt",
+            .hash = kasumi::hash_hex(kasumi::hasher::hash_string("1")),
+            .size = 10},
+        kasumi::Operation{
+            .action = kasumi::Action::Download,
+            .path = "b.txt",
+            .hash = kasumi::hash_hex(kasumi::hasher::hash_string("2")),
+            .size = 20},
+    };
+    auto record =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan(ops, 0));
+    ASSERT_TRUE(record.has_value());
+
+    sync::journal::Session session;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+
+    const auto tip_file = paths->final_path.parent_path() / "confirmed.enc";
+    ASSERT_TRUE(std::filesystem::exists(tip_file));
+    auto tip_bytes = kasumi::test::read_binary(tip_file);
+    tip_bytes.back() ^= std::byte{0xff};
+    kasumi::test::write_binary(tip_file, tip_bytes);
+
+    record->progress[1].state = kasumi::transaction::OperationState::Applied;
+    auto result = sync::journal::save(
+        *paths, *record, key, sync::journal::SaveMode::Advance, &session);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Invalid);
+}
+
+TEST(JournalSessionOptimizationTest, IdempotentCheckpoints) {
+    auto [owner, profile, paths, key] = make_journal_env("opt-33b-idempotent");
+    ASSERT_TRUE(paths.has_value());
+
+    std::vector<kasumi::Operation> ops{kasumi::Operation{
+        .action = kasumi::Action::Download,
+        .path = "same.txt",
+        .hash = kasumi::hash_hex(kasumi::hasher::hash_string("0")),
+        .size = 1,
+    }};
+    auto record =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan(ops, 0));
+    ASSERT_TRUE(record.has_value());
+
+    sync::journal::Session session;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+
+    const auto tip_path = paths->final_path.parent_path() / "confirmed.enc";
+    ASSERT_TRUE(std::filesystem::exists(tip_path));
+    const auto tip_bytes_before = kasumi::test::read_binary(tip_path);
+    const auto log_exists_before = std::filesystem::exists(paths->log_path);
+    const auto log_bytes_before =
+        log_exists_before ? kasumi::test::read_binary(paths->log_path)
+                          : std::vector<std::byte>{};
+
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    EXPECT_TRUE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip_bytes_before);
+    EXPECT_EQ(std::filesystem::exists(paths->log_path), log_exists_before);
+    if (log_exists_before) {
+        EXPECT_EQ(kasumi::test::read_binary(paths->log_path), log_bytes_before);
+    }
+
+    const auto loaded = sync::journal::load(*paths, key);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    ASSERT_TRUE(loaded->has_value());
+    EXPECT_EQ(kasumi::transaction::codec::encode(**loaded),
+              kasumi::transaction::codec::encode(*record));
+}
+
+TEST(JournalSessionOptimizationTest,
+     DisposableSourceIdentitySurvivesIncrementalProgressDelta) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("journal-disposable-identity-delta");
+    ASSERT_TRUE(paths.has_value());
+    const kasumi::PhysicalFileIdentity identity{
+        .volume_or_dev = 41,
+        .file_id_low = 42,
+        .file_id_high = 43,
+        .valid = true,
+    };
+    const auto hash = std::string(64, 'a');
+    auto record = sync::journal::create_record(
+        0,
+        0,
+        kasumi::make_sync_plan(
+            {kasumi::Operation{.action = kasumi::Action::DeleteIgnoredLocalFile,
+                               .path = "Project/cache.bak",
+                               .hash = hash,
+                               .size = 12,
+                               .expected_source_identity = identity}},
+            0));
+    ASSERT_TRUE(record.has_value()) << record.error();
+    sync::journal::Session session;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    record->phase = kasumi::transaction::Phase::FilesStaged;
+    record->progress.front().state =
+        kasumi::transaction::OperationState::BackupCreated;
+    record->progress.front().had_original = true;
+    record->progress.front().previous_hash = hash;
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    EXPECT_GT(std::filesystem::file_size(paths->log_path), 0U);
+
+    const auto loaded = sync::journal::load(*paths, key);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    ASSERT_TRUE(loaded->has_value());
+    ASSERT_EQ((*loaded)->plan.operations.size(), 1U);
+    EXPECT_EQ((*loaded)->plan.operations.front().action,
+              kasumi::Action::DeleteIgnoredLocalFile);
+    EXPECT_EQ((*loaded)->plan.operations.front().expected_source_identity,
+              identity);
+    EXPECT_EQ((*loaded)->progress.front().previous_hash, hash);
+    EXPECT_EQ((*loaded)->progress.front().state,
+              kasumi::transaction::OperationState::BackupCreated);
+}
+
+TEST(JournalSessionOptimizationTest, IndependentSessionsIsolation) {
+    auto owner1 = kasumi::test::make_temp_workspace("opt-33b-iso-1");
+    auto owner2 = kasumi::test::make_temp_workspace("opt-33b-iso-2");
+    const auto profile1 = kasumi::test::workspace_path(owner1, "profile");
+    const auto profile2 = kasumi::test::workspace_path(owner2, "profile");
+    ASSERT_TRUE(std::filesystem::create_directories(profile1));
+    ASSERT_TRUE(std::filesystem::create_directories(profile2));
+
+    const auto paths1 = sync::journal::make_paths(profile1);
+    const auto paths2 = sync::journal::make_paths(profile2);
+    ASSERT_TRUE(paths1.has_value());
+    ASSERT_TRUE(paths2.has_value());
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+
+    std::vector<kasumi::Operation> ops1{kasumi::Operation{
+        .action = kasumi::Action::Download,
+        .path = "1.txt",
+        .hash = kasumi::hash_hex(kasumi::hasher::hash_string("1")),
+        .size = 10}};
+    std::vector<kasumi::Operation> ops2{kasumi::Operation{
+        .action = kasumi::Action::Download,
+        .path = "2.txt",
+        .hash = kasumi::hash_hex(kasumi::hasher::hash_string("2")),
+        .size = 20}};
+
+    auto rec1 =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan(ops1, 0));
+    auto rec2 =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan(ops2, 0));
+    ASSERT_TRUE(rec1.has_value());
+    ASSERT_TRUE(rec2.has_value());
+
+    sync::journal::Session session1;
+    sync::journal::Session session2;
+
+    ASSERT_TRUE(save_advance(*paths1, *rec1, key, session1));
+    ASSERT_TRUE(save_advance(*paths2, *rec2, key, session2));
+
+    EXPECT_NE(sync::journal::session_operation(session1),
+              sync::journal::session_operation(session2));
+
+    rec1->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(save_advance(*paths1, *rec1, key, session1));
+
+    EXPECT_EQ(kasumi::application::sync::journal::confirmed_record(session1)
+                  ->progress[0]
+                  .state,
+              kasumi::transaction::OperationState::Applied);
+    EXPECT_EQ(kasumi::application::sync::journal::confirmed_record(session2)
+                  ->progress[0]
+                  .state,
+              kasumi::transaction::OperationState::Pending);
+}
+
+TEST(JournalSessionOptimizationTest,
+     FreshSessionStartsAfterInterruptedRetirement) {
+    auto [owner, profile, paths, key] =
+        make_journal_env("journal-retirement-restart");
+    ASSERT_TRUE(paths);
+    const auto retired = profile / "transaction.bin.enc.cleared";
+    ASSERT_TRUE(std::filesystem::create_directory(retired));
+    EXPECT_EQ(sync::journal::inspect(*paths, key),
+              sync::journal::InspectionResult::Retired);
+    EXPECT_TRUE(std::filesystem::exists(retired));
+
+    sync::journal::Session session;
+    const auto loaded = sync::journal::load(*paths, key, &session);
+    ASSERT_TRUE(loaded) << loaded.error();
+    EXPECT_FALSE(*loaded);
+    EXPECT_FALSE(std::filesystem::exists(retired));
+    const auto record =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan({}, 0));
+    ASSERT_TRUE(record) << record.error();
+    ASSERT_TRUE(save_advance(*paths, *record, key, session));
+    EXPECT_EQ(sync::journal::inspect(*paths, key),
+              sync::journal::InspectionResult::Active);
+}
+
+TEST(JournalSessionOptimizationTest, NullSessionUsesPersistedAuthority) {
+    auto owner = kasumi::test::make_temp_workspace("journal-null-session");
+    const auto profile = kasumi::test::workspace_path(owner, "profile");
+    ASSERT_TRUE(std::filesystem::create_directories(profile));
+
+    std::vector<kasumi::Operation> ops{kasumi::Operation{
+        .action = kasumi::Action::Download,
+        .path = "c.txt",
+        .hash = kasumi::hash_hex(kasumi::hasher::hash_string("c")),
+        .size = 12}};
+    auto record =
+        sync::journal::create_record(0, 0, kasumi::make_sync_plan(ops, 0));
+    ASSERT_TRUE(record.has_value());
+    const auto paths = sync::journal::make_paths(profile);
+    ASSERT_TRUE(paths.has_value());
+    const std::array<std::uint8_t, kasumi::crypto::KEY_SIZE> key{};
+
+    ASSERT_TRUE(sync::journal::save(
+        *paths, *record, key, sync::journal::SaveMode::Advance, nullptr));
+
+    record->progress[0].state = kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(
+        *paths, *record, key, sync::journal::SaveMode::Advance, nullptr));
+
+    auto loaded = sync::journal::load(*paths, key, nullptr);
+    ASSERT_TRUE(loaded.has_value());
+    ASSERT_TRUE(loaded->has_value());
+    EXPECT_EQ((*loaded)->progress[0].state,
+              kasumi::transaction::OperationState::Applied);
+
+    record->phase = kasumi::transaction::Phase::Started;
+    record->progress[0].state = kasumi::transaction::OperationState::Pending;
+    record->progress[0].had_original = false;
+    record->progress[0].previous_hash.clear();
+    ASSERT_TRUE(sync::journal::save(
+        *paths, *record, key, sync::journal::SaveMode::Rollback, nullptr));
+
+    ASSERT_TRUE(sync::journal::clear(*paths, key, nullptr));
+}
+
+class JournalSessionDurabilityTest : public JournalCorrectionTest {
+protected:
+    sync::journal::Session session;
+    void activate() {
+        auto loaded = sync::journal::load(paths, key, &session);
+        ASSERT_TRUE(loaded);
+        ASSERT_TRUE(sync::journal::is_session_valid(session));
+        record.phase = kasumi::transaction::Phase::FilesStaged;
+        ASSERT_TRUE(sync::journal::save(
+            paths, record, key, sync::journal::SaveMode::Advance, &session));
+    }
+};
+
+TEST_F(JournalSessionDurabilityTest, UnknownSaveModeInvalidatesActiveSession) {
+    activate();
+    EXPECT_FALSE(sync::journal::save(paths,
+                                     record,
+                                     key,
+                                     static_cast<sync::journal::SaveMode>(255),
+                                     &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    expect_reload(record);
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       TruncatedConfirmedLogCannotBeAppendedFromCache) {
+    activate();
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    std::filesystem::resize_file(paths.log_path, 1);
+    const auto log = kasumi::test::read_binary(paths.log_path);
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    EXPECT_FALSE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+    EXPECT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       SnapshotReplacementWithUnchangedTipInvalidatesCache) {
+    activate();
+    const auto original = kasumi::test::read_binary(paths.final_path);
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    const auto log = kasumi::test::read_binary(paths.log_path);
+    auto bytes = original;
+    ASSERT_FALSE(bytes.empty());
+    bytes.back() ^= std::byte{1};
+    // A separate file guarantees replacement without relying on ChangeTime.
+    const auto replacement =
+        paths.final_path.parent_path() / "snapshot-replacement-test.tmp";
+    kasumi::test::write_binary(replacement, bytes);
+    ASSERT_FALSE(std::filesystem::equivalent(paths.final_path, replacement));
+    const auto replaced = kasumi::platform::durability::replace_atomically(
+        replacement, paths.final_path);
+    ASSERT_TRUE(replaced) << replaced.error();
+    ASSERT_FALSE(std::filesystem::exists(replacement));
+    ASSERT_EQ(std::filesystem::file_size(paths.final_path), original.size());
+    ASSERT_EQ(kasumi::test::read_binary(paths.final_path), bytes);
+    ASSERT_NE(bytes, original);
+    ASSERT_EQ(kasumi::test::read_binary(tip_path), tip);
+    ASSERT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    EXPECT_FALSE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+    EXPECT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    EXPECT_EQ(kasumi::test::read_binary(paths.final_path), bytes);
+    EXPECT_FALSE(sync::journal::load(paths, key));
+}
+
+TEST_F(JournalSessionDurabilityTest, RetirementArtifactBlocksActiveSession) {
+    activate();
+    kasumi::test::write_text(paths.final_path.parent_path() / "retired.enc",
+                             "incomplete retirement");
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    EXPECT_FALSE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+}
+
+class JournalInputValidationTest
+    : public JournalSessionDurabilityTest,
+      public ::testing::WithParamInterface<std::string> {};
+
+TEST_P(JournalInputValidationTest, ActiveAndColdRejectSameInvalidRequest) {
+    activate();
+    const auto name = GetParam();
+    if (name == "ProgressRegression") {
+        record.progress[0].state = kasumi::transaction::OperationState::Applied;
+        ASSERT_TRUE(sync::journal::save(
+            paths, record, key, sync::journal::SaveMode::Advance, &session));
+    }
+    auto requested = record;
+    if (name == "ProgressTooShort")
+        requested.progress.pop_back();
+    else if (name == "ProgressTooLong")
+        requested.progress.push_back(requested.progress.back());
+    else if (name == "InvalidPhase")
+        requested.phase = static_cast<kasumi::transaction::Phase>(255);
+    else if (name == "InvalidProgress")
+        requested.progress[0].state =
+            static_cast<kasumi::transaction::OperationState>(255);
+    else if (name == "InvalidSlot")
+        requested.progress[0].backup_slot =
+            std::numeric_limits<std::uint32_t>::max();
+    else if (name == "InvalidIndexBounds")
+        requested.plan.offsets.back() =
+            std::numeric_limits<std::uint32_t>::max();
+    else if (name == "OversizedProgressString")
+        requested.progress[0].previous_hash.assign(4097, 'a');
+    else if (name == "OversizedPath")
+        requested.plan.operations[0].path = std::string(4097, 'a');
+    else if (name == "ChangedPath")
+        requested.plan.operations[0].path = "different";
+    else if (name == "ChangedAction")
+        requested.plan.operations[0].action = kasumi::Action::Upload;
+    else if (name == "ChangedHash")
+        requested.plan.operations[0].hash = "invalid-hash";
+    else if (name == "ChangedSize")
+        ++requested.plan.operations[0].size;
+    else if (name == "ChangedAlternatePath")
+        requested.plan.operations[0].alt_path = "other";
+    else if (name == "ChangedExclusiveDestination")
+        requested.plan.operations[0].exclusive_destination = true;
+    else if (name == "ChangedOperationId")
+        requested.operation_id.assign(32, 'f');
+    else if (name == "ChangedGenerations") {
+        requested.local_generation = 2;
+        requested.storage_generation = 2;
+        requested.plan.target_generation = 3;
+    } else if (name == "ChangedTargetGeneration")
+        ++requested.plan.target_generation;
+    else if (name == "ChangedObservedBase")
+        requested.observed_base_id.assign(64, 'a');
+    else if (name == "ChangedObservedHead")
+        requested.observed_head_id.assign(64, 'a');
+    else if (name == "ChangedPublicationRequirement")
+        requested.publication_required = false;
+    else if (name == "RequiredCommitMissing")
+        requested.phase = kasumi::transaction::Phase::CommitPrepared;
+    else if (name == "PublicationMismatch" || name == "OversizedMarker") {
+        requested.phase = kasumi::transaction::Phase::HeadPublished;
+        requested.commit_id.assign(64, 'a');
+        requested.ciphertext_id.assign(64, 'b');
+        requested.parent_ids = {std::string(64, 'c')};
+        requested.history_root.assign(64, 'd');
+        requested.retention_id.assign(64, 'e');
+        requested.retention_min_history_depth = 1;
+        requested.retention_min_history_age_hours = 1;
+        if (name == "OversizedMarker") {
+            requested.head_object_id = std::string(4097, 'x') + "/" +
+                                       requested.commit_id + "-" +
+                                       std::string(
+                                           kasumi::application::history_storage::
+                                               retention::ciphertext_tag_hex_size,
+                                           'f');
+        } else {
+            requested.phase = kasumi::transaction::Phase::CommitUploaded;
+            requested.head_object_id = "unexpected-before-verified";
+        }
+    } else if (name == "DuplicateParents") {
+        requested.phase = kasumi::transaction::Phase::CommitPrepared;
+        requested.commit_id.assign(64, 'a');
+        requested.history_root.assign(64, 'd');
+        requested.retention_id.assign(64, 'e');
+        requested.retention_min_history_depth = 1;
+        requested.retention_min_history_age_hours = 1;
+        requested.parent_ids = {std::string(64, 'b'), std::string(64, 'b')};
+    } else if (name == "InvalidPendingPaths")
+        requested.pending_paths = {"../escape"};
+    else if (name == "UnsortedPendingPaths")
+        requested.pending_paths = {"b", "a"};
+    else if (name == "InvalidRetention") {
+        requested.phase = kasumi::transaction::Phase::CommitPrepared;
+        requested.commit_id.assign(64, 'a');
+    }
+    else if (name == "PhaseRegression")
+        requested.phase = kasumi::transaction::Phase::Started;
+    else if (name == "ProgressRegression")
+        requested.progress[0].state =
+            kasumi::transaction::OperationState::Pending;
+    else
+        FAIL() << "unknown input case";
+    const auto snapshot = kasumi::test::read_binary(paths.final_path);
+    const auto log = kasumi::test::read_binary(paths.log_path);
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    EXPECT_FALSE(sync::journal::save(
+        paths, requested, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_FALSE(sync::journal::save(paths, requested, key));
+    EXPECT_EQ(kasumi::test::read_binary(paths.final_path), snapshot);
+    EXPECT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+    expect_reload(record);
+}
+
+INSTANTIATE_TEST_SUITE_P(Validation,
+                         JournalInputValidationTest,
+                         ::testing::Values("ProgressTooShort",
+                                           "ProgressTooLong",
+                                           "InvalidPhase",
+                                           "InvalidProgress",
+                                           "InvalidSlot",
+                                           "InvalidIndexBounds",
+                                           "OversizedProgressString",
+                                           "OversizedPath",
+                                           "ChangedPath",
+                                           "ChangedAction",
+                                           "ChangedHash",
+                                           "ChangedSize",
+                                           "ChangedAlternatePath",
+                                           "ChangedExclusiveDestination",
+                                           "ChangedOperationId",
+                                           "ChangedGenerations",
+                                           "ChangedTargetGeneration",
+                                           "ChangedObservedBase",
+                                           "ChangedObservedHead",
+                                           "ChangedPublicationRequirement",
+                                           "RequiredCommitMissing",
+                                           "PublicationMismatch",
+                                           "OversizedMarker",
+                                           "DuplicateParents",
+                                           "InvalidPendingPaths",
+                                           "UnsortedPendingPaths",
+                                           "InvalidRetention",
+                                           "PhaseRegression",
+                                           "ProgressRegression"),
+                         [](const auto& parameter_info) {
+                             return parameter_info.param;
+                         });
+
+TEST_F(JournalSessionDurabilityTest, ActiveSessionCannotMoveToAnotherProfile) {
+    activate();
+    const auto another = profile.parent_path() / "other-profile";
+    std::filesystem::create_directory(another);
+    auto other = sync::journal::make_paths(another);
+    ASSERT_TRUE(other);
+    EXPECT_FALSE(sync::journal::save(
+        *other, record, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_FALSE(std::filesystem::exists(other->final_path.parent_path()));
+    expect_reload(record);
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       FailureAfterConfirmationInvalidatesCacheAndRetryDoesNotDuplicate) {
+    activate();
+    record.progress[0].state = kasumi::transaction::OperationState::Applied;
+    set_journal_fail_env("session-update");
+    auto saved = sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session);
+    set_journal_fail_env(nullptr);
+    if (saved)
+        GTEST_SKIP() << "Requires dedicated fault build";
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    expect_reload(record);
+    const auto log = kasumi::test::read_binary(paths.log_path);
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+    EXPECT_EQ(
+        kasumi::transaction::codec::encode(
+            *kasumi::application::sync::journal::confirmed_record(session)),
+        kasumi::transaction::codec::encode(record));
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       EveryActiveSessionDurabilityFailureRequiresAuthenticatedRetry) {
+    for (const auto* failure : {"write",
+                                "flush",
+                                "close",
+                                "sync",
+                                "replace",
+                                "parent-sync",
+                                "rollback-truncate"}) {
+        SCOPED_TRACE(failure);
+        activate();
+        auto requested = record;
+        requested.progress[0].state =
+            kasumi::transaction::OperationState::Applied;
+        if (std::string_view{failure} == "rollback-truncate") {
+            std::ofstream extra(paths.log_path,
+                                std::ios::binary | std::ios::app);
+            extra << "unconfirmed";
+        }
+        set_journal_fail_env(failure);
+        auto saved = sync::journal::save(
+            paths, requested, key, sync::journal::SaveMode::Advance, &session);
+        set_journal_fail_env(nullptr);
+        if (saved)
+            GTEST_SKIP() << "Requires dedicated fault build";
+        EXPECT_FALSE(sync::journal::is_session_valid(session));
+        auto loaded = sync::journal::load(paths, key);
+        ASSERT_TRUE(loaded);
+        ASSERT_TRUE(*loaded);
+        EXPECT_TRUE(kasumi::transaction::codec::encode(**loaded) ==
+                        kasumi::transaction::codec::encode(record) ||
+                    kasumi::transaction::codec::encode(**loaded) ==
+                        kasumi::transaction::codec::encode(requested));
+        ASSERT_TRUE(sync::journal::save(
+            paths, requested, key, sync::journal::SaveMode::Advance, &session));
+        expect_reload(requested);
+        record = requested;
+        record.progress[0].state = kasumi::transaction::OperationState::Pending;
+        record.progress[1].state = kasumi::transaction::OperationState::Pending;
+        record.phase = kasumi::transaction::Phase::Started;
+        ASSERT_TRUE(sync::journal::save(
+            paths, record, key, sync::journal::SaveMode::Rollback, &session));
+    }
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       SharedSessionRejectsConcurrentStaleRecordAndAcceptsMergedProgress) {
+    activate();
+    auto a = record;
+    auto b = record;
+    a.progress[0].state = kasumi::transaction::OperationState::Applied;
+    b.progress[1].state = kasumi::transaction::OperationState::Applied;
+    auto first = std::async(std::launch::async, [&] {
+        return sync::journal::save(
+            paths, a, key, sync::journal::SaveMode::Advance, &session);
+    });
+    auto second = std::async(std::launch::async, [&] {
+        return sync::journal::save(
+            paths, b, key, sync::journal::SaveMode::Advance, &session);
+    });
+    const bool first_ok = first.get().has_value();
+    const bool second_ok = second.get().has_value();
+    EXPECT_NE(first_ok, second_ok);
+    record.progress[0].state = record.progress[1].state =
+        kasumi::transaction::OperationState::Applied;
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    expect_reload(record);
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       RetiredSessionCannotBeResurrectedByLoadOrInvalidation) {
+    activate();
+    record.phase = kasumi::transaction::Phase::Started;
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Rollback, &session));
+    ASSERT_TRUE(sync::journal::clear(paths, key, &session));
+    kasumi::application::sync::journal::invalidate_session(session);
+    EXPECT_EQ(kasumi::application::sync::journal::session_status(session),
+              sync::journal::SessionState::Retired);
+    EXPECT_FALSE(sync::journal::load(paths, key, &session));
+    EXPECT_FALSE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       OversizedDeltaIsRejectedBeforeConfirmation) {
+    activate();
+    auto requested = record;
+    for (std::size_t i = 0; i < 18000; ++i) {
+        auto prefix = std::to_string(i);
+        prefix.insert(0, 6 - prefix.size(), '0');
+        std::string path = prefix;
+        for (int component = 0; component < 15; ++component)
+            path += "/" + std::string(250, 'a');
+        requested.pending_paths.push_back(std::move(path));
+    }
+    ASSERT_TRUE(kasumi::transaction::codec::validate(requested));
+    const auto tip_path = paths.final_path.parent_path() / "confirmed.enc";
+    const auto tip = kasumi::test::read_binary(tip_path);
+    const auto log = kasumi::test::read_binary(paths.log_path);
+    EXPECT_FALSE(sync::journal::save(
+        paths, requested, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    EXPECT_EQ(kasumi::test::read_binary(tip_path), tip);
+    EXPECT_EQ(kasumi::test::read_binary(paths.log_path), log);
+    expect_reload(record);
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       WrongKeyAndOtherJournalPathsInvalidateWithoutWriting) {
+    activate();
+    auto wrong = key;
+    wrong[0] = 1;
+    EXPECT_FALSE(sync::journal::save(
+        paths, record, wrong, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    expect_reload(record);
+    for (int index = 0; index < 3; ++index) {
+        activate();
+        auto changed = paths;
+        if (index == 0)
+            changed.final_path = profile / "foreign";
+        if (index == 1)
+            changed.temporary_path = profile / "foreign";
+        if (index == 2)
+            changed.log_path = profile / "foreign";
+        EXPECT_FALSE(sync::journal::save(
+            changed, record, key, sync::journal::SaveMode::Advance, &session));
+        EXPECT_FALSE(sync::journal::is_session_valid(session));
+        expect_reload(record);
+    }
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       RollbackWithSessionRoundTripsEveryMutableField) {
+    auto loaded = sync::journal::load(paths, key, &session);
+    ASSERT_TRUE(loaded);
+    record.phase = kasumi::transaction::Phase::CommitVerified;
+    record.progress[0].state = record.progress[1].state =
+        kasumi::transaction::OperationState::Applied;
+    record.commit_id.assign(64, 'a');
+    record.ciphertext_id.assign(64, 'b');
+    record.parent_ids = {std::string(64, 'c')};
+    record.head_object_id = kasumi::application::history_storage::head_object(
+        marker_layout,
+        {.head_id = record.commit_id,
+         .ciphertext_tag = std::string(
+             kasumi::application::history_storage::retention::
+                 ciphertext_tag_hex_size,
+             'f')});
+    record.history_root.assign(64, 'd');
+    record.retention_id.assign(64, 'e');
+    record.retention_sequence = 1;
+    record.retention_min_history_depth = 1;
+    record.retention_min_history_age_hours = 1;
+    record.observed_pending_paths = {"before"};
+    record.pending_paths = {"after"};
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Advance, &session));
+    record.phase = kasumi::transaction::Phase::Started;
+    record.commit_id.clear();
+    record.ciphertext_id.clear();
+    record.head_object_id.clear();
+    record.parent_ids.clear();
+    record.history_root.clear();
+    record.retention_id.clear();
+    record.retention_sequence = 0;
+    record.retention_min_history_depth = 0;
+    record.retention_min_history_age_hours = 0;
+    record.observed_pending_paths.clear();
+    record.pending_paths.clear();
+    record.progress[0].state = record.progress[1].state =
+        kasumi::transaction::OperationState::Pending;
+    ASSERT_TRUE(sync::journal::save(
+        paths, record, key, sync::journal::SaveMode::Rollback, &session));
+    EXPECT_EQ(
+        kasumi::transaction::codec::encode(
+            *kasumi::application::sync::journal::confirmed_record(session)),
+        kasumi::transaction::codec::encode(record));
+    expect_reload(record);
+}
+
+TEST_F(JournalSessionDurabilityTest,
+       RequestedRecordCannotAliasOwnedConfirmedCache) {
+    activate();
+    const auto* aliased =
+        kasumi::application::sync::journal::confirmed_record(session);
+    ASSERT_NE(aliased, nullptr);
+    EXPECT_FALSE(sync::journal::save(
+        paths, *aliased, key, sync::journal::SaveMode::Advance, &session));
+    EXPECT_FALSE(sync::journal::is_session_valid(session));
+    expect_reload(record);
+}
+
+} // namespace
