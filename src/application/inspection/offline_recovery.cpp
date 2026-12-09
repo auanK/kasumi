@@ -584,7 +584,8 @@ recover_offline_vault(OfflineRecoveryInput input) {
         }
         if (!hdr->authenticated) {
             any_vault_header_seen = true;
-            if (history_storage::is_content_object(layout, id)) {
+            if (history_storage::is_content_object(layout, id) ||
+                history_storage::valid_hex_hash(id)) {
                 report.issues.push_back(OfflineRecoveryIssue{
                     .object_identifier = id,
                     .kind = "corrupted_object",

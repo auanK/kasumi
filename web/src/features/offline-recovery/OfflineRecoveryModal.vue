@@ -32,6 +32,7 @@ const masterKeyHex = ref('')
 const dryRun = ref(false)
 
 const starting = ref(false)
+const finishing = ref(false)
 const cancelling = ref(false)
 const cancelled = ref(false)
 const activeJobId = ref(null)
@@ -39,6 +40,8 @@ const trackedJob = ref(null)
 const report = ref(null)
 const error = ref(null)
 let pollTimer = null
+let sessionSeq = 0
+let terminalHandledForId = null
 
 function stopPolling() {
   if (pollTimer !== null) {
@@ -55,7 +58,10 @@ function clearSecrets() {
 
 function resetJobState() {
   stopPolling()
+  sessionSeq += 1
+  terminalHandledForId = null
   starting.value = false
+  finishing.value = false
   cancelling.value = false
   cancelled.value = false
   activeJobId.value = null
@@ -73,6 +79,7 @@ watch(() => props.open, (open) => {
 
 onUnmounted(() => {
   stopPolling()
+  sessionSeq += 1
   clearSecrets()
 })
 
@@ -80,7 +87,7 @@ const liveStreamJob = computed(() =>
   activeJobId.value ? (stream.jobs || []).find((j) => j.id === activeJobId.value) || null : null
 )
 const effectiveJob = computed(() => liveStreamJob.value || trackedJob.value)
-const running = computed(() => Boolean(starting.value || activeJobId.value))
+const running = computed(() => Boolean(starting.value || activeJobId.value || finishing.value))
 const progressText = computed(() => {
   const p = effectiveJob.value?.progress
   if (!p || typeof p !== 'object') return t('offlineRecovery.running')
@@ -99,13 +106,37 @@ const recoveredTotalCount = computed(() => {
   )
 })
 
-function handleJobTerminal(job) {
+async function handleJobTerminal(job) {
   if (!job || job.state === 'running') return
+  const key = job.id ?? -1
+  if (terminalHandledForId === key) return
+  terminalHandledForId = key
+  const seq = sessionSeq
+
   stopPolling()
-  activeJobId.value = null
   cancelling.value = false
-  if (job.state === 'completed') {
-    const data = job.result || {}
+
+  let resolvedJob = job
+  if (!job.result && job.id != null && (job.state === 'completed' || job.state === 'failed')) {
+    finishing.value = true
+    try {
+      const fetched = await fetchJob(job.id)
+      if (seq !== sessionSeq) return
+      if (fetched) {
+        trackedJob.value = fetched
+        resolvedJob = fetched
+      }
+    } catch {
+      if (seq !== sessionSeq) return
+    } finally {
+      if (seq === sessionSeq) finishing.value = false
+    }
+  }
+  if (seq !== sessionSeq) return
+
+  activeJobId.value = null
+  if (resolvedJob.state === 'completed') {
+    const data = resolvedJob.result || resolvedJob.summary || {}
     report.value = data
     const count =
       (data.loose_files_recovered ?? 0) +
@@ -118,11 +149,12 @@ function handleJobTerminal(job) {
       }),
       'ok'
     )
-  } else if (job.state === 'cancelled') {
+  } else if (resolvedJob.state === 'cancelled') {
     cancelled.value = true
   } else {
-    const code = job.result?.code || 'recovery_failed'
-    const raw = job.result?.error || t('errors.recoveryFailed')
+    const failure = resolvedJob.result || resolvedJob.summary || {}
+    const code = failure.code || 'recovery_failed'
+    const raw = failure.error || t('errors.recoveryFailed')
     const fakeErr = { code, message: raw, detail: raw }
     error.value = translateApiError(fakeErr, t, 'errors.recoveryFailed')
   }

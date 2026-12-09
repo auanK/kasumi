@@ -1,12 +1,20 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import ProfileHub from '../pages/hub/ProfileHub.vue'
 import SystemModal from '../widgets/system-dialog/SystemModal.vue'
 import OfflineRecoveryModal from '../features/offline-recovery/OfflineRecoveryModal.vue'
 import { startOfflineRecovery } from '../entities/inspection/remote.js'
 import { fetchJob } from '../entities/job/maintenance.js'
 import { fetchDiagnostics } from '../entities/profile/profiles.js'
+
+const mockStream = reactive({
+  streamState: 'connected',
+  jobs: [],
+  profiles: [],
+  daemon: {},
+  stopDaemonStream: vi.fn(),
+})
 
 vi.mock('vue-router', () => ({
   RouterLink: { template: '<a><slot /></a>' },
@@ -25,13 +33,7 @@ vi.mock('../entities/profile/useProfiles.js', () => ({
 }))
 
 vi.mock('../entities/daemon/useDaemonStream.js', () => ({
-  useDaemonStream: () => ({
-    streamState: 'connected',
-    jobs: [],
-    profiles: [],
-    daemon: {},
-    stopDaemonStream: vi.fn(),
-  }),
+  useDaemonStream: () => mockStream,
 }))
 
 vi.mock('../entities/inspection/remote.js', async (importOriginal) => {
@@ -61,6 +63,10 @@ vi.mock('../entities/job/maintenance.js', () => ({
 describe('OfflineRecoveryModal & SystemModal diagnostics entry', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockStream.streamState = 'connected'
+    mockStream.jobs = []
+    mockStream.profiles = []
+    mockStream.daemon = {}
   })
 
   it('exposes offline recovery from SystemModal diagnostics and keeps ProfileHub clean', async () => {
@@ -175,5 +181,162 @@ describe('OfflineRecoveryModal & SystemModal diagnostics entry', () => {
     expect(wrapper.text()).toContain('4 file(s) restored')
     expect(wrapper.text()).toContain('missing 1 chunk')
     expect(wrapper.text()).toContain('doc.txt')
+  })
+
+  it('fetches full job result when SSE pushes compact summary without result', async () => {
+    startOfflineRecovery.mockResolvedValueOnce({
+      id: 99,
+      state: 'running',
+      operation: 'recovery',
+    })
+    fetchJob
+      .mockResolvedValueOnce({
+        id: 99,
+        state: 'running',
+        operation: 'recovery',
+      })
+      .mockResolvedValueOnce({
+        id: 99,
+        state: 'completed',
+        operation: 'recovery',
+        result: {
+          dry_run: false,
+          objects_scanned: 71,
+          loose_files_recovered: 5,
+          pack_members_recovered: 60,
+          chunked_files_recovered: 2,
+          duplicate_contents_deduplicated: 0,
+          total_recovered_bytes: 123456,
+          recovered_files: [
+            {
+              object_identifier: 'obj-loose-1',
+              output_relative_path: 'photo.png',
+              size: 123456,
+            },
+          ],
+          issues: [],
+        },
+      })
+
+    const wrapper = mount(OfflineRecoveryModal, {
+      props: { open: true },
+      global: { stubs: { Teleport: true } },
+    })
+
+    await wrapper.find('#offline-recovery-source').setValue('/vault/objects')
+    await wrapper.find('#offline-recovery-dst').setValue('/out/restored')
+    const keyModeBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('master key'))
+    await keyModeBtn.trigger('click')
+    await wrapper.findAll('input[type="password"]')[0].setValue('a'.repeat(64))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    // SSE pushes compact job snapshot (summary only, no result).
+    mockStream.jobs = [
+      {
+        id: 99,
+        state: 'completed',
+        operation: 'recovery',
+        summary: {
+          dry_run: false,
+          objects_scanned: 71,
+          loose_files_recovered: 5,
+          pack_members_recovered: 60,
+          chunked_files_recovered: 2,
+          duplicate_contents_deduplicated: 0,
+          total_recovered_bytes: 123456,
+          issues_count: 0,
+        },
+      },
+    ]
+    await flushPromises()
+
+    expect(fetchJob).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('67 file(s) restored')
+    expect(wrapper.text()).toContain('photo.png')
+    expect(wrapper.text()).not.toContain('No recoverable files were found')
+    wrapper.unmount()
+  })
+
+  it('falls back to SSE summary counters if final job fetch fails and surfaces SSE failure error', async () => {
+    startOfflineRecovery.mockResolvedValueOnce({
+      id: 100,
+      state: 'running',
+      operation: 'recovery',
+    })
+    fetchJob
+      .mockResolvedValueOnce({ id: 100, state: 'running', operation: 'recovery' })
+      .mockRejectedValueOnce(new Error('network glitch'))
+
+    const wrapper = mount(OfflineRecoveryModal, {
+      props: { open: true },
+      global: { stubs: { Teleport: true } },
+    })
+
+    await wrapper.find('#offline-recovery-source').setValue('/vault/objects')
+    await wrapper.find('#offline-recovery-dst').setValue('/out/restored')
+    const keyModeBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('master key'))
+    await keyModeBtn.trigger('click')
+    await wrapper.findAll('input[type="password"]')[0].setValue('b'.repeat(64))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    mockStream.jobs = [
+      {
+        id: 100,
+        state: 'completed',
+        operation: 'recovery',
+        summary: {
+          dry_run: false,
+          objects_scanned: 12,
+          loose_files_recovered: 3,
+          pack_members_recovered: 4,
+          chunked_files_recovered: 1,
+          duplicate_contents_deduplicated: 2,
+          total_recovered_bytes: 4096,
+          issues_count: 0,
+        },
+      },
+    ]
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('8 file(s) restored')
+    expect(wrapper.text()).not.toContain('No recoverable files were found')
+
+    // Verify SSE failed summary error also displays real error instead of generic fallback.
+    mockStream.jobs = []
+    startOfflineRecovery.mockResolvedValueOnce({
+      id: 101,
+      state: 'running',
+      operation: 'recovery',
+    })
+    fetchJob
+      .mockResolvedValueOnce({ id: 101, state: 'running', operation: 'recovery' })
+      .mockRejectedValueOnce(new Error('network glitch'))
+
+    await wrapper.findAll('input[type="password"]')[0].setValue('c'.repeat(64))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    mockStream.jobs = [
+      {
+        id: 101,
+        state: 'failed',
+        operation: 'recovery',
+        summary: {
+          code: 'auth_failed',
+          error: 'provided master key or passphrase does not match encrypted objects in source',
+        },
+      },
+    ]
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(
+      'provided master key or passphrase does not match encrypted objects in source'
+    )
+    wrapper.unmount()
   })
 })

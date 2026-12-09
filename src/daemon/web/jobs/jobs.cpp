@@ -74,6 +74,7 @@ Json compact_job_summary(const WebJob& job) {
                                     "loose_files_recovered",
                                     "pack_members_recovered",
                                     "chunked_files_recovered",
+                                    "duplicate_contents_deduplicated",
                                     "total_recovered_bytes",
                                     "issues_count"});
     Json summary = Json::object();

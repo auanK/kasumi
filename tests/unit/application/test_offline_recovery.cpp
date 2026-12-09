@@ -419,3 +419,102 @@ TEST(OfflineRecoveryTest,
     EXPECT_EQ(read_binary(out_dir / ("_CON__" + hex_b.substr(0, 8U) + ".txt")),
               bytes_b);
 }
+
+TEST(OfflineRecoveryTest,
+     RecoversDirectObjectsDirectoryAndReportsCorruptedHexHeader) {
+    const auto workspace =
+        kasumi::test::make_temp_workspace("kasumi-offline-recovery-objects-dir");
+    const auto app_dir = kasumi::test::workspace_path(workspace, "app");
+    const auto local_dir = kasumi::test::workspace_path(workspace, "local");
+    const auto vault_dir = kasumi::test::workspace_path(workspace, "vault");
+    const auto out_dir = kasumi::test::workspace_path(workspace, "out");
+    std::filesystem::create_directories(app_dir);
+    std::filesystem::create_directories(local_dir);
+    std::filesystem::create_directories(vault_dir);
+
+    const PasswordPair creds{.password = "correct-horse-battery-staple",
+                             .salt_password = "vault-salt-0123456789"};
+    ASSERT_TRUE(kasumi::application::create_profile(
+        ExecutionEnvironment{app_dir},
+        kasumi::application::Profile{
+            .name = "demo",
+            .local_dir = local_dir,
+            .remote_dir = kasumi::platform::path::to_utf8(vault_dir),
+            .min_history_depth = 5,
+            .min_history_age_hours = 6,
+            .key_storage = kasumi::application::KeyStorage::Memory,
+        },
+        kasumi::application::ProfileCredentials{creds}));
+
+    const auto small_a = make_pattern_bytes(4096U, 15U);
+    const auto small_b = make_pattern_bytes(8192U, 25U);
+    const auto medium_loose = make_pattern_bytes(400U * 1024U, 35U);
+    const auto large_chunked =
+        make_pattern_bytes(9U * 1024U * 1024U + 54321U, 45U);
+    write_binary(local_dir / "small_a.txt", small_a);
+    write_binary(local_dir / "nested/small_b.dat", small_b);
+    write_binary(local_dir / "medium_loose.bin", medium_loose);
+    write_binary(local_dir / "large_chunked.bin", large_chunked);
+
+    ASSERT_TRUE(kasumi::application::execute(
+        {.request = Request{.operation = Operation::Sync,
+                            .profile_name = "demo"},
+         .credentials = Credentials{creds},
+         .environment = ExecutionEnvironment{app_dir}}));
+    ASSERT_TRUE(kasumi::application::execute(
+        {.request = Request{.operation = Operation::Repack,
+                            .profile_name = "demo"},
+         .credentials = Credentials{creds},
+         .environment = ExecutionEnvironment{app_dir}}));
+
+    const auto key = derive_password_key(creds.password, creds.salt_password);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(key);
+    for (const auto& small_rel : {"small_a.txt", "nested/small_b.dat"}) {
+        const auto h = kasumi::crypto::content::hash_file(local_dir / small_rel);
+        ASSERT_TRUE(h.has_value());
+        std::filesystem::remove(
+            vault_dir / kasumi::application::history_storage::content_object(
+                            layout, kasumi::crypto::content_identifier(key, *h)));
+    }
+    const auto objects_dir = vault_dir / "objects";
+    ASSERT_TRUE(std::filesystem::is_directory(objects_dir));
+
+    // Drop one 64-hex vault object with a corrupted authenticated header
+    // directly into objects/ to verify flat 64-hex issue reporting.
+    const auto bogus_hex_path = objects_dir / std::string(64, 'f');
+    const auto tmp_plain = kasumi::test::workspace_path(workspace, "tmp.bin");
+    write_binary(tmp_plain, make_pattern_bytes(2048U, 99U));
+    ASSERT_TRUE(kasumi::crypto::encrypt_file(
+        tmp_plain, bogus_hex_path, key, kasumi::crypto::FilePurpose::LooseFile,
+        "header_corrupt.bin"));
+    {
+        auto bytes = read_binary(bogus_hex_path);
+        ASSERT_GT(bytes.size(), 24U);
+        bytes[20] ^= 0xFFU;
+        write_binary(bogus_hex_path, bytes);
+    }
+
+    auto report = kasumi::application::recover_offline_vault(OfflineRecoveryInput{
+        .request =
+            OfflineRecoveryRequest{
+                .source_location = kasumi::platform::path::to_utf8(objects_dir),
+                .destination_path = kasumi::platform::path::to_utf8(out_dir),
+                .dry_run = false,
+            },
+        .credentials = Credentials{creds},
+    });
+    ASSERT_TRUE(report.has_value()) << report.error().detail;
+    EXPECT_EQ(report->loose_files_recovered, 1U);
+    EXPECT_EQ(report->pack_members_recovered, 2U);
+    EXPECT_EQ(report->chunked_files_recovered, 1U);
+    EXPECT_EQ(report->skipped_non_vault_objects, 0U);
+    ASSERT_EQ(report->issues.size(), 1U);
+    EXPECT_EQ(report->issues[0].kind, "corrupted_object");
+    EXPECT_EQ(report->issues[0].object_identifier, std::string(64, 'f'));
+
+    EXPECT_EQ(read_binary(out_dir / "small_a.txt"), small_a);
+    EXPECT_EQ(read_binary(out_dir / "small_b.dat"), small_b);
+    EXPECT_EQ(read_binary(out_dir / "medium_loose.bin"), medium_loose);
+    EXPECT_EQ(read_binary(out_dir / "large_chunked.bin"), large_chunked);
+}
