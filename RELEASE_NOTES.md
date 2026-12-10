@@ -1,11 +1,12 @@
-# Kasumi v0.1.1
+# Kasumi v0.1.2
 
-Hotfix release for offline vault recovery reporting in the embedded Web UI and flat `objects/` directory scans.
+Security update for Web UI sessions, API request handling, and remote history downloads.
 
 ## What's Fixed
 
-- **Web UI Offline Recovery summary & result display**: Fixed a race where SSE terminal job snapshots without `result` caused `OfflineRecoveryModal` to show `0` restored files and "No recoverable files were found" (or generic error messages on failure) despite restoring files to disk. The modal now fetches the full job result via `GET /v1/jobs/:id` and falls back cleanly to SSE `summary` counters when needed.
-- **SSE recovery metrics & flat `objects/` diagnostics**: Included `duplicate_contents_deduplicated` in SSE compact job summaries for recovery jobs, and ensured corrupted-header 64-hex objects scanned directly inside a flat `objects/` folder are reported as `corrupted_object` issues.
-- **Release workflow smoke tests**: Updated ephemeral `web.json` placement in Linux and Windows release smoke checks to use `web/web.json`.
+- **Web UI authentication** now requires the original session token. Existing browser sessions continue to work.
+- **Sign-out** is confirmed after the daemon saves the revocation. If saving fails, the Web UI reports the error and lets the user retry.
+- **Web API requests** with more than 64 levels of JSON nesting are rejected during parsing.
+- **Remote history downloads** enforce byte limits during single and batch transfers of HEADs and commits.
 
-**Full Changelog:** https://github.com/auanK/kasumi/compare/v0.1.0...v0.1.1
+**Full Changelog:** https://github.com/auanK/kasumi/compare/v0.1.1...v0.1.2

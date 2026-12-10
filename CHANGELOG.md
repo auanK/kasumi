@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-10
+
+### Security
+
+- Require the original session token for Web UI authentication.
+- Confirm sign-out after the daemon persists session revocation and let users retry if persistence fails.
+- Reject excessively nested JSON in the Web API.
+- Enforce byte limits during downloads of remote HEADs and commits, including batches.
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed
@@ -44,5 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automation and diagnostics tooling: live terminal progress (speeds, ETA, stages), `--quiet`, `--lang en|pt-BR`, `--json`, timestamped `--log-file` (plain text and NDJSON), `kasumi diagnostics`, and shell completions (`bash`, `zsh`, `fish`, `powershell`).
 - Native Windows x86_64 (`.msi`, `.zip`) and Linux x86_64 (`.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`) packages with `SHA256SUMS.txt` and GitHub build provenance attestations (`GPL-3.0-only`).
 
+[0.1.2]: https://github.com/auanK/kasumi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/auanK/kasumi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/auanK/kasumi/releases/tag/v0.1.0
