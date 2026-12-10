@@ -51,11 +51,8 @@ export async function login(password, username = 'admin') {
 }
 
 export async function logout() {
-  try {
-    await apiLogout()
-  } finally {
-    endSession()
-  }
+  await apiLogout()
+  endSession()
 }
 
 export async function setupInitialPassword(bootstrapToken, password, username) {

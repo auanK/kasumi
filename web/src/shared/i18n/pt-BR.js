@@ -35,6 +35,7 @@ export default {
   'account.menu': 'Conta',
   'account.changePassword': "Editar usuário e senha",
   'account.signOut': 'Sair',
+  'account.signOutFailed': 'Não foi possível sair. Tente novamente.',
 
   'auth.loginTitle': 'Entrar',
   'auth.loginHint': 'Desbloqueie o serviço em segundo plano e gerencie suas pastas criptografadas.',

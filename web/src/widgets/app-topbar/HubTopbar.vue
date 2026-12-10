@@ -6,6 +6,7 @@ import DropdownMenu from '../../shared/ui/DropdownMenu.vue'
 import StatusBadge from '../../shared/ui/StatusBadge.vue'
 import UiButton from '../../shared/ui/UiButton.vue'
 import UiIcon from '../../shared/ui/UiIcon.vue'
+import { pushToast } from '../../shared/ui/useToasts.js'
 import { useAuth } from '../../entities/session/useAuth.js'
 import { useDaemonStream } from '../../entities/daemon/useDaemonStream.js'
 import { useTheme } from '../../shared/preferences/useTheme.js'
@@ -19,8 +20,13 @@ const { theme, toggleTheme } = useTheme()
 const passwordOpen = ref(false)
 
 async function handleSignOut() {
+  try {
+    await logout()
+  } catch {
+    pushToast(t('account.signOutFailed'), 'error')
+    return
+  }
   stream.stopDaemonStream(true)
-  await logout()
   router.replace({ name: 'login' })
 }
 

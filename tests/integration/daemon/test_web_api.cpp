@@ -978,6 +978,20 @@ TEST(WebApiTest,
     ASSERT_TRUE(again) << again.error().detail;
     api.daemon = std::move(*again);
     EXPECT_EQ(api.client->Get("/v1/status", auth)->status, 200);
+    const auto session_path = api.env.app_data_dir / "web" / "sessions.json";
+    const auto saved_sessions = session_path.parent_path() / "saved-sessions";
+    std::filesystem::rename(session_path, saved_sessions);
+    ASSERT_TRUE(std::filesystem::create_directory(session_path));
+    const auto unavailable =
+        api.client->Post("/v1/auth/logout", auth, "{}", "application/json");
+    ASSERT_TRUE(unavailable);
+    EXPECT_EQ(unavailable->status, 503);
+    EXPECT_FALSE(unavailable->has_header("Set-Cookie"));
+    EXPECT_EQ(Json::parse(unavailable->body).at("code"),
+              "session_revocation_failed");
+    EXPECT_EQ(api.client->Get("/v1/status", auth)->status, 200);
+    ASSERT_TRUE(std::filesystem::remove(session_path));
+    std::filesystem::rename(saved_sessions, session_path);
     EXPECT_EQ(
         api.client->Post("/v1/auth/logout", auth, "{}", "application/json")
             ->status,
@@ -1371,12 +1385,15 @@ TEST(WebApiTest, SessionExpiresAtEitherDeadline) {
     namespace web = app::daemon_detail;
     web::WebAuth auth;
     const auto now = web::WebClock::now();
+    // BLAKE2b-256 digests of the two test tokens.
     auth.sessions.emplace(
-        "idle", web::WebSession{.expires = now + 1h, .idle = now - 1s});
+        "b1e70fb5c59f0727f1c099e3ddccadc0857c8d21a4b5cd9b637ef964e94c2b29",
+        web::WebSession{.expires = now + 1h, .idle = now - 1s});
     auth.sessions.emplace(
-        "absolute", web::WebSession{.expires = now - 1s, .idle = now + 1h});
-    EXPECT_FALSE(web::web_session_active(auth, "idle"));
-    EXPECT_FALSE(web::web_session_active(auth, "absolute"));
+        "dbdd709af2a27a25114db63bff740078f6ba39cb3d72d4d211cc087c7e97a4a7",
+        web::WebSession{.expires = now - 1s, .idle = now + 1h});
+    EXPECT_FALSE(web::web_session_active(auth, std::string(64, 'a')));
+    EXPECT_FALSE(web::web_session_active(auth, std::string(64, 'b')));
     EXPECT_TRUE(auth.sessions.empty());
 }
 

@@ -16,11 +16,9 @@ export async function login(password, username = 'admin') {
 }
 
 export async function logout() {
-  try {
-    return await apiRequest('/v1/auth/logout', { method: 'POST', body: {} })
-  } finally {
-    setCsrfToken('')
-  }
+  const data = await apiRequest('/v1/auth/logout', { method: 'POST', body: {} })
+  setCsrfToken('')
+  return data
 }
 
 export async function setupInitialPassword(bootstrapToken, password, username) {
