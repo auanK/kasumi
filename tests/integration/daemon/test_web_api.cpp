@@ -870,6 +870,15 @@ TEST(WebApiTest,
     httplib::Headers proxy{{"Host", "kasumi.example"},
                            {"Origin", "https://kasumi.example"},
                            {"X-Forwarded-Proto", "https"}};
+    const auto nested_body =
+        "{\"options\":" + std::string(64, '[') + "0" + std::string(64, ']') + "}";
+    const auto rejected = api.client->Post(
+        "/v1/auth/login", proxy, nested_body, "application/json");
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status, 400);
+    EXPECT_EQ(Json::parse(rejected->body).at("error"),
+              "JSON nesting limit exceeded");
+
     const auto login = [&](std::string password) {
         return api.client->Post(
             "/v1/auth/login",
