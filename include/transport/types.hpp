@@ -25,6 +25,7 @@ enum class ErrorCode {
     Timeout,
     Cancelled,
     BackendUnavailable,
+    SizeLimitExceeded,
     Unknown
 };
 

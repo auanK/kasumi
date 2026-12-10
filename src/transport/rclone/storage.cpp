@@ -768,6 +768,24 @@ Result run_copy(State& state,
     }
 }
 
+void set_copy_limit(nlohmann::json& config, std::uint64_t max_bytes) {
+    // Leave room to detect a trailing byte even at the exact permitted size.
+    config["MaxTransfer"] = std::min(
+        max_bytes, std::uint64_t{INT64_MAX - 1}) + 1;
+    config["CutoffMode"] = "HARD";
+    config["MultiThreadStreams"] = 0;
+    config["BufferSize"] = 0;
+}
+
+Result normalize_copy_limit(Result result) {
+    if (!result && result.error().message.contains(
+                       "max transfer limit reached as set by --max-transfer")) {
+        return std::unexpected(make_error(
+            ErrorCode::SizeLimitExceeded, "download exceeds byte limit"));
+    }
+    return result;
+}
+
 Result copyfile_object(State& state,
                        std::string_view src_fs,
                        std::string_view src_remote,
@@ -775,7 +793,8 @@ Result copyfile_object(State& state,
                        std::string_view dst_remote,
                        bool no_check_destination,
                        std::string_view not_found_message,
-                       const TransportProgressCallback& callback) {
+                       const TransportProgressCallback& callback,
+                       std::optional<std::uint64_t> max_bytes = std::nullopt) {
     nlohmann::json payload{{"srcFs", std::string{src_fs}},
                            {"srcRemote", std::string{src_remote}},
                            {"dstFs", std::string{dst_fs}},
@@ -783,8 +802,14 @@ Result copyfile_object(State& state,
     // Downloads must replace stale bytes even when size and mtime match.
     payload["_config"] = {
         {no_check_destination ? "NoCheckDest" : "IgnoreTimes", true}};
-    const auto copied =
+    if (max_bytes) {
+        set_copy_limit(payload["_config"], *max_bytes);
+    }
+    auto copied =
         run_copy(state, "operations/copyfile", std::move(payload), callback);
+    if (max_bytes) {
+        copied = normalize_copy_limit(std::move(copied));
+    }
     if (!copied) {
         if (!not_found_message.empty() && not_found(copied.error())) {
             return std::unexpected(make_error(ErrorCode::ObjectNotFound,
@@ -910,7 +935,8 @@ Result rclone_put_batch(void* context, const PutBatch& batch) {
 Result rclone_get_progress(void* context,
                            std::string_view identifier,
                            const std::filesystem::path& destination,
-                           const TransportProgressCallback& callback) {
+                           const TransportProgressCallback& callback,
+                           std::optional<std::uint64_t> max_bytes = std::nullopt) {
     auto state = require_ready(context, identifier);
     if (!state) {
         return std::unexpected(state.error());
@@ -944,7 +970,8 @@ Result rclone_get_progress(void* context,
                                             local->name,
                                             false,
                                             "remote object does not exist",
-                                            callback);
+                                            callback,
+                                            max_bytes);
         !copied) {
         return copied;
     }
@@ -960,6 +987,17 @@ Result rclone_get_progress(void* context,
         return std::unexpected(
             make_error(ErrorCode::ProtocolFailure,
                        "local destination did not become regular file"));
+    }
+    if (max_bytes) {
+        const auto size = std::filesystem::file_size(local->absolute, error);
+        if (error) {
+            return std::unexpected(filesystem_error(error));
+        }
+        if (size > *max_bytes) {
+            std::filesystem::remove(local->absolute, error);
+            return std::unexpected(make_error(
+                ErrorCode::SizeLimitExceeded, "download exceeds byte limit"));
+        }
     }
     return {};
 }
@@ -1022,15 +1060,24 @@ Result rclone_get_batch(void* context, const GetBatch& batch) {
     }
     if (contains_existing) {
         // A preexisting file cannot prove that an IncludeRule matched remotely.
+        auto remaining = batch.max_bytes;
         for (const auto& id : batch.identifiers) {
             const auto source = join_remote_path(batch.source_prefix, id);
+            const auto destination =
+                *absolute_destination / platform::path::from_utf8(id);
             if (auto copied = rclone_get_progress(
-                    context,
-                    source,
-                    *absolute_destination / platform::path::from_utf8(id),
-                    {});
+                    context, source, destination, {}, remaining);
                 !copied) {
                 return copied;
+            }
+            if (remaining) {
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(destination, ec);
+                if (ec || size > *remaining) {
+                    return std::unexpected(make_error(
+                        ErrorCode::SizeLimitExceeded, "download exceeds byte limit"));
+                }
+                *remaining -= size;
             }
         }
         return {};
@@ -1071,6 +1118,11 @@ Result rclone_get_batch(void* context, const GetBatch& batch) {
     if (batch.max_parallel_transfers > 0) {
         config["Transfers"] = batch.max_parallel_transfers;
     }
+    if (batch.max_bytes) {
+        set_copy_limit(config, *batch.max_bytes);
+        // Concurrent rclone readers can observe the same remaining budget.
+        config["Transfers"] = 1;
+    }
     nlohmann::json payload = {
         {"srcFs",
          batch.source_prefix.empty()
@@ -1082,12 +1134,17 @@ Result rclone_get_batch(void* context, const GetBatch& batch) {
         {"_filter", {{"FilesFromRaw", {platform::path::to_utf8(files)}}}},
         {"_config", std::move(config)},
     };
-    auto copied = run_copy(
-        **state, "sync/copy", std::move(payload), batch.on_progress, true);
+    auto copied = run_copy(**state,
+                           "sync/copy",
+                           std::move(payload),
+                           batch.on_progress,
+                           !batch.max_bytes);
     platform::cleanup_workspace(*scratch);
     if (!copied) {
-        return copied;
+        return batch.max_bytes ? normalize_copy_limit(std::move(copied))
+                               : std::move(copied);
     }
+    auto remaining = batch.max_bytes;
     for (const auto& id : batch.identifiers) {
         const auto present = check_destination(id);
         if (!present) {
@@ -1097,6 +1154,20 @@ Result rclone_get_batch(void* context, const GetBatch& batch) {
             return std::unexpected(
                 make_error(ErrorCode::ObjectNotFound,
                            "rclone did not download requested object: " + id));
+        }
+        if (remaining) {
+            const auto path = *absolute_destination / platform::path::from_utf8(id);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (ec) {
+                return std::unexpected(filesystem_error(ec));
+            }
+            if (size > *remaining) {
+                std::filesystem::remove(path, ec);
+                return std::unexpected(make_error(
+                    ErrorCode::SizeLimitExceeded, "download exceeds byte limit"));
+            }
+            *remaining -= size;
         }
     }
     return {};
@@ -2393,7 +2464,15 @@ StorageOperations make_storage_operations() noexcept {
         .health_check = rclone_health_check,
         .physical_hash_batch_min_objects = 6,
         .put_with_progress = rclone_put_progress,
-        .get_with_progress = rclone_get_progress,
+        .get_with_progress = [](void* context, std::string_view id,
+                                const std::filesystem::path& path,
+                                const TransportProgressCallback& callback) {
+            return rclone_get_progress(context, id, path, callback);
+        },
+        .get_bounded = [](void* context, std::string_view id,
+                          const std::filesystem::path& path, std::uint64_t limit) {
+            return rclone_get_progress(context, id, path, {}, limit);
+        },
     };
 }
 

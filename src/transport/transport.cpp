@@ -877,12 +877,36 @@ Result get(Transport& transport,
     return get_with_progress(transport, identifier, destination, {});
 }
 
+Result get_bounded(Transport& transport,
+                   std::string_view identifier,
+                   const std::filesystem::path& destination,
+                   std::uint64_t max_bytes) {
+    if (transport.storage.get_bounded) {
+        return call_required(transport, transport.storage.get_bounded,
+                             identifier, destination, max_bytes);
+    }
+    // Compatibility for injected storage implementations. The built-in
+    // transports enforce the limit during transfer.
+    auto result = get(transport, identifier, destination);
+    if (!result) {
+        return result;
+    }
+    std::error_code ec;
+    if (std::filesystem::file_size(destination, ec) > max_bytes && !ec) {
+        std::filesystem::remove(destination, ec);
+        return std::unexpected(
+            make_error(ErrorCode::SizeLimitExceeded, "object exceeds byte limit"));
+    }
+    return {};
+}
+
 Result get_batch(Transport& transport, const GetBatch& batch) {
     auto* counters =
         transport.metrics && (batch.source_prefix.empty() ||
                               is_objects_prefix(batch.source_prefix))
             ? &transport.metrics->download
             : nullptr;
+    std::uint64_t remaining = batch.max_bytes.value_or(0);
     return run_transfer_batch(
         transport,
         batch,
@@ -895,6 +919,24 @@ Result get_batch(Transport& transport, const GetBatch& batch) {
                                     : batch.source_prefix + "/" + id;
             const auto destination =
                 batch.destination_root / platform::path::from_utf8(id);
+            if (batch.max_bytes) {
+                return report_single_transfer(
+                    destination, nullptr, callback, [&](const auto&) -> Result {
+                        auto result = get_bounded(
+                            transport, source, destination, remaining);
+                        if (!result) {
+                            return result;
+                        }
+                        const auto size = transferred_file_size(destination);
+                        if (size > remaining) {
+                            return std::unexpected(make_error(
+                                ErrorCode::SizeLimitExceeded,
+                                "download exceeds byte limit"));
+                        }
+                        remaining -= size;
+                        return {};
+                    });
+            }
             return report_single_transfer(
                 destination, nullptr, callback, [&](const auto& progress) {
                     if (progress && transport.storage.get_with_progress) {

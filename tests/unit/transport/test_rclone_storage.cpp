@@ -756,6 +756,65 @@ TEST(RcloneStorageTest, PreservesUnicodeLocalPathsInCopyRequests) {
     EXPECT_EQ(kasumi::test::read_text(destination), "unicode payload");
 }
 
+TEST(RcloneStorageTest, BoundedDownloadsEnforceSingleAndBatchBudgets) {
+    namespace transport = kasumi::transport;
+    const auto rclone = transport::probe_rclone_installation();
+    if (!rclone.meets_minimum) {
+        GTEST_SKIP() << rclone.detail;
+    }
+    auto workspace = kasumi::test::make_temp_workspace("rclone-bounded-get");
+    const auto root = kasumi::test::workspace_root(workspace);
+    const auto remote = root / "remote";
+    std::filesystem::create_directory(remote);
+    const auto config = root / "rclone.conf";
+    kasumi::test::write_text(config,
+        "[bounded-test]\n"
+        "type = alias\n"
+        "remote = " + kasumi::platform::path::to_logical_utf8(remote) + "\n");
+    auto storage = transport::open_transport(
+        "bounded-test:objects", {.rclone_config = config});
+    ASSERT_TRUE(storage) << transport::describe(storage.error());
+    ASSERT_TRUE(transport::initialize(*storage));
+    const auto source = root / "source.bin";
+    const std::string bytes(128U * 1024U, 'x');
+    kasumi::test::write_text(source, bytes);
+    ASSERT_TRUE(transport::put(*storage, source, "bounded/a"));
+    ASSERT_TRUE(transport::put(*storage, source, "bounded/b"));
+
+    const auto oversized =
+        transport::get_bounded(*storage, "bounded/a", root / "too-large", 1024);
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(oversized.error().code, transport::ErrorCode::SizeLimitExceeded)
+        << transport::describe(oversized.error());
+    EXPECT_FALSE(std::filesystem::exists(root / "too-large"));
+    const auto exact =
+        transport::get_bounded(*storage, "bounded/a", root / "exact", bytes.size());
+    ASSERT_TRUE(exact) << transport::describe(exact.error());
+    EXPECT_EQ(kasumi::test::read_text(root / "exact"), bytes);
+
+    ASSERT_TRUE(std::filesystem::create_directory(root / "batch"));
+    const auto batch_result = transport::get_batch(
+        *storage, {.source_prefix = "bounded",
+                   .destination_root = root / "batch",
+                   .identifiers = {"a", "b"},
+                   .max_bytes = bytes.size()});
+    ASSERT_FALSE(batch_result);
+    EXPECT_EQ(batch_result.error().code, transport::ErrorCode::SizeLimitExceeded)
+        << transport::describe(batch_result.error());
+    std::uintmax_t written = 0;
+    for (const auto& file : std::filesystem::directory_iterator(root / "batch")) {
+        written += file.file_size();
+    }
+    EXPECT_LE(written, bytes.size());
+    ASSERT_TRUE(std::filesystem::create_directory(root / "exact-batch"));
+    const auto exact_batch = transport::get_batch(
+        *storage, {.source_prefix = "bounded",
+                   .destination_root = root / "exact-batch",
+                   .identifiers = {"a", "b"},
+                   .max_bytes = 2 * bytes.size()});
+    ASSERT_TRUE(exact_batch) << transport::describe(exact_batch.error());
+}
+
 TEST(RcloneStorageTest, StorageRequestsAreScopedToConfiguredRemoteRoot) {
     struct RecordedRequest {
         std::string endpoint;

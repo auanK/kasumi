@@ -80,6 +80,8 @@ struct GetBatch {
     std::vector<std::string> identifiers;
     std::size_t max_parallel_transfers = 0;
     TransportProgressCallback on_progress{};
+    // Limit total bytes written across this batch, when requested.
+    std::optional<std::uint64_t> max_bytes{};
 };
 
 // Function signature for downloading a batch of objects.
@@ -224,6 +226,8 @@ struct StorageOperations {
                                 const std::filesystem::path&,
                                 const TransportProgressCallback&) = nullptr;
     bool physical_hash_reads_filesystem = false;
+    Result (*get_bounded)(void*, std::string_view,
+                          const std::filesystem::path&, std::uint64_t) = nullptr;
 };
 
 // Function signature for releasing implementation state.
@@ -355,6 +359,11 @@ Result get_with_progress(Transport& transport,
 // Downloads a batch of objects. Falls back to individual get() calls if
 // unsupported natively by backend.
 Result get_batch(Transport& transport, const GetBatch& batch);
+
+Result get_bounded(Transport& transport,
+                   std::string_view identifier,
+                   const std::filesystem::path& destination,
+                   std::uint64_t max_bytes);
 
 // Queries whether an object exists.
 PresenceResult presence(Transport& transport, std::string_view identifier);

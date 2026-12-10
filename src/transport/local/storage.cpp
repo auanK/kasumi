@@ -154,7 +154,8 @@ Result
 copy_file_overwrite(const std::filesystem::path& source,
                     const std::filesystem::path& destination,
                     const TransportProgressCallback& callback,
-                    const std::filesystem::path* staging_directory = nullptr) {
+                    const std::filesystem::path* staging_directory = nullptr,
+                    std::optional<std::uint64_t> max_bytes = std::nullopt) {
     std::error_code error;
     if (platform::private_storage::is_reparse_or_symlink(source)) {
         return reparse_rejected_error(
@@ -211,7 +212,7 @@ copy_file_overwrite(const std::filesystem::path& source,
     } guard{staging};
 
     TransferProgress progress{.total_objects = 1};
-    if (callback) {
+    if (callback || max_bytes) {
         namespace ps = platform::private_storage;
         guard.active = false;
         auto output = ps::create_private_file(staging);
@@ -231,6 +232,11 @@ copy_file_overwrite(const std::filesystem::path& source,
         if (!error) {
             progress.total_bytes = size;
         }
+        bool exceeds_limit = max_bytes && !error && size > *max_bytes;
+        if (exceeds_limit) {
+            return std::unexpected(detail::make_error(
+                ErrorCode::SizeLimitExceeded, "object exceeds byte limit", 0));
+        }
         const auto started = std::chrono::steady_clock::now();
         report_transfer(callback, progress);
         std::vector<std::uint8_t> buffer(256U * 1024U);
@@ -238,6 +244,11 @@ copy_file_overwrite(const std::filesystem::path& source,
             source,
             buffer,
             [&](auto slab) {
+                if (max_bytes &&
+                    slab.size() > *max_bytes - progress.bytes_transferred) {
+                    exceeds_limit = true;
+                    return false;
+                }
                 if (platform::cancellation::requested() ||
                     !ps::write_private_file(
                         *output, slab.data(), slab.size())) {
@@ -256,9 +267,13 @@ copy_file_overwrite(const std::filesystem::path& source,
                 report_transfer(callback, progress);
                 return true;
             },
-            progress.total_bytes);
+            max_bytes ? std::nullopt : progress.total_bytes);
         ps::close_private_file(*output);
         if (!copied) {
+            if (exceeds_limit) {
+                return std::unexpected(detail::make_error(
+                    ErrorCode::SizeLimitExceeded, "object exceeds byte limit", 0));
+            }
             if (platform::cancellation::requested()) {
                 return std::unexpected(detail::make_error(
                     ErrorCode::Cancelled, "local transfer cancelled", 0));
@@ -533,7 +548,8 @@ Result local_put_progress(void* context,
 Result local_get_progress(void* context,
                           std::string_view identifier,
                           const std::filesystem::path& destination,
-                          const TransportProgressCallback& callback) {
+                          const TransportProgressCallback& callback,
+                          std::optional<std::uint64_t> max_bytes) {
     auto source = resolve_ready_path(context, identifier);
     if (!source) {
         return std::unexpected(source.error());
@@ -541,7 +557,7 @@ Result local_get_progress(void* context,
     if (auto parent = ensure_parent_directory(destination); !parent) {
         return parent;
     }
-    return copy_file_overwrite(*source, destination, callback);
+    return copy_file_overwrite(*source, destination, callback, nullptr, max_bytes);
 }
 
 Result local_put(void* context,
@@ -553,7 +569,7 @@ Result local_put(void* context,
 Result local_get(void* context,
                  std::string_view identifier,
                  const std::filesystem::path& destination) {
-    return local_get_progress(context, identifier, destination, {});
+    return local_get_progress(context, identifier, destination, {}, std::nullopt);
 }
 
 std::expected<std::string, Error> local_physical_hash(
@@ -794,8 +810,16 @@ StorageOperations make_storage_operations() noexcept {
         .remove = local_remove,
         .health_check = local_health_check,
         .put_with_progress = local_put_progress,
-        .get_with_progress = local_get_progress,
+        .get_with_progress = [](void* context, std::string_view id,
+                                const std::filesystem::path& path,
+                                const TransportProgressCallback& callback) {
+            return local_get_progress(context, id, path, callback, std::nullopt);
+        },
         .physical_hash_reads_filesystem = true,
+        .get_bounded = [](void* context, std::string_view id,
+                          const std::filesystem::path& path, std::uint64_t limit) {
+            return local_get_progress(context, id, path, {}, limit);
+        },
     };
 }
 
