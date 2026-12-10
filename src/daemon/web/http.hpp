@@ -96,7 +96,19 @@ inline auto parse_body(const httplib::Request& req,
     if (req.body.empty())
         *body = Json::object();
     else
-        *body = Json::parse(req.body, nullptr, false);
+        *body = Json::parse(
+            req.body,
+            [](int depth, Json::parse_event_t event, Json&) {
+                constexpr int max_container_depth = 64;
+                if (depth >= max_container_depth &&
+                    (event == Json::parse_event_t::object_start ||
+                     event == Json::parse_event_t::array_start)) {
+                    throw HttpError{400, "JSON nesting limit exceeded",
+                                    "invalid_request"};
+                }
+                return true;
+            },
+            false);
     if (!body->is_object())
         throw HttpError{400, "expected a JSON object", "invalid_request"};
     return body;

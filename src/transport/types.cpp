@@ -39,6 +39,8 @@ std::string_view error_code_name(ErrorCode code) noexcept {
         case ErrorCode::Cancelled:
             return "cancelled";
 
+        case ErrorCode::SizeLimitExceeded:
+            return "size_limit_exceeded";
         case ErrorCode::Unknown:
             return "unknown";
     }

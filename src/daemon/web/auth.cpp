@@ -165,9 +165,9 @@ bool same_origin(const httplib::Request& req, const std::string& host) {
                .starts_with(origin + "/");
 }
 
-void persist_sessions(WebAuth& auth) {
+bool persist_sessions(WebAuth& auth, std::string_view revoked_hash = {}) {
     if (auth.dir.empty() || auth.salt.empty())
-        return;
+        return false;
     const auto mono_now = WebClock::now();
     std::erase_if(auth.sessions, [&](const auto& entry) {
         return mono_now >= entry.second.expires ||
@@ -179,7 +179,7 @@ void persist_sessions(WebAuth& auth) {
             .count();
     json items = json::array();
     for (const auto& [hash, session] : auth.sessions) {
-        if (hash.size() != kTokenSize * 2)
+        if (hash == revoked_hash || hash.size() != kTokenSize * 2)
             continue;
         const auto exp_s = std::chrono::duration_cast<std::chrono::seconds>(
                                session.expires - mono_now)
@@ -201,10 +201,11 @@ void persist_sessions(WebAuth& auth) {
          std::move(items)}}.dump();
     if (!runtime::ensure_private_subdir(auth.dir,
                                         runtime::web_directory(auth.dir))) {
-        return;
+        return false;
     }
-    static_cast<void>(platform::private_storage::write_atomically(
-        runtime::web_sessions_path(auth.dir), serialized));
+    return platform::private_storage::write_atomically(
+               runtime::web_sessions_path(auth.dir), serialized)
+        .has_value();
 }
 
 void load_persisted_sessions(WebAuth& auth) {
@@ -381,11 +382,9 @@ std::expected<void, std::string> reload_web_auth_credentials(WebAuth& auth) {
 }
 
 static WebSession* lookup(WebAuth& auth, std::string_view cookie) {
-    if (cookie.empty())
+    if (cookie.size() != kTokenSize * 2)
         return nullptr;
-    auto it = auth.sessions.find(cookie);
-    if (it == auth.sessions.end() && cookie.size() == kTokenSize * 2)
-        it = auth.sessions.find(session_token_hash(cookie));
+    auto it = auth.sessions.find(session_token_hash(cookie));
     if (it == auth.sessions.end())
         return nullptr;
     const auto now = WebClock::now();
@@ -738,11 +737,16 @@ void authenticate(WebAuth& auth,
         std::string("; Path=/; HttpOnly; SameSite=Strict") +
         (proxy_https(req) ? "; Secure" : "");
     if (req.path == "/v1/auth/logout") {
-        if (!cookie.empty()) {
-            auth.sessions.erase(std::string{cookie});
-            if (cookie.size() == kTokenSize * 2)
-                auth.sessions.erase(session_token_hash(cookie));
-            persist_sessions(auth);
+        if (cookie.size() == kTokenSize * 2) {
+            const auto hash = session_token_hash(cookie);
+            if (auth.sessions.contains(hash) && !persist_sessions(auth, hash)) {
+                reply(res,
+                      503,
+                      {{"code", "session_revocation_failed"},
+                       {"error", "cannot persist session revocation"}});
+                return;
+            }
+            auth.sessions.erase(hash);
         }
         res.set_header("Set-Cookie", "kasumi_session=; Max-Age=0" + flags);
         reply(res, 200, {{"authenticated", false}});

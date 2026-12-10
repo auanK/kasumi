@@ -35,6 +35,7 @@ export default {
   'account.menu': 'Account',
   'account.changePassword': "Edit username and password",
   'account.signOut': 'Sign out',
+  'account.signOutFailed': 'Could not sign out. Please try again.',
 
   'auth.loginTitle': 'Sign in',
   'auth.loginHint': 'Unlock the local background service and manage your encrypted folders.',

@@ -52,6 +52,35 @@ TEST(LocalTransportTest, StoresListsAndRemovesObjects) {
     EXPECT_TRUE(result.diagnostics.empty());
 }
 
+TEST(LocalTransportTest, BoundedDownloadPreservesDestinationOnFailure) {
+    namespace transport = kasumi::transport;
+    auto workspace = kasumi::test::make_temp_workspace("local-bounded-get");
+    const auto root = kasumi::test::workspace_root(workspace);
+    auto storage = transport::open_transport((root / "store").string());
+    ASSERT_TRUE(storage);
+    ASSERT_TRUE(transport::initialize(*storage));
+    kasumi::test::write_text(root / "source", "abcd");
+    ASSERT_TRUE(transport::put(*storage, root / "source", "object"));
+
+    const auto destination = root / "copy";
+    kasumi::test::write_text(destination, "previous");
+    const auto too_large =
+        transport::get_bounded(*storage, "object", destination, 3);
+    ASSERT_FALSE(too_large);
+    EXPECT_EQ(too_large.error().code, ErrorCode::SizeLimitExceeded);
+    EXPECT_EQ(kasumi::test::read_text(destination), "previous");
+    ASSERT_TRUE(transport::get_bounded(*storage, "object", destination, 4));
+    EXPECT_EQ(kasumi::test::read_text(destination), "abcd");
+
+    ASSERT_TRUE(std::filesystem::create_directory(root / "batch"));
+    const auto batch = transport::get_batch(
+        *storage, {.destination_root = root / "batch",
+                   .identifiers = {"object"}, .max_bytes = 3});
+    ASSERT_FALSE(batch);
+    EXPECT_EQ(batch.error().code, ErrorCode::SizeLimitExceeded);
+    EXPECT_FALSE(std::filesystem::exists(root / "batch" / "object"));
+}
+
 #if defined(_WIN32)
 TEST(LocalTransportTest, ReadOnlySourceDoesNotMakeStoredCopyReadOnly) {
     auto workspace = kasumi::test::make_temp_workspace("local-readonly-copy");

@@ -143,12 +143,18 @@ download_commit_candidate(transport::Transport& storage,
                           const HeadReference& reference,
                           const std::filesystem::path& destination) {
     remove_file(destination);
-    auto result =
-        transport::get(storage, commit_object(layout, reference), destination);
+    auto result = transport::get_bounded(storage,
+                                         commit_object(layout, reference),
+                                         destination,
+                                         maximum_commit_ciphertext_size);
     if (!result) {
         if (result.error().code == transport::ErrorCode::ObjectNotFound) {
             return std::unexpected(
                 error(ErrorCode::MissingCommit, "commit object is missing"));
+        }
+        if (result.error().code == transport::ErrorCode::SizeLimitExceeded) {
+            return std::unexpected(
+                error(ErrorCode::InvalidCiphertext, "commit exceeds byte limit"));
         }
         return std::unexpected(transport_error(result.error()));
     }
@@ -210,13 +216,20 @@ try_load_head(transport::Transport& storage,
 
     if (!use_prefetched) {
         remove_file(path);
-        auto fetched = transport::get(storage, object_id, path);
+        auto fetched = transport::get_bounded(
+            storage, object_id, path, maximum_head_envelope_bytes);
         if (!fetched) {
             remove_file(path);
             if (fetched.error().code == transport::ErrorCode::ObjectNotFound) {
                 return HeadLoadResult{
                     .state = HeadLoadState::Missing,
                     .detail = "HEAD object is missing",
+                };
+            }
+            if (fetched.error().code == transport::ErrorCode::SizeLimitExceeded) {
+                return HeadLoadResult{
+                    .state = HeadLoadState::Invalid,
+                    .detail = "HEAD exceeds byte limit",
                 };
             }
             return std::unexpected(transport_error(fetched.error()));
@@ -479,6 +492,9 @@ try_load_variant(transport::Transport& storage,
                     return LoadedVariant{.state = VariantState::Missing,
                                          .commit = std::nullopt};
                 }
+                if (downloaded.error().code == ErrorCode::InvalidCiphertext) {
+                    return finish_invalid(VariantState::InvalidCiphertext);
+                }
                 return std::unexpected(downloaded.error());
             }
         }
@@ -632,6 +648,7 @@ prefetch_commit_batch(transport::Transport& storage,
             std::string{trim_trailing_slash(layout.commits_prefix)},
         .destination_root = destination_root,
         .on_progress = std::move(on_progress),
+        .max_bytes = maximum_commit_ciphertext_size,
     };
     for (const auto& [unused, references] : commit_variants) {
         static_cast<void>(unused);
@@ -648,7 +665,11 @@ prefetch_commit_batch(transport::Transport& storage,
     if (batch.identifiers.size() < min_objects) {
         return {};
     }
-    if (auto prefetched = transport::get_batch(storage, batch); !prefetched) {
+    // Keep completed files. The normal loader reads any missing objects with
+    // their own byte limits and handles invalid variants individually.
+    if (auto prefetched = transport::get_batch(storage, batch);
+        !prefetched &&
+        prefetched.error().code != transport::ErrorCode::SizeLimitExceeded) {
         return std::unexpected(transport_error(prefetched.error()));
     }
     return {};
@@ -668,6 +689,7 @@ prefetch_head_batch(transport::Transport& storage,
         .source_prefix =
             std::string{trim_trailing_slash(layout.heads_prefix)},
         .destination_root = destination_root,
+        .max_bytes = maximum_head_envelope_bytes,
     };
     for (const auto& entry : head_objects) {
         if (commit_cache != nullptr &&
@@ -689,7 +711,9 @@ prefetch_head_batch(transport::Transport& storage,
                   "failed to create HEAD prefetch directory: " +
                       dir_ec.message()));
     }
-    if (auto prefetched = transport::get_batch(storage, batch); !prefetched) {
+    if (auto prefetched = transport::get_batch(storage, batch);
+        !prefetched &&
+        prefetched.error().code != transport::ErrorCode::SizeLimitExceeded) {
         return std::unexpected(transport_error(prefetched.error()));
     }
     return {};
