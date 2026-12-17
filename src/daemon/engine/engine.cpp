@@ -1495,12 +1495,12 @@ struct DaemonTrayHost {
             };
         }
 
-        bool already_active = false;
+        bool already_running = false;
         {
             std::lock_guard handle_lock(tray_handle_mutex);
-            already_active = platform::is_system_tray_active(tray);
+            already_running = platform::is_system_tray_running(tray);
         }
-        if (!already_active) {
+        if (!already_running && sup.supported) {
             platform::SystemTrayCallbacks cbs{
                 .query_state = [this] { return query_tray_state(); },
                 .on_toggle_autostart = [this] { handle_toggle_autostart(); },
@@ -1541,6 +1541,9 @@ struct DaemonTrayHost {
             std::lock_guard handle_lock(tray_handle_mutex);
             active_now = platform::is_system_tray_active(tray);
             err_copy = tray_error;
+        }
+        if (!active_now && err_copy.empty() && sup.supported) {
+            err_copy = "waiting for system tray registration";
         }
         return DaemonTrayStatus{
             .supported = sup.supported,
@@ -1705,6 +1708,7 @@ std::expected<void, DaemonError> run_daemon(ExecutionEnvironment environment,
     std::optional<DaemonSession> active_session;
     auto wire_session = [&](DaemonSession& sess) {
         auto* st = sess.state.get();
+        std::lock_guard tray_lock(st->tray_mutex);
         const auto tray_cfg = read_daemon_tray_config(host.env);
         const bool tray_enabled = tray_cfg ? tray_cfg->enabled : true;
         const auto tray_status = host.apply_tray_enabled(tray_enabled);
@@ -1769,11 +1773,15 @@ std::expected<void, DaemonError> run_daemon(ExecutionEnvironment environment,
                 return false;
             };
             if (!has_work()) {
+#if defined(_WIN32)
                 if (active_session.has_value()) {
                     host.cv.wait(lock, has_work);
                 } else {
                     host.cv.wait_for(lock, std::chrono::seconds{1}, has_work);
                 }
+#else
+                host.cv.wait_for(lock, std::chrono::seconds{1}, has_work);
+#endif
             }
             if (stop_token.stop_requested() || host.want_exit) {
                 exit_now = true;
@@ -1830,6 +1838,28 @@ std::expected<void, DaemonError> run_daemon(ExecutionEnvironment environment,
         if (in_standby && is_daemon_running(host.env)) {
             break;
         }
+#if !defined(_WIN32)
+        if (active_session) {
+            auto& state = *active_session->state;
+            std::lock_guard tray_lock(state.tray_mutex);
+            {
+                std::lock_guard lock(state.mutex);
+                if (!state.cached_tray.enabled) {
+                    continue;
+                }
+            }
+            // Retry bus connections and publish watcher changes after login.
+            auto status = host.apply_tray_enabled(true);
+            {
+                std::lock_guard lock(state.mutex);
+                if (state.cached_tray == status) {
+                    continue;
+                }
+                state.cached_tray = std::move(status);
+            }
+            daemon_detail::notify_daemon_status_change(state);
+        }
+#endif
     }
 
     {

@@ -540,6 +540,10 @@ void stop_system_tray(SystemTrayHandle& handle) noexcept {
     handle.impl.reset();
 }
 
+bool is_system_tray_running(const SystemTrayHandle& handle) noexcept {
+    return is_system_tray_active(handle);
+}
+
 bool is_system_tray_active(const SystemTrayHandle& handle) noexcept {
     return handle.impl && handle.impl->active.load(std::memory_order_acquire);
 }

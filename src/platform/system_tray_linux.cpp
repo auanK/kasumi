@@ -67,6 +67,7 @@ struct DbusApi {
 
     struct DBusConnection;
     struct DBusMessage;
+    struct DBusPendingCall;
 
     struct DBusError {
         const char* name;
@@ -98,6 +99,7 @@ struct DbusApi {
     static constexpr int kBusSession = 0;
     static constexpr int kHandlerHandled = 0;
     static constexpr int kHandlerNotYetHandled = 1;
+    static constexpr int kMessageMethodReturn = 2;
     static constexpr int kNameFlagDoNotQueue = 0x4;
     static constexpr int kRequestNameReplyPrimaryOwner = 1;
     static constexpr int kRequestNameReplyAlreadyOwner = 4;
@@ -134,8 +136,18 @@ struct DbusApi {
     using ConnRemoveFilterFn = void (*)(DBusConnection*, MessageFn, void*);
     using ConnSendFn = dbus_bool_t (*)(
         DBusConnection*, DBusMessage*, dbus_uint32_t*);
-    using ConnSendReplyFn = DBusMessage* (*)(
-        DBusConnection*, DBusMessage*, int, DBusError*);
+    using ConnSendReplyBlockingFn = DBusMessage* (*)(DBusConnection*,
+                                                     DBusMessage*,
+                                                     int,
+                                                     DBusError*);
+    using ConnSendReplyFn = dbus_bool_t (*)(DBusConnection*,
+                                            DBusMessage*,
+                                            DBusPendingCall**,
+                                            int);
+    using PendingCancelFn = void (*)(DBusPendingCall*);
+    using PendingUnrefFn = void (*)(DBusPendingCall*);
+    using PendingCompletedFn = dbus_bool_t (*)(DBusPendingCall*);
+    using PendingStealReplyFn = DBusMessage* (*)(DBusPendingCall*);
     using ConnFlushFn = void (*)(DBusConnection*);
     using ConnRwDispatchFn = dbus_bool_t (*)(DBusConnection*, int);
     using MsgNewCallFn = DBusMessage* (*)(
@@ -146,6 +158,7 @@ struct DbusApi {
     using MsgNewSignalFn = DBusMessage* (*)(
         const char*, const char*, const char*);
     using MsgUnrefFn = void (*)(DBusMessage*);
+    using MsgGetTypeFn = int (*)(DBusMessage*);
     using MsgIsMethodCallFn = dbus_bool_t (*)(
         DBusMessage*, const char*, const char*);
     using MsgIsSignalFn = dbus_bool_t (*)(
@@ -181,7 +194,12 @@ struct DbusApi {
     ConnAddFilterFn conn_add_filter = nullptr;
     ConnRemoveFilterFn conn_remove_filter = nullptr;
     ConnSendFn conn_send = nullptr;
-    ConnSendReplyFn conn_send_with_reply_and_block = nullptr;
+    ConnSendReplyBlockingFn conn_send_with_reply_and_block = nullptr;
+    ConnSendReplyFn conn_send_with_reply = nullptr;
+    PendingCancelFn pending_cancel = nullptr;
+    PendingUnrefFn pending_unref = nullptr;
+    PendingCompletedFn pending_get_completed = nullptr;
+    PendingStealReplyFn pending_steal_reply = nullptr;
     ConnFlushFn conn_flush = nullptr;
     ConnRwDispatchFn conn_read_write_dispatch = nullptr;
     MsgNewCallFn msg_new_method_call = nullptr;
@@ -189,6 +207,7 @@ struct DbusApi {
     MsgNewErrorFn msg_new_error = nullptr;
     MsgNewSignalFn msg_new_signal = nullptr;
     MsgUnrefFn msg_unref = nullptr;
+    MsgGetTypeFn msg_get_type = nullptr;
     MsgIsMethodCallFn msg_is_method_call = nullptr;
     MsgIsSignalFn msg_is_signal = nullptr;
     MsgGetArgsFn msg_get_args = nullptr;
@@ -213,8 +232,9 @@ const DbusApi& dbus_api() noexcept {
             return out;
         }
         out.loaded =
-            load_symbol(
-                handle, "dbus_threads_init_default", out.threads_init_default) &&
+            load_symbol(handle,
+                        "dbus_threads_init_default",
+                        out.threads_init_default) &&
             load_symbol(handle, "dbus_error_init", out.error_init) &&
             load_symbol(handle, "dbus_error_free", out.error_free) &&
             load_symbol(handle, "dbus_error_is_set", out.error_is_set) &&
@@ -242,6 +262,18 @@ const DbusApi& dbus_api() noexcept {
             load_symbol(handle,
                         "dbus_connection_send_with_reply_and_block",
                         out.conn_send_with_reply_and_block) &&
+            load_symbol(handle,
+                        "dbus_connection_send_with_reply",
+                        out.conn_send_with_reply) &&
+            load_symbol(
+                handle, "dbus_pending_call_cancel", out.pending_cancel) &&
+            load_symbol(handle, "dbus_pending_call_unref", out.pending_unref) &&
+            load_symbol(handle,
+                        "dbus_pending_call_get_completed",
+                        out.pending_get_completed) &&
+            load_symbol(handle,
+                        "dbus_pending_call_steal_reply",
+                        out.pending_steal_reply) &&
             load_symbol(handle, "dbus_connection_flush", out.conn_flush) &&
             load_symbol(handle,
                         "dbus_connection_read_write_dispatch",
@@ -256,10 +288,11 @@ const DbusApi& dbus_api() noexcept {
             load_symbol(
                 handle, "dbus_message_new_signal", out.msg_new_signal) &&
             load_symbol(handle, "dbus_message_unref", out.msg_unref) &&
-            load_symbol(
-                handle, "dbus_message_is_method_call", out.msg_is_method_call) &&
-            load_symbol(
-                handle, "dbus_message_is_signal", out.msg_is_signal) &&
+            load_symbol(handle, "dbus_message_get_type", out.msg_get_type) &&
+            load_symbol(handle,
+                        "dbus_message_is_method_call",
+                        out.msg_is_method_call) &&
+            load_symbol(handle, "dbus_message_is_signal", out.msg_is_signal) &&
             load_symbol(handle, "dbus_message_get_args", out.msg_get_args) &&
             load_symbol(
                 handle, "dbus_message_append_args", out.msg_append_args) &&
@@ -268,8 +301,9 @@ const DbusApi& dbus_api() noexcept {
                         "dbus_message_iter_get_arg_type",
                         out.msg_iter_get_arg_type) &&
             load_symbol(handle, "dbus_message_iter_next", out.msg_iter_next) &&
-            load_symbol(
-                handle, "dbus_message_iter_get_basic", out.msg_iter_get_basic) &&
+            load_symbol(handle,
+                        "dbus_message_iter_get_basic",
+                        out.msg_iter_get_basic) &&
             load_symbol(
                 handle, "dbus_message_iter_recurse", out.msg_iter_recurse) &&
             load_symbol(handle,
@@ -727,6 +761,7 @@ bool spawn_xdg_open(const char* target) noexcept {
     if (target == nullptr || *target == '\0') {
         return false;
     }
+    const bool use_manager_environment = !has_graphical_session();
     const pid_t pid = ::fork();
     if (pid < 0) {
         return false;
@@ -749,6 +784,21 @@ bool spawn_xdg_open(const char* target) noexcept {
                 static_cast<void>(::close(devnull));
             }
         }
+        if (use_manager_environment) {
+            // A user service started before login may lack the display
+            // variables that the desktop later imports into systemd.
+            ::execlp("systemd-run",
+                     "systemd-run",
+                     "--user",
+                     "--quiet",
+                     "--collect",
+                     "--property=ExitType=cgroup",
+                     "--expand-environment=no",
+                     "--",
+                     "xdg-open",
+                     target,
+                     static_cast<char*>(nullptr));
+        }
         ::execlp("xdg-open", "xdg-open", target, static_cast<char*>(nullptr));
         ::_exit(127);
     }
@@ -770,6 +820,9 @@ struct SystemTrayStateImpl {
     std::thread dbus_thread;
     DbusApi::DBusConnection* conn = nullptr;
     std::string service_name;
+    DbusApi::DBusPendingCall* registration = nullptr;
+    bool watcher_present = false;
+    std::chrono::steady_clock::time_point next_registration{};
     bool sni_registered = false;
     bool menu_registered = false;
     bool filter_added = false;
@@ -777,6 +830,7 @@ struct SystemTrayStateImpl {
     SystemTrayState last_state{};
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> refresh_pending{false};
+    std::atomic<bool> running{false};
     std::atomic<bool> active{false};
 };
 
@@ -864,9 +918,32 @@ void dispatch_menu_click(SystemTrayStateImpl& impl, std::int32_t id) noexcept {
     }
 }
 
-void send_register_sni(const DbusApi& api,
-                       DbusApi::DBusConnection* conn,
-                       const std::string& service_name) noexcept {
+void update_registration(const DbusApi& api,
+                         SystemTrayStateImpl& impl) noexcept {
+    if (!impl.watcher_present || impl.active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (impl.registration != nullptr) {
+        if (api.pending_get_completed(impl.registration)) {
+            auto* reply = api.pending_steal_reply(impl.registration);
+            api.pending_unref(impl.registration);
+            impl.registration = nullptr;
+            if (reply != nullptr) {
+                impl.active.store(api.msg_get_type(reply) ==
+                                      DbusApi::kMessageMethodReturn,
+                                  std::memory_order_release);
+                api.msg_unref(reply);
+            }
+            impl.next_registration =
+                std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        }
+        return;
+    }
+    if (std::chrono::steady_clock::now() < impl.next_registration) {
+        return;
+    }
+    impl.next_registration =
+        std::chrono::steady_clock::now() + std::chrono::seconds{2};
     DbusApi::DBusMessage* msg = api.msg_new_method_call(
         kSniWatcherService,
         kSniWatcherPath,
@@ -875,11 +952,12 @@ void send_register_sni(const DbusApi& api,
     if (msg == nullptr) {
         return;
     }
-    const char* name_cstr = service_name.c_str();
-    api.msg_append_args(
-        msg, DbusApi::kTypeString, &name_cstr, DbusApi::kTypeInvalid);
-    api.conn_send(conn, msg, nullptr);
-    api.conn_flush(conn);
+    const char* name_cstr = impl.service_name.c_str();
+    if (api.msg_append_args(
+            msg, DbusApi::kTypeString, &name_cstr, DbusApi::kTypeInvalid)) {
+        // The watcher may read our exported properties before replying.
+        api.conn_send_with_reply(impl.conn, msg, &impl.registration, 5000);
+    }
     api.msg_unref(msg);
 }
 
@@ -1356,7 +1434,16 @@ int menu_message_handler(DbusApi::DBusConnection* conn,
     return DbusApi::kHandlerNotYetHandled;
 }
 
-int watcher_filter_handler(DbusApi::DBusConnection* conn,
+void cancel_registration(const DbusApi& api,
+                         SystemTrayStateImpl& impl) noexcept {
+    if (impl.registration != nullptr) {
+        api.pending_cancel(impl.registration);
+        api.pending_unref(impl.registration);
+        impl.registration = nullptr;
+    }
+}
+
+int watcher_filter_handler(DbusApi::DBusConnection*,
                            DbusApi::DBusMessage* msg,
                            void* user_data) noexcept {
     auto* impl = static_cast<SystemTrayStateImpl*>(user_data);
@@ -1380,9 +1467,12 @@ int watcher_filter_handler(DbusApi::DBusConnection* conn,
                              &new_owner,
                              DbusApi::kTypeInvalid)) {
             if (name != nullptr &&
-                std::string_view{name} == kSniWatcherService &&
-                new_owner != nullptr && *new_owner != '\0') {
-                send_register_sni(api, conn, impl->service_name);
+                std::string_view{name} == kSniWatcherService) {
+                cancel_registration(api, *impl);
+                impl->active.store(false, std::memory_order_release);
+                impl->watcher_present =
+                    new_owner != nullptr && *new_owner != '\0';
+                impl->next_registration = {};
             }
         }
         api.error_free(&err);
@@ -1393,6 +1483,7 @@ int watcher_filter_handler(DbusApi::DBusConnection* conn,
 void dbus_loop(SystemTrayStateImpl& impl) noexcept {
     const auto& api = dbus_api();
     while (!impl.stop_requested.load(std::memory_order_acquire)) {
+        update_registration(api, impl);
         if (impl.refresh_pending.exchange(false, std::memory_order_acq_rel)) {
             impl.last_state = poll_current_state(impl);
             ++impl.menu_revision;
@@ -1419,7 +1510,9 @@ void dbus_loop(SystemTrayStateImpl& impl) noexcept {
             break;
         }
     }
+    cancel_registration(api, impl);
     impl.active.store(false, std::memory_order_release);
+    impl.running.store(false, std::memory_order_release);
 }
 
 bool watcher_has_owner(const DbusApi& api,
@@ -1501,13 +1594,6 @@ void destroy_system_tray(SystemTrayStateImpl* impl) noexcept {
 }
 
 SystemTraySupport query_system_tray_support() noexcept {
-    if (!has_graphical_session()) {
-        return SystemTraySupport{
-            .supported = false,
-            .method = "headless",
-            .detail = "no graphical desktop session (DISPLAY/WAYLAND_DISPLAY)",
-        };
-    }
     if (!has_session_dbus()) {
         return SystemTraySupport{
             .supported = false,
@@ -1554,13 +1640,6 @@ start_system_tray(SystemTrayCallbacks callbacks) {
     api.error_free(&err);
     api.conn_set_exit_on_disconnect(conn, 0U);
 
-    if (!watcher_has_owner(api, conn)) {
-        api.conn_close(conn);
-        api.conn_unref(conn);
-        return std::unexpected(
-            "StatusNotifierWatcher is not running on the session bus");
-    }
-
     const auto seq = g_sni_instance_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
     const std::string service_name =
         "org.kde.StatusNotifierItem-" + std::to_string(::getpid()) + "-" +
@@ -1605,7 +1684,10 @@ start_system_tray(SystemTrayCallbacks callbacks) {
     }
     impl->menu_registered = true;
 
-    api.conn_add_filter(conn, &watcher_filter_handler, impl.get(), nullptr);
+    if (!api.conn_add_filter(
+            conn, &watcher_filter_handler, impl.get(), nullptr)) {
+        return std::unexpected("failed to watch for the StatusNotifierWatcher");
+    }
     impl->filter_added = true;
     api.error_init(&err);
     api.bus_add_match(
@@ -1613,10 +1695,18 @@ start_system_tray(SystemTrayCallbacks callbacks) {
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
         "member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'",
         &err);
+    if (api.error_is_set(&err)) {
+        std::string detail = err.message != nullptr
+                                 ? err.message
+                                 : "failed to subscribe to D-Bus";
+        api.error_free(&err);
+        return std::unexpected(std::move(detail));
+    }
     api.error_free(&err);
 
-    send_register_sni(api, conn, impl->service_name);
-    impl->active.store(true, std::memory_order_release);
+    // The match must be installed before the lookup to catch a late watcher.
+    impl->watcher_present = watcher_has_owner(api, conn);
+    impl->running.store(true, std::memory_order_release);
 
     try {
         impl->action_thread = std::thread([ptr = impl.get()] {
@@ -1633,7 +1723,7 @@ start_system_tray(SystemTrayCallbacks callbacks) {
 }
 
 void refresh_system_tray(SystemTrayHandle& handle) noexcept {
-    if (!handle.impl || !handle.impl->active.load(std::memory_order_acquire)) {
+    if (!is_system_tray_running(handle)) {
         return;
     }
     handle.impl->refresh_pending.store(true, std::memory_order_release);
@@ -1641,6 +1731,10 @@ void refresh_system_tray(SystemTrayHandle& handle) noexcept {
 
 void stop_system_tray(SystemTrayHandle& handle) noexcept {
     handle.impl.reset();
+}
+
+bool is_system_tray_running(const SystemTrayHandle& handle) noexcept {
+    return handle.impl && handle.impl->running.load(std::memory_order_acquire);
 }
 
 bool is_system_tray_active(const SystemTrayHandle& handle) noexcept {
