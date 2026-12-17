@@ -350,6 +350,15 @@ add_test(NAME kasumi_cli_process_contract
         --binary $<TARGET_FILE:kasumi>)
 set_tests_properties(kasumi_cli_process_contract PROPERTIES LABELS "integration.cli")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME kasumi_linux_tray
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/integration/daemon/test_linux_tray.py
+            $<TARGET_FILE:kasumi>)
+    set_tests_properties(kasumi_linux_tray PROPERTIES
+        LABELS "integration.daemon" SKIP_RETURN_CODE 77 TIMEOUT 90)
+endif()
+
 kasumi_add_test_suite(
     kasumi_test_unit_core_diff
     "unit.core.diff"
