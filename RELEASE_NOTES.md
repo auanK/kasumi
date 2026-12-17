@@ -1,12 +1,10 @@
-# Kasumi v0.1.2
+# Kasumi v0.1.3
 
-Security update for Web UI sessions, API request handling, and remote history downloads.
+The Linux tray icon now appears when the desktop tray becomes available, even if the Kasumi daemon started earlier.
 
 ## What's Fixed
 
-- **Web UI authentication** now requires the original session token. Existing browser sessions continue to work.
-- **Sign-out** is confirmed after the daemon saves the revocation. If saving fails, the Web UI reports the error and lets the user retry.
-- **Web API requests** with more than 64 levels of JSON nesting are rejected during parsing.
-- **Remote history downloads** enforce byte limits during single and batch transfers of HEADs and commits.
+- **KDE Plasma and GNOME with AppIndicator** can display the icon after login or a tray watcher restart without restarting the daemon.
+- **Tray status** in the CLI and Web UI follows the desktop's registration response.
 
-**Full Changelog:** https://github.com/auanK/kasumi/compare/v0.1.1...v0.1.2
+[Full Changelog](https://github.com/auanK/kasumi/compare/v0.1.2...v0.1.3)
