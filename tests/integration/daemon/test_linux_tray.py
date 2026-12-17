@@ -107,17 +107,29 @@ def exercise(binary):
             attempts = root / "registration"
             attempts.unlink(missing_ok=True)
             process = spawn(sys.executable, __file__, "watcher", mode, str(attempts))
+
             def registered_items():
                 if not attempts.exists():
                     return None
                 registrations = attempts.read_text(encoding="utf-8").splitlines()
                 return registrations if len(registrations) >= expected_attempts else None
+
             registrations = wait_for(f"the {mode} watcher to receive registration",
                                      registered_items)
             return process, registrations[-1]
 
+        def daemon_waiting_for_bus():
+            result = kasumi("daemon", "status", "--json")
+            if result.returncode != 0:
+                return False
+            data = json.loads(result.stdout)["data"]
+            tray = data["tray"]
+            # The CLI can also report status when the daemon is offline.
+            return (data["running"] and not tray["active"]
+                    and str(root / "bus") in tray["detail"])
+
         daemon = spawn(binary, "daemon", "run", "--foreground")
-        wait_for("the daemon to start", lambda: kasumi("daemon", "status").returncode == 0)
+        wait_for("the running daemon to report the missing bus", daemon_waiting_for_bus)
         spawn("dbus-daemon", "--session", "--nofork", f"--address={address}")
         wait_for("the session bus socket", (root / "bus").exists)
         bus = dbus.bus.BusConnection(address)
@@ -141,8 +153,11 @@ def exercise(binary):
         assert daemon.poll() is None
         kasumi("daemon", "tray", "disable").check_returncode()
         assert not item_names()
-        kasumi("stop").check_returncode()
+        # The stop command waits for the PID to disappear, so reap our child
+        # while the stop command is still running.
+        stop_request = spawn(binary, "stop")
         assert daemon.wait(timeout=10) == 0
+        assert stop_request.wait(timeout=10) == 0
 
 
 if sys.argv[1] == "watcher":
