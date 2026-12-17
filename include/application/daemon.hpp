@@ -95,6 +95,8 @@ struct DaemonTrayStatus {
     bool active = false;
     std::string method;
     std::string detail;
+
+    bool operator==(const DaemonTrayStatus&) const = default;
 };
 
 struct DaemonProfileStatus {
