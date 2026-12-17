@@ -1014,10 +1014,10 @@ void register_daemon_routes(httplib::Server& server,
                         .detail = sup.detail,
                     };
                 }
-            }
-            {
-                std::lock_guard lock(state.mutex);
-                state.cached_tray = tray_status;
+                {
+                    std::lock_guard lock(state.mutex);
+                    state.cached_tray = tray_status;
+                }
             }
             notify_daemon_status_change(state);
             return tray_status;

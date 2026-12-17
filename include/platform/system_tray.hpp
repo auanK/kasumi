@@ -50,6 +50,8 @@ start_system_tray(SystemTrayCallbacks callbacks);
 void refresh_system_tray(SystemTrayHandle& handle) noexcept;
 void stop_system_tray(SystemTrayHandle& handle) noexcept;
 
+[[nodiscard]] bool
+is_system_tray_running(const SystemTrayHandle& handle) noexcept;
 [[nodiscard]] bool is_system_tray_active(const SystemTrayHandle& handle) noexcept;
 
 bool open_desktop_url(std::string_view url) noexcept;
