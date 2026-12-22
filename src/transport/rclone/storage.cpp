@@ -137,7 +137,8 @@ std::expected<State*, Error>
 require_ready(void* context,
               std::optional<std::string_view> identifier = std::nullopt) {
     auto* state = static_cast<State*>(context);
-    if (state == nullptr || !state->ready ||
+    if (state == nullptr ||
+        !rc_process_state(*state).ready.load(std::memory_order_acquire) ||
         state->configuration.remote_name.empty()) {
         return std::unexpected(invalid_context_error());
     }
@@ -530,8 +531,9 @@ Result run_copy(State& state,
         if (!stop_orphan_async_group(state, group)) {
             error.message +=
                 "; rclone async job termination could not be confirmed";
-            if (!read_only && state.process_started) {
-                state.ready = false;
+            auto& proc = rc_process_state(state);
+            if (!read_only && proc.process_started) {
+                proc.ready.store(false, std::memory_order_release);
             }
         }
         return std::unexpected(std::move(error));
@@ -552,8 +554,9 @@ Result run_copy(State& state,
         if (!stop_orphan_async_group(state, group)) {
             error.message +=
                 "; rclone async job termination could not be confirmed";
-            if (!read_only && state.process_started) {
-                state.ready = false;
+            auto& proc = rc_process_state(state);
+            if (!read_only && proc.process_started) {
+                proc.ready.store(false, std::memory_order_release);
             }
         }
         return std::unexpected(std::move(error));
@@ -668,8 +671,9 @@ Result run_copy(State& state,
     const auto fail = [&](Error error) -> Result {
         if (!finish_cleanup()) {
             error.message += "; rclone job termination could not be confirmed";
-            if (!read_only && state.process_started) {
-                state.ready = false;
+            auto& proc = rc_process_state(state);
+            if (!read_only && proc.process_started) {
+                proc.ready.store(false, std::memory_order_release);
             }
         }
         return std::unexpected(std::move(error));

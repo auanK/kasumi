@@ -199,6 +199,9 @@ std::expected<std::optional<LocalMappedEntry>, std::string>
 lookup_mapped_path(const std::filesystem::path& database_path,
                    std::string_view logical_path);
 
+// Requests SQLite to release unused cached heap memory back to the allocator.
+void release_memory() noexcept;
+
 } // namespace kasumi::state_storage
 
 #endif

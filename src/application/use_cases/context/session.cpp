@@ -260,6 +260,8 @@ std::expected<void, Error> prepare_operation(const ExecutionInput& input,
                       .rclone_config = runtime_data->rclone_config,
                       .bandwidth_limit = expected_binding.bandwidth_limit,
                       .rclone_working_dir = expected_binding.rclone_working_dir,
+                      .shared_rclone_pool =
+                          warm != nullptr ? warm->shared_rclone_pool : nullptr,
                   });
     if (!opened_storage) {
         return fail(transport::describe(opened_storage.error()));
@@ -290,6 +292,8 @@ std::expected<void, Error> prepare_operation(const ExecutionInput& input,
     if (output.commit_cache == nullptr && !output.app_data_dir.empty()) {
         auto cache = std::make_unique<history_storage::CommitCache>();
         cache->disk_cache_root = runtime::commit_cache_root(output.app_data_dir);
+        cache->max_memory_bytes = 0;
+        cache->max_memory_entries = 0;
         output.commit_cache = cache.get();
         output.owned_commit_cache = std::move(cache);
     }

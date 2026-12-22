@@ -3278,4 +3278,94 @@ TEST(RcloneStorageTest, AsyncCopyStopsGroupWhenSubmissionResponseIsLost) {
     }
 }
 
+TEST(RcloneStorageTest, SharedRclonePoolLifecycleOnEmptyPool) {
+    auto pool =
+        kasumi::transport::create_shared_rclone_pool(std::chrono::seconds{60});
+    EXPECT_TRUE(pool.state != nullptr);
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 0U);
+    kasumi::transport::evict_idle_rclone_processes(pool);
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 0U);
+    kasumi::transport::shutdown_shared_rclone_pool(pool);
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 0U);
+    kasumi::transport::shutdown_shared_rclone_pool(pool);
+}
+
+TEST(RcloneStorageTest,
+     SharedRclonePoolReusesSingleDaemonAcrossProfilesAndEvictsIdle) {
+    using namespace std::chrono_literals;
+    const auto probe = kasumi::transport::probe_rclone_installation();
+    if (!probe.found || !probe.meets_minimum) {
+        GTEST_SKIP() << probe.detail;
+    }
+
+    auto workspace = kasumi::test::make_temp_workspace("rclone-shared-pool");
+    const auto rclone_config =
+        kasumi::test::workspace_path(workspace, "rclone.conf");
+    kasumi::test::write_text(rclone_config, "[fixture]\ntype = local\n");
+
+    const auto& root = kasumi::test::workspace_root(workspace);
+    const auto p1 = kasumi::test::workspace_path(workspace, "p1");
+    const auto p2 = kasumi::test::workspace_path(workspace, "p2");
+    const auto p3 = kasumi::test::workspace_path(workspace, "p3");
+    std::filesystem::create_directories(p1);
+    std::filesystem::create_directories(p2);
+    std::filesystem::create_directories(p3);
+
+    auto pool = kasumi::transport::create_shared_rclone_pool(200ms);
+
+    auto t1 = kasumi::transport::open_transport(
+        "fixture:p1",
+        kasumi::transport::TransportOptions{
+            .rclone_config = rclone_config,
+            .rclone_working_dir = root,
+            .shared_rclone_pool = &pool,
+        });
+    ASSERT_TRUE(t1.has_value()) << t1.error().message;
+
+    auto t2 = kasumi::transport::open_transport(
+        "fixture:p2",
+        kasumi::transport::TransportOptions{
+            .rclone_config = rclone_config,
+            .rclone_working_dir = root,
+            .shared_rclone_pool = &pool,
+        });
+    ASSERT_TRUE(t2.has_value()) << t2.error().message;
+
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 1U);
+
+    auto* s1 = static_cast<rclone_detail::State*>(t1->state.get());
+    auto* s2 = static_cast<rclone_detail::State*>(t2->state.get());
+    const auto pid1 =
+        rclone_detail::post_rc(*s1, "core/pid", "{}", 64U * 1024U, 5s);
+    const auto pid2 =
+        rclone_detail::post_rc(*s2, "core/pid", "{}", 64U * 1024U, 5s);
+    ASSERT_TRUE(pid1.has_value()) << pid1.error().message;
+    ASSERT_TRUE(pid2.has_value()) << pid2.error().message;
+    EXPECT_EQ(*pid1, *pid2);
+
+    auto t3 = kasumi::transport::open_transport(
+        "fixture:p3",
+        kasumi::transport::TransportOptions{
+            .rclone_config = rclone_config,
+            .bandwidth_limit = std::string{"1M"},
+            .rclone_working_dir = root,
+            .shared_rclone_pool = &pool,
+        });
+    ASSERT_TRUE(t3.has_value()) << t3.error().message;
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 2U);
+
+    // Active views prevent eviction even after idle TTL passes.
+    std::this_thread::sleep_for(250ms);
+    kasumi::transport::evict_idle_rclone_processes(pool);
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 2U);
+
+    // Releasing views allows eviction after idle TTL.
+    t1->state.reset();
+    t2->state.reset();
+    t3->state.reset();
+    std::this_thread::sleep_for(250ms);
+    kasumi::transport::evict_idle_rclone_processes(pool);
+    EXPECT_EQ(kasumi::transport::active_rclone_process_count(pool), 0U);
+}
+
 } // namespace

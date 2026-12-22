@@ -2282,4 +2282,85 @@ TEST(DaemonEngineTest, RetriesAfterBackoffWithoutWatcherOrPoll) {
     app::stop_daemon_session(*session);
 }
 
+TEST(DaemonEngineTest,
+     IdleCacheEvictionReleasesWarmObservationWithoutBreakingFastNoop) {
+    auto workspace = kasumi::test::make_temp_workspace("kasumi-idle-evict-");
+    const app::ExecutionEnvironment env{
+        .app_data_dir = kasumi::test::workspace_path(workspace, "app")};
+    const auto local_dir = kasumi::test::workspace_path(workspace, "local");
+    const auto remote_dir = kasumi::test::workspace_path(workspace, "remote");
+    std::filesystem::create_directories(local_dir);
+    std::filesystem::create_directories(remote_dir);
+    const std::string hex_key(64, '4');
+
+    ASSERT_TRUE(
+        app::create_profile(
+            env,
+            app::Profile{
+                .name = "main",
+                .local_dir = local_dir,
+                .remote_dir = kasumi::platform::path::to_utf8(remote_dir),
+                .key_storage = app::KeyStorage::File,
+                .sync_interval_seconds = 10U,
+            },
+            app::MasterKeyHex{hex_key})
+            .has_value());
+    kasumi::test::write_text(local_dir / "doc.txt", "hello");
+    const auto init_sync = app::execute(app::ExecutionInput{
+        .request = {.operation = app::Operation::Sync, .profile_name = "main"},
+        .credentials = app::NoCredentials{},
+        .environment = env});
+    ASSERT_TRUE(init_sync.has_value())
+        << (init_sync ? std::string{} : init_sync.error().detail);
+
+    app::DaemonOptions opts;
+    opts.watch_debounce = 100ms;
+    opts.warm_cache_idle_ttl = 500ms;
+    opts.warm_transport_idle_ttl = 500ms;
+    opts.full_scan_verification_interval = 10min;
+    opts.enable_ipc_server = false;
+    auto session = start_test_daemon(env, opts);
+    ASSERT_TRUE(session.has_value()) << session.error().detail;
+
+    // Wait for initial sync to populate warm observation cache and warm
+    // transport.
+    ASSERT_TRUE(wait_until(
+        [&] {
+            const auto st = app::query_daemon_session_status(*session, "main");
+            return st && st->profiles[0].sync_runs >= 1U &&
+                   st->profiles[0].warm_cache_entries >= 1U;
+        },
+        15s));
+
+    // After warm_cache_idle_ttl and warm_transport_idle_ttl elapse, both are
+    // evicted.
+    ASSERT_TRUE(wait_until(
+        [&] {
+            const auto st = app::query_daemon_session_status(*session, "main");
+            return st && st->profiles[0].warm_cache_entries == 0U &&
+                   !st->profiles[0].warm_transport_active;
+        },
+        10s));
+
+    const auto runs_before =
+        app::query_daemon_session_status(*session, "main")
+            ->profiles[0]
+            .sync_runs;
+
+    // Next timer-driven fast_noop poll still succeeds without an extra full
+    // sync run!
+    ASSERT_TRUE(wait_until(
+        [&] {
+            const auto st = app::query_daemon_session_status(*session, "main");
+            return st && st->profiles[0].fast_noop_polls >= 1U;
+        },
+        20s));
+    const auto final_st = app::query_daemon_session_status(*session, "main");
+    ASSERT_TRUE(final_st.has_value());
+    EXPECT_EQ(final_st->profiles[0].sync_runs, runs_before);
+    EXPECT_GE(final_st->profiles[0].fast_noop_polls, 1U);
+
+    app::stop_daemon_session(*session);
+}
+
 } // namespace

@@ -981,8 +981,292 @@ void destroy_state(void* context) noexcept {
     if (state == nullptr) {
         return;
     }
+    if (state->shared_daemon != nullptr) {
+        touch_rc_activity(*state->shared_daemon);
+        state->shared_daemon.reset();
+        delete state;
+        return;
+    }
     (void)shutdown_state(*state);
     delete state;
+}
+
+namespace {
+
+struct RcloneProcessKey {
+    std::filesystem::path canonical_executable;
+    std::optional<std::filesystem::path> config_path;
+    std::optional<std::filesystem::file_time_type> config_stamp;
+    std::optional<std::string> bandwidth_limit;
+    std::optional<std::filesystem::path> effective_working_dir;
+
+    bool operator==(const RcloneProcessKey&) const = default;
+};
+
+struct PooledRcloneEntry {
+    RcloneProcessKey key;
+    std::shared_ptr<State> daemon;
+    std::chrono::steady_clock::time_point last_used{};
+};
+
+std::optional<std::filesystem::file_time_type>
+query_config_stamp(const std::optional<std::filesystem::path>& path) {
+    if (!path || path->empty()) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    const auto stamp = std::filesystem::last_write_time(*path, ec);
+    return ec ? std::nullopt : std::optional{stamp};
+}
+
+std::optional<std::filesystem::path>
+resolve_effective_config_path(const detail::RcloneConfiguration& config) {
+    if (config.config_path && !config.config_path->empty()) {
+        return config.config_path;
+    }
+    if (auto ambient = platform::path::environment_value("RCLONE_CONFIG");
+        ambient && !ambient->empty()) {
+        return ambient;
+    }
+    return std::nullopt;
+}
+
+RcloneProcessKey make_process_key(const std::filesystem::path& executable,
+                                  const detail::RcloneConfiguration& config) {
+    auto config_path = resolve_effective_config_path(config);
+    auto stamp = query_config_stamp(config_path);
+    std::optional<std::filesystem::path> effective_wd;
+    if (working_directory_required_for_remote(config) &&
+        config.working_directory && !config.working_directory->empty()) {
+        std::error_code ec;
+        auto canon =
+            std::filesystem::weakly_canonical(*config.working_directory, ec);
+        effective_wd = ec ? *config.working_directory : std::move(canon);
+    }
+    std::optional<std::string> bw;
+    if (config.bandwidth_limit && !config.bandwidth_limit->empty()) {
+        bw = config.bandwidth_limit;
+    }
+    return RcloneProcessKey{
+        .canonical_executable = executable,
+        .config_path = std::move(config_path),
+        .config_stamp = stamp,
+        .bandwidth_limit = std::move(bw),
+        .effective_working_dir = std::move(effective_wd),
+    };
+}
+
+std::chrono::steady_clock::time_point
+entry_last_activity(const PooledRcloneEntry& entry) noexcept {
+    const auto ns =
+        entry.daemon->last_activity_ns.load(std::memory_order_relaxed);
+    const auto atomic_tp =
+        std::chrono::steady_clock::time_point{std::chrono::nanoseconds{ns}};
+    return atomic_tp > entry.last_used ? atomic_tp : entry.last_used;
+}
+
+State* make_pooled_view(detail::RcloneConfiguration configuration,
+                        std::shared_ptr<State> daemon) {
+    auto view = std::make_unique<State>();
+    view->configuration = std::move(configuration);
+    view->configuration.executable = daemon->configuration.executable;
+    view->shared_daemon = std::move(daemon);
+    view->ready.store(true, std::memory_order_release);
+    touch_rc_activity(*view->shared_daemon);
+    return view.release();
+}
+
+} // namespace
+
+} // namespace kasumi::transport::rclone_detail
+
+namespace kasumi::transport {
+
+struct SharedRclonePoolState {
+    std::mutex mutex;
+    std::chrono::milliseconds idle_ttl{std::chrono::seconds{60}};
+    bool shutting_down = false;
+    std::vector<rclone_detail::PooledRcloneEntry> entries;
+};
+
+void destroy_shared_rclone_pool(SharedRclonePoolState* state) noexcept {
+    if (state == nullptr) {
+        return;
+    }
+    std::vector<std::shared_ptr<rclone_detail::State>> to_stop;
+    {
+        std::lock_guard lock(state->mutex);
+        state->shutting_down = true;
+        to_stop.reserve(state->entries.size());
+        for (auto& entry : state->entries) {
+            to_stop.push_back(std::move(entry.daemon));
+        }
+        state->entries.clear();
+    }
+    to_stop.clear();
+    delete state;
+}
+
+SharedRclonePool
+create_shared_rclone_pool(std::chrono::milliseconds idle_ttl) {
+    auto state = std::unique_ptr<SharedRclonePoolState,
+                                 void (*)(SharedRclonePoolState*) noexcept>{
+        new SharedRclonePoolState{}, &destroy_shared_rclone_pool};
+    state->idle_ttl =
+        idle_ttl < std::chrono::milliseconds{0} ? std::chrono::milliseconds{0}
+                                                : idle_ttl;
+    return SharedRclonePool{.state = std::move(state)};
+}
+
+void evict_idle_rclone_processes(
+    SharedRclonePool& pool,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (!pool.state) {
+        return;
+    }
+    auto& ps = *pool.state;
+    std::vector<std::shared_ptr<rclone_detail::State>> to_stop;
+    {
+        std::lock_guard lock(ps.mutex);
+        for (auto it = ps.entries.begin(); it != ps.entries.end();) {
+            if (!it->daemon) {
+                it = ps.entries.erase(it);
+                continue;
+            }
+            const bool dead =
+                !it->daemon->ready.load(std::memory_order_acquire) ||
+                rclone_detail::child_process_exited(*it->daemon);
+            if (it->daemon.use_count() == 1 &&
+                (dead ||
+                 now - rclone_detail::entry_last_activity(*it) >=
+                     ps.idle_ttl)) {
+                to_stop.push_back(std::move(it->daemon));
+                it = ps.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    to_stop.clear();
+}
+
+std::size_t active_rclone_process_count(const SharedRclonePool& pool) noexcept {
+    if (!pool.state) {
+        return 0;
+    }
+    auto& ps = *pool.state;
+    std::lock_guard lock(ps.mutex);
+    return ps.entries.size();
+}
+
+void shutdown_shared_rclone_pool(SharedRclonePool& pool) noexcept {
+    pool.state.reset();
+}
+
+} // namespace kasumi::transport
+
+namespace kasumi::transport::rclone_detail {
+
+std::expected<State*, Error>
+acquire_pooled_state(detail::RcloneConfiguration configuration) {
+    if (configuration.shared_pool == nullptr ||
+        !configuration.shared_pool->state) {
+        return start_state(std::move(configuration));
+    }
+    if (const auto valid = validate_configuration(configuration); !valid) {
+        return std::unexpected(valid.error());
+    }
+    auto executable = resolve_rclone_executable(configuration);
+    if (!executable) {
+        return std::unexpected(executable.error());
+    }
+    auto& pool = *configuration.shared_pool->state;
+    const auto key = make_process_key(*executable, configuration);
+    const auto now = std::chrono::steady_clock::now();
+
+    std::vector<std::shared_ptr<State>> stale;
+    std::shared_ptr<State> found_daemon;
+    {
+        std::lock_guard lock(pool.mutex);
+        if (pool.shutting_down) {
+            return std::unexpected(
+                make_error(ErrorCode::Cancelled, "rclone pool is shutting down"));
+        }
+        for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+            if (it->key == key) {
+                if (it->daemon &&
+                    it->daemon->ready.load(std::memory_order_acquire) &&
+                    !child_process_exited(*it->daemon)) {
+                    it->last_used = now;
+                    found_daemon = it->daemon;
+                    break;
+                }
+                if (it->daemon) {
+                    stale.push_back(std::move(it->daemon));
+                }
+                it = pool.entries.erase(it);
+                continue;
+            }
+            ++it;
+        }
+    }
+    stale.clear();
+    if (found_daemon) {
+        return make_pooled_view(std::move(configuration),
+                                std::move(found_daemon));
+    }
+
+    detail::RcloneConfiguration daemon_cfg = configuration;
+    daemon_cfg.executable = *executable;
+    daemon_cfg.shared_pool = nullptr;
+    if (!key.effective_working_dir) {
+        daemon_cfg.working_directory.reset();
+    }
+    auto started = start_state(std::move(daemon_cfg));
+    if (!started) {
+        return std::unexpected(started.error());
+    }
+    std::shared_ptr<State> daemon(*started, [](State* raw) noexcept {
+        destroy_state(raw);
+    });
+
+    std::shared_ptr<State> discard;
+    std::shared_ptr<State> chosen;
+    {
+        std::lock_guard lock(pool.mutex);
+        if (pool.shutting_down) {
+            discard = std::move(daemon);
+        } else {
+            const auto existing =
+                std::ranges::find(pool.entries, key, &PooledRcloneEntry::key);
+            if (existing != pool.entries.end() && existing->daemon &&
+                existing->daemon->ready.load(std::memory_order_acquire) &&
+                !child_process_exited(*existing->daemon)) {
+                existing->last_used = std::chrono::steady_clock::now();
+                chosen = existing->daemon;
+                discard = std::move(daemon);
+            } else {
+                if (existing != pool.entries.end()) {
+                    discard = std::move(existing->daemon);
+                    existing->daemon = daemon;
+                    existing->last_used = std::chrono::steady_clock::now();
+                } else {
+                    pool.entries.push_back(PooledRcloneEntry{
+                        .key = key,
+                        .daemon = daemon,
+                        .last_used = std::chrono::steady_clock::now(),
+                    });
+                }
+                chosen = std::move(daemon);
+            }
+        }
+    }
+    discard.reset();
+    if (!chosen) {
+        return std::unexpected(
+            make_error(ErrorCode::Cancelled, "rclone pool is shutting down"));
+    }
+    return make_pooled_view(std::move(configuration), std::move(chosen));
 }
 
 std::expected<std::string, std::string> run_rclone_readonly_cli(
@@ -1305,7 +1589,11 @@ namespace kasumi::transport::detail {
 
 std::expected<Transport, Error>
 open_rclone_backend(RcloneConfiguration configuration) {
-    auto state = rclone_detail::start_state(std::move(configuration));
+    auto state = (configuration.shared_pool != nullptr &&
+                  configuration.shared_pool->state != nullptr)
+                     ? rclone_detail::acquire_pooled_state(
+                           std::move(configuration))
+                     : rclone_detail::start_state(std::move(configuration));
     if (!state) {
         return std::unexpected(state.error());
     }

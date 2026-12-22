@@ -56,7 +56,8 @@ resolve_layout(const Credentials& credentials,
 
 std::expected<transport::Transport, Error>
 open_transport(const runtime::RuntimeData& runtime_data,
-               const std::optional<std::string>& bandwidth_limit) {
+               const std::optional<std::string>& bandwidth_limit,
+               transport::SharedRclonePool* shared_rclone_pool) {
     auto opened = transport::open_transport(
         runtime_data.storage_location,
         transport::TransportOptions{
@@ -65,6 +66,7 @@ open_transport(const runtime::RuntimeData& runtime_data,
             .bandwidth_limit = bandwidth_limit ? bandwidth_limit
                                                : runtime_data.bandwidth_limit,
             .rclone_working_dir = runtime_data.rclone_working_dir,
+            .shared_rclone_pool = shared_rclone_pool,
         });
     if (!opened) {
         return std::unexpected(
@@ -76,11 +78,13 @@ open_transport(const runtime::RuntimeData& runtime_data,
 std::expected<transport::Transport, Error>
 borrow_or_open_transport(transport::Transport* cache,
                          const runtime::RuntimeData& runtime_data,
-                         const std::optional<std::string>& bandwidth_limit) {
+                         const std::optional<std::string>& bandwidth_limit,
+                         transport::SharedRclonePool* shared_rclone_pool) {
     if (cache && transport::valid(*cache)) {
         return transport::borrow_transport(*cache);
     }
-    auto opened = open_transport(runtime_data, bandwidth_limit);
+    auto opened =
+        open_transport(runtime_data, bandwidth_limit, shared_rclone_pool);
     if (!opened || !cache) {
         return opened;
     }

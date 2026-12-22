@@ -37,6 +37,7 @@ struct RcloneConfiguration {
     std::filesystem::path forbidden_executable_root;
     std::optional<std::string> bandwidth_limit;
     std::optional<std::filesystem::path> working_directory = std::nullopt;
+    SharedRclonePool* shared_pool = nullptr;
 };
 
 // Opens a transport backed by the local filesystem.

@@ -4,6 +4,9 @@
 #include "daemon/engine/profile_state.hpp"
 #include "daemon/engine/session_state.hpp"
 #include "daemon/web/jobs/jobs.hpp"
+#include "daemon/web/routes.hpp"
+#include "daemon/web/thumbnails.hpp"
+#include "history_storage/commit_cache.hpp"
 #include "application/detail.hpp"
 #include "application/execute.hpp"
 #include "application/observation/file_metadata.hpp"
@@ -22,6 +25,20 @@
 #include <format>
 #include <mutex>
 #include <utility>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+#define KASUMI_USE_GLIBC_MALLOC_TRIM 1
+#endif
+#elif !defined(__SANITIZE_ADDRESS__)
+#define KASUMI_USE_GLIBC_MALLOC_TRIM 1
+#endif
+#endif
+
+#if defined(KASUMI_USE_GLIBC_MALLOC_TRIM)
+#include <malloc.h>
+#endif
 
 namespace kasumi::application::daemon_detail {
 namespace {
@@ -291,6 +308,7 @@ void finish_sync_success(
             telemetry.last_sync_finished_at = now_unix;
             telemetry.last_checked_at = now_unix;
             hot.last_full_verify_at = now_steady;
+            warm.last_full_observation_at = now_steady;
             clear_task_backoff(hot);
             hot.needs_attention = false;
             telemetry.last_error.clear();
@@ -622,6 +640,7 @@ void run_profile_task(DaemonSessionState& state,
                 .rclone_config = cfg.rclone_config,
                 .bandwidth_limit = cfg.bandwidth_limit,
                 .rclone_working_dir = cfg.rclone_working_dir,
+                .shared_rclone_pool = &state.rclone_pool,
             });
         if (opened) {
             borrowed_owner = std::move(*opened);
@@ -763,6 +782,7 @@ void run_profile_task(DaemonSessionState& state,
     detail::WarmExecutionContext warm_ctx{
         .borrowed_transport = borrowed_owner ? &*borrowed_owner : nullptr,
         .borrowed_transport_binding = borrowed_binding,
+        .shared_rclone_pool = &state.rclone_pool,
         .warm_observation = &warm_obs,
         .on_lock_acquired =
             [&]() {
@@ -1113,27 +1133,75 @@ void run_profile_task(DaemonSessionState& state,
                        "failed");
 }
 
-void reap_finished_workers_locked(DaemonSessionState& state) {
-    for (auto it = state.workers.begin(); it != state.workers.end();) {
-        if (it->finished->load(std::memory_order_acquire)) {
-            if (it->thread.joinable()) {
-                it->thread.join();
-            }
-            it = state.workers.erase(it);
-        } else {
-            ++it;
-        }
+void ensure_worker_pool_started(DaemonSessionState& state) {
+    std::size_t desired = 1U;
+    {
+        std::lock_guard lock(state.mutex);
+        desired = std::max<std::size_t>(1U, state.options.max_parallel_profiles);
     }
+    std::lock_guard pool_lock(state.worker_pool.mutex);
+    if (!state.worker_pool.threads.empty() || state.worker_pool.stop) {
+        return;
+    }
+    state.worker_pool.threads.reserve(desired);
+    for (std::size_t i = 0; i < desired; ++i) {
+        state.worker_pool.threads.emplace_back([&state] {
+            for (;;) {
+                ScheduledWork work;
+                {
+                    std::unique_lock qlock(state.worker_pool.mutex);
+                    state.worker_pool.cv.wait(qlock, [&] {
+                        return state.worker_pool.stop ||
+                               !state.worker_pool.queue.empty();
+                    });
+                    if (state.worker_pool.stop &&
+                        state.worker_pool.queue.empty()) {
+                        return;
+                    }
+                    work = std::move(state.worker_pool.queue.front());
+                    state.worker_pool.queue.pop_front();
+                }
+                run_profile_task(state, work.name, work.from_timer, work.manual);
+                {
+                    std::lock_guard g(state.mutex);
+                    if (state.active_workers > 0) {
+                        --state.active_workers;
+                    }
+                }
+                state.trim_pending.store(true, std::memory_order_release);
+                notify_daemon_status_change(state);
+            }
+        });
+    }
+}
+
+void maybe_release_idle_heap(DaemonSessionState& state,
+                             std::chrono::steady_clock::time_point now,
+                             std::chrono::steady_clock::time_point& last_trim) {
+    constexpr auto kMinTrimInterval = std::chrono::seconds{10};
+    if (now - last_trim < kMinTrimInterval) {
+        return;
+    }
+    if (!state.trim_pending.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    last_trim = now;
+    state_storage::release_memory();
+#if defined(KASUMI_USE_GLIBC_MALLOC_TRIM)
+    static_cast<void>(::malloc_trim(0));
+#endif
 }
 
 } // namespace
 
 void scheduler_loop(DaemonSessionState& state) {
+    ensure_worker_pool_started(state);
     std::unique_lock lock(state.mutex);
     auto last_config_poll = std::chrono::steady_clock::now();
+    auto last_cache_maintenance = std::chrono::steady_clock::now();
+    auto last_heap_trim = std::chrono::steady_clock::time_point{};
 
     while (!state.stop_requested) {
-        reap_finished_workers_locked(state);
         const auto now = std::chrono::steady_clock::now();
 
         std::vector<std::optional<CachedProfileTransport>> transports_to_close;
@@ -1207,27 +1275,89 @@ void scheduler_loop(DaemonSessionState& state) {
             }
         }
 
-        // 2. Evict idle warm transports past TTL.
+        // 2. Evict idle warm transports past TTL, release idle pooled rclone
+        // processes, and evict heavy idle observation/web caches.
         std::vector<std::string> expired_names;
+        bool evicted_warm_cache = false;
+        std::vector<std::shared_ptr<WebInspectionCache>> inspection_caches;
+        std::shared_ptr<history_storage::CommitCache> commit_cache_ref =
+            state.shared_commit_cache;
+        std::shared_ptr<RemoteThumbnailCache> thumb_cache_ref =
+            state.shared_thumbnail_cache;
+        const auto cache_idle_ttl = state.options.warm_cache_idle_ttl;
+        const auto transport_idle_ttl = state.options.warm_transport_idle_ttl;
+        const bool run_cache_maintenance =
+            now - last_cache_maintenance >= std::chrono::seconds{1} ||
+            cache_idle_ttl < std::chrono::seconds{1};
+        if (run_cache_maintenance) {
+            last_cache_maintenance = now;
+        }
         for (std::size_t idx = 0; idx < state.profiles.names.size(); ++idx) {
             const auto& hot = state.profiles.hot[idx];
             auto& warm = state.profiles.warm[idx];
             if (!hot.in_flight && warm.warm_transport &&
-                now - warm.warm_transport->last_used >=
-                    state.options.warm_transport_idle_ttl) {
+                now - warm.warm_transport->last_used >= transport_idle_ttl) {
                 transports_to_close.push_back(take_warm_transport_locked(warm));
                 expired_names.push_back(state.profiles.names[idx]);
             }
+            if (run_cache_maintenance) {
+                if (!hot.in_flight &&
+                    (warm.warm_observation.cache_loaded ||
+                     !warm.warm_observation.history_reads.observed_variants
+                          .empty() ||
+                     warm.warm_observation.observed_retention.has_value() ||
+                     !warm.warm_observation.observed_heads.empty()) &&
+                    warm.last_full_observation_at !=
+                        std::chrono::steady_clock::time_point{} &&
+                    now - warm.last_full_observation_at >= cache_idle_ttl) {
+                    observation::release_idle_buffers(warm.warm_observation);
+                    evicted_warm_cache = true;
+                }
+                if (warm.inspection_cache) {
+                    inspection_caches.push_back(warm.inspection_cache);
+                }
+            }
         }
-        if (!transports_to_close.empty()) {
+        const bool pool_idle =
+            state.active_workers == 0 && !transports_to_close.empty();
+        if (!transports_to_close.empty() || run_cache_maintenance) {
+            const std::size_t rclone_before =
+                transport::active_rclone_process_count(state.rclone_pool);
             lock.unlock();
             transports_to_close.clear();
+            transport::evict_idle_rclone_processes(state.rclone_pool, now);
+            const std::size_t rclone_after =
+                transport::active_rclone_process_count(state.rclone_pool);
             for (const auto& name : expired_names) {
                 emit_daemon_event(state,
                                   name,
                                   "warm_transport_evicted",
                                   "evicted idle warm transport session");
             }
+            if (run_cache_maintenance) {
+                for (const auto& cache : inspection_caches) {
+                    prune_expired_web_inspection_cache(cache, now);
+                }
+                if (commit_cache_ref) {
+                    history_storage::evict_idle_memory_cache(
+                        *commit_cache_ref, now, cache_idle_ttl);
+                }
+                if (thumb_cache_ref) {
+                    evict_idle_remote_thumbnail_cache(
+                        *thumb_cache_ref, now, cache_idle_ttl);
+                }
+                evict_idle_local_thumbnail_cache(now, cache_idle_ttl);
+                compact_finished_web_jobs(state.web_jobs, now);
+            }
+            if (evicted_warm_cache || pool_idle ||
+                rclone_after < rclone_before) {
+                state.trim_pending.store(true, std::memory_order_release);
+            }
+            lock.lock();
+        }
+        if (state.active_workers == 0 && run_cache_maintenance) {
+            lock.unlock();
+            maybe_release_idle_heap(state, now, last_heap_trim);
             lock.lock();
         }
 
@@ -1480,40 +1610,42 @@ void scheduler_loop(DaemonSessionState& state) {
             }
         }
 
-        // Launch selected jobs on tracked worker threads.
-        for (const auto& job : jobs) {
-            auto finished_flag = std::make_shared<std::atomic_bool>(false);
-            ++state.active_workers;
-            try {
-                std::thread t([&state, job, finished_flag] {
-                    run_profile_task(
-                        state, job.name, job.from_timer, job.manual);
-                    {
-                        std::lock_guard g(state.mutex);
-                        if (state.active_workers > 0) {
-                            --state.active_workers;
-                        }
-                    }
-                    finished_flag->store(true, std::memory_order_release);
-                    notify_daemon_status_change(state);
-                });
-                state.workers.push_back(WorkerSlot{
-                    .thread = std::move(t),
-                    .finished = std::move(finished_flag),
-                });
-            } catch (const std::system_error&) {
-                if (state.active_workers > 0) {
-                    --state.active_workers;
-                }
-                if (const auto slot =
-                        find_profile_slot(state.profiles, job.name)) {
-                    auto& hot = state.profiles.hot[*slot];
-                    hot.in_flight = false;
-                    if (job.manual) {
-                        hot.immediate_sync_requested = true;
-                    }
+        // Schedule wake-ups for idle warm transports and warm caches so
+        // eviction fires promptly even when sync_interval_seconds is long.
+        for (std::size_t idx = 0; idx < state.profiles.names.size(); ++idx) {
+            const auto& hot = state.profiles.hot[idx];
+            const auto& warm = state.profiles.warm[idx];
+            if (!hot.in_flight && warm.warm_transport) {
+                const auto evict_at =
+                    warm.warm_transport->last_used + transport_idle_ttl;
+                next_wake = std::min(next_wake,
+                                     std::max(evict_at, now + std::chrono::milliseconds{50}));
+            }
+            if (!hot.in_flight && warm.warm_observation.cache_loaded &&
+                warm.last_full_observation_at !=
+                    std::chrono::steady_clock::time_point{}) {
+                const auto evict_at =
+                    warm.last_full_observation_at + cache_idle_ttl;
+                const auto floor_wake =
+                    last_cache_maintenance + std::chrono::seconds{1};
+                next_wake = std::min(next_wake, std::max(evict_at, floor_wake));
+            }
+        }
+
+        // Dispatch selected jobs to the reusable worker pool.
+        if (!jobs.empty()) {
+            {
+                std::lock_guard pool_lock(state.worker_pool.mutex);
+                for (const auto& job : jobs) {
+                    ++state.active_workers;
+                    state.worker_pool.queue.push_back(ScheduledWork{
+                        .name = job.name,
+                        .from_timer = job.from_timer,
+                        .manual = job.manual,
+                    });
                 }
             }
+            state.worker_pool.cv.notify_all();
         }
 
         if (state.stop_requested) {

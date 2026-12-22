@@ -300,6 +300,19 @@ void refresh_warm_session_db_stamp(
     }
 }
 
+void release_idle_buffers(LocalObservationSession& session) noexcept {
+    if (!session.cache_dirty) {
+        std::vector<state_storage::FileCacheRow>().swap(session.cache);
+        session.cache_loaded = false;
+    }
+    session.history_namespace.clear();
+    session.history_namespace.shrink_to_fit();
+    session.history_reads = {};
+    session.observed_retention.reset();
+    std::vector<history_storage::retention::VerifiedHead>().swap(
+        session.observed_heads);
+}
+
 std::expected<LocalTreeObservation, std::string>
 collect_local_observation(const std::filesystem::path& local_root,
                           const kasumi::ignore::IgnoreList& ignore_list) {

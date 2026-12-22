@@ -1586,4 +1586,9 @@ lookup_mapped_path(const std::filesystem::path& database_path,
         });
 }
 
+void release_memory() noexcept {
+    static_cast<void>(
+        sqlite3_release_memory(std::numeric_limits<int>::max()));
+}
+
 } // namespace kasumi::state_storage

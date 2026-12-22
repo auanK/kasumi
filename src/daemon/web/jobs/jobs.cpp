@@ -304,6 +304,7 @@ void run_job(const WebContext& ctx,
         auto commit_cache =
             ctx.commit_cache ? ctx.commit_cache(request.profile_name) : nullptr;
         detail::WarmExecutionContext warm{
+            .shared_rclone_pool = ctx.shared_rclone_pool,
             .commit_cache = commit_cache.get(),
             .origin_daemon = false,
         };
@@ -369,9 +370,10 @@ void run_job(const WebContext& ctx,
         auto& row = jobs.rows.at(id);
         row.state = std::move(state);
         row.finished_at = now_unix_seconds();
+        row.finished_steady = std::chrono::steady_clock::now();
         row.duration_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - row.started_steady)
+                row.finished_steady - row.started_steady)
                 .count();
         row.result = std::move(result);
     }
@@ -429,9 +431,10 @@ void run_restore_job(const WebContext& ctx,
         auto& row = jobs.rows.at(id);
         row.state = std::move(state);
         row.finished_at = now_unix_seconds();
+        row.finished_steady = std::chrono::steady_clock::now();
         row.duration_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - row.started_steady)
+                row.finished_steady - row.started_steady)
                 .count();
         row.result = std::move(result);
     }
@@ -568,9 +571,10 @@ void run_recovery_job(const WebContext& ctx,
         auto& row = jobs.rows.at(id);
         row.state = std::move(state);
         row.finished_at = now_unix_seconds();
+        row.finished_steady = std::chrono::steady_clock::now();
         row.duration_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - row.started_steady)
+                row.finished_steady - row.started_steady)
                 .count();
         row.result = std::move(result);
     }
@@ -736,5 +740,27 @@ void join_web_jobs(WebJobs& jobs) {
     for (auto& worker : workers)
         if (worker.valid())
             worker.wait();
+}
+
+void compact_finished_web_jobs(WebJobs& jobs,
+                               std::chrono::steady_clock::time_point now,
+                               std::chrono::milliseconds retention) noexcept {
+    constexpr std::size_t kKeepFullRecent = 8U;
+    std::lock_guard lock(jobs.mutex);
+    std::size_t finished_seen = 0;
+    for (auto it = jobs.rows.rbegin(); it != jobs.rows.rend(); ++it) {
+        auto& job = it->second;
+        if (job.state == "running") {
+            continue;
+        }
+        ++finished_seen;
+        const bool expired =
+            job.finished_steady != std::chrono::steady_clock::time_point{} &&
+            now - job.finished_steady >= retention;
+        if ((finished_seen > kKeepFullRecent || expired) &&
+            job.result.is_object()) {
+            job.result = compact_job_summary(job);
+        }
+    }
 }
 } // namespace kasumi::application::daemon_detail

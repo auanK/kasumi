@@ -20,10 +20,12 @@ struct UnknownObjectsRemovalReport {
 // The caller holds the local profile lock. This operation owns the remote
 // maintenance barrier and may borrow the caller's transport.
 std::expected<UnknownObjectsRemovalReport, remote_access::Error>
-remove_unknown_objects(const RemoveUnknownObjectsRequest& request,
-                       Credentials credentials,
-                       const ExecutionEnvironment& environment,
-                       std::stop_token stop,
-                       transport::Transport* transport_cache);
+remove_unknown_objects(
+    const RemoveUnknownObjectsRequest& request,
+    Credentials credentials,
+    const ExecutionEnvironment& environment,
+    std::stop_token stop,
+    transport::Transport* transport_cache,
+    transport::SharedRclonePool* shared_rclone_pool = nullptr);
 
 } // namespace kasumi::application::integrity

@@ -108,6 +108,7 @@ lookup_remote_thumbnail(RemoteThumbnailCache& cache,
     }
     cache.lru_order.splice(
         cache.lru_order.begin(), cache.lru_order, it->second.lru_it);
+    cache.last_used = std::chrono::steady_clock::now();
     return it->second.value;
 }
 
@@ -161,6 +162,7 @@ void store_remote_thumbnail(RemoteThumbnailCache& cache,
         }
         cache.lru_order.push_front(key);
         cache.current_bytes += byte_size;
+        cache.last_used = std::chrono::steady_clock::now();
         cache.entries.emplace(
             key,
             RemoteThumbnailEntry{
@@ -177,6 +179,27 @@ void clear_remote_thumbnail_cache(RemoteThumbnailCache& cache) noexcept {
     cache.entries.clear();
     cache.lru_order.clear();
     cache.current_bytes = 0;
+    cache.entries.rehash(0);
+    cache.last_used = {};
+}
+
+void evict_idle_remote_thumbnail_cache(
+    RemoteThumbnailCache& cache,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds idle_ttl) noexcept {
+    std::lock_guard lock(cache.mutex);
+    if (cache.entries.empty()) {
+        return;
+    }
+    if (cache.last_used != std::chrono::steady_clock::time_point{} &&
+        now - cache.last_used < idle_ttl) {
+        return;
+    }
+    cache.entries.clear();
+    cache.lru_order.clear();
+    cache.current_bytes = 0;
+    cache.entries.rehash(0);
+    cache.last_used = {};
 }
 
 void try_cache_grid_thumbnail_from_bytes(

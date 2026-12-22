@@ -49,7 +49,27 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     return kasumi::cli::run(argc, argv.data());
 }
 #else
+#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+#define KASUMI_USE_GLIBC_MALLOPT 1
+#endif
+#elif !defined(__SANITIZE_ADDRESS__)
+#define KASUMI_USE_GLIBC_MALLOPT 1
+#endif
+#endif
+
+#if defined(KASUMI_USE_GLIBC_MALLOPT)
+#include <malloc.h>
+#endif
+
 int main(int argc, char* argv[]) {
+#if defined(KASUMI_USE_GLIBC_MALLOPT)
+    // Bound glibc per-thread malloc arenas and trim threshold before spawning
+    // daemon/worker threads so transient scans do not inflate RSS on Linux.
+    static_cast<void>(::mallopt(M_ARENA_MAX, 2));
+    static_cast<void>(::mallopt(M_TRIM_THRESHOLD, 128 * 1024));
+#endif
     return kasumi::cli::run(argc, argv);
 }
 #endif

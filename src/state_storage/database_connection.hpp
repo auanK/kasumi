@@ -71,7 +71,7 @@ open_state_database_readonly(const std::filesystem::path& database_path) {
     if (opened) {
         static_cast<void>(sqlite::execute(
             opened->get(),
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;"));
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048;"));
     }
     return opened;
 }
@@ -92,14 +92,18 @@ open_state_database_readwrite(const std::filesystem::path& database_path) {
     auto configured = sqlite::execute(opened->get(),
                                       "PRAGMA synchronous=NORMAL; "
                                       "PRAGMA temp_store=MEMORY; "
-                                      "PRAGMA cache_size=-16384;");
+                                      "PRAGMA cache_size=-4096;");
     if (!configured) {
         return std::unexpected(
             std::string{"failed to configure database synchronous PRAGMA: "} +
             configured.error());
     }
+#if !defined(__linux__)
     static_cast<void>(
-        sqlite::execute(opened->get(), "PRAGMA mmap_size=67108864;"));
+        sqlite::execute(opened->get(), "PRAGMA mmap_size=16777216;"));
+#else
+    static_cast<void>(sqlite::execute(opened->get(), "PRAGMA mmap_size=0;"));
+#endif
     return opened;
 }
 

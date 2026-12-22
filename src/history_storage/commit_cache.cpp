@@ -145,21 +145,32 @@ bool is_valid_cached_file(const std::filesystem::path& path,
 
 std::size_t
 estimate_commit_bytes(const history::LoadedCommit& loaded) noexcept {
-    std::size_t total = sizeof(history::LoadedCommit) + loaded.id.capacity();
+    constexpr std::size_t kHeapStringOverhead = 24U;
+    constexpr std::size_t kSsoThreshold = 15U;
+    const auto str_bytes = [](const std::string& s) noexcept {
+        return s.capacity() > kSsoThreshold
+                   ? (s.capacity() + 1U + kHeapStringOverhead)
+                   : 0U;
+    };
+    std::size_t total =
+        sizeof(history::LoadedCommit) + sizeof(CommitCacheEntry) + 128U +
+        str_bytes(loaded.id);
+    total += loaded.commit.parents.capacity() * sizeof(std::string);
     for (const auto& parent : loaded.commit.parents) {
-        total += sizeof(std::string) + parent.capacity();
+        total += str_bytes(parent);
     }
+    total += loaded.commit.tree.rows.capacity() * sizeof(NodeRow);
     for (const auto& row : loaded.commit.tree.rows) {
-        total += sizeof(NodeRow) + row.path.capacity();
+        total += str_bytes(row.path);
     }
-    total += loaded.commit.storage.packed_blobs.size() *
+    total += loaded.commit.storage.packed_blobs.capacity() *
              sizeof(history::PackedBlobEntry);
-    total += loaded.commit.storage.chunked_files.size() *
+    total += loaded.commit.storage.chunked_files.capacity() *
              sizeof(history::ChunkedFileEntry);
     for (const auto& chunked : loaded.commit.storage.chunked_files) {
-        total += chunked.chunks.size() * sizeof(history::ChunkSlice);
+        total += chunked.chunks.capacity() * sizeof(history::ChunkSlice);
     }
-    total += loaded.commit.authorship.machine_name.capacity();
+    total += str_bytes(loaded.commit.authorship.machine_name);
     return total;
 }
 
@@ -378,6 +389,7 @@ lookup_cached_commit(CommitCache& cache,
     if (it == cache.memory_entries.end()) {
         return std::nullopt;
     }
+    cache.last_accessed = std::chrono::steady_clock::now();
     cache.lru_order.splice(
         cache.lru_order.begin(), cache.lru_order, it->second.lru_it);
     return it->second.commit;
@@ -394,6 +406,7 @@ lookup_cached_commit_by_id(CommitCache& cache,
     for (auto& [key, entry] : cache.memory_entries) {
         if (key.commits_prefix == commits_prefix &&
             key.reference.commit_id == commit_id) {
+            cache.last_accessed = std::chrono::steady_clock::now();
             cache.lru_order.splice(
                 cache.lru_order.begin(), cache.lru_order, entry.lru_it);
             return entry.commit;
@@ -487,6 +500,7 @@ void store_cached_commit(
                     .lru_it = cache.lru_order.begin(),
                 };
                 cache.current_memory_bytes += estimated;
+                cache.last_accessed = std::chrono::steady_clock::now();
                 cache.memory_entries.emplace(key, std::move(entry));
             }
         }
@@ -554,6 +568,7 @@ lookup_cached_head(CommitCache& cache,
     if (it == cache.head_entries.end()) {
         return std::nullopt;
     }
+    cache.last_accessed = std::chrono::steady_clock::now();
     return it->second;
 }
 
@@ -633,6 +648,7 @@ void store_cached_head(CommitCache& cache,
                 }
             }
             cache.head_entries.insert_or_assign(key, verified);
+            cache.last_accessed = std::chrono::steady_clock::now();
         }
     } catch (const std::exception&) {
     }
@@ -718,6 +734,27 @@ void clear_memory_cache(CommitCache& cache) noexcept {
     cache.lru_order.clear();
     cache.current_memory_bytes = 0;
     cache.head_entries.clear();
+    cache.last_accessed = {};
+}
+
+void evict_idle_memory_cache(CommitCache& cache,
+                             std::chrono::steady_clock::time_point now,
+                             std::chrono::milliseconds idle_ttl) noexcept {
+    std::lock_guard lock(cache.mutex);
+    if (cache.memory_entries.empty() && cache.head_entries.empty()) {
+        return;
+    }
+    if (cache.last_accessed != std::chrono::steady_clock::time_point{} &&
+        now - cache.last_accessed < idle_ttl) {
+        return;
+    }
+    cache.memory_entries.clear();
+    cache.lru_order.clear();
+    cache.current_memory_bytes = 0;
+    cache.head_entries.clear();
+    cache.memory_entries.rehash(0);
+    cache.head_entries.rehash(0);
+    cache.last_accessed = {};
 }
 
 } // namespace kasumi::application::history_storage

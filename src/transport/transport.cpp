@@ -186,6 +186,7 @@ parse_backend_configuration(std::string_view location,
         .forbidden_executable_root = options.forbidden_executable_root,
         .bandwidth_limit = options.bandwidth_limit,
         .working_directory = std::move(working_directory),
+        .shared_pool = options.shared_rclone_pool,
     };
 }
 

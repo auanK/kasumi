@@ -23,6 +23,7 @@ struct WebJob {
     std::int64_t finished_at = 0;
     std::int64_t duration_ms = -1;
     std::chrono::steady_clock::time_point started_steady{};
+    std::chrono::steady_clock::time_point finished_steady{};
     nlohmann::json progress;
     nlohmann::json result;
     std::shared_ptr<std::stop_source> stop_source;
@@ -52,4 +53,8 @@ nlohmann::json job_snapshot(WebJobs& jobs);
 std::vector<std::pair<std::string, std::string>>
 active_job_operations(WebJobs& jobs);
 void join_web_jobs(WebJobs& jobs);
+void compact_finished_web_jobs(
+    WebJobs& jobs,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds retention = std::chrono::minutes{10}) noexcept;
 } // namespace kasumi::application::daemon_detail

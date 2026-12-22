@@ -670,11 +670,14 @@ sync_profiles_from_disk_locked(DaemonSessionState& state,
             if (warm.warm_transport) {
                 transports_to_close.push_back(take_warm_transport_locked(warm));
             }
-            if (warm.commit_cache) {
-                history_storage::clear_memory_cache(*warm.commit_cache);
+            if (state.shared_commit_cache) {
+                history_storage::clear_memory_cache(*state.shared_commit_cache);
             }
-            if (warm.thumbnail_cache) {
-                clear_remote_thumbnail_cache(*warm.thumbnail_cache);
+            if (state.shared_thumbnail_cache) {
+                clear_remote_thumbnail_cache(*state.shared_thumbnail_cache);
+            }
+            if (warm.inspection_cache) {
+                clear_web_inspection_cache(warm.inspection_cache);
             }
             platform::erase_secure_key(state.key_arena,
                                        state.profiles.names[idx]);
@@ -716,11 +719,6 @@ sync_profiles_from_disk_locked(DaemonSessionState& state,
             };
             ProfileWarmSlot warm;
             warm.warm_observation.database_path = paths->database_path;
-            warm.commit_cache =
-                std::make_shared<history_storage::CommitCache>();
-            warm.commit_cache->disk_cache_root =
-                runtime::commit_cache_root(state.environment.app_data_dir);
-            warm.thumbnail_cache = std::make_shared<RemoteThumbnailCache>();
 
             insert_profile_slot(state.profiles,
                                 cfg.name,
@@ -775,11 +773,15 @@ sync_profiles_from_disk_locked(DaemonSessionState& state,
                     warm.warm_observation = {.database_path =
                                                  cold.database_path};
                 }
-                if (warm.commit_cache) {
-                    history_storage::clear_memory_cache(*warm.commit_cache);
+                if (state.shared_commit_cache) {
+                    history_storage::clear_memory_cache(
+                        *state.shared_commit_cache);
                 }
-                if (warm.thumbnail_cache) {
-                    clear_remote_thumbnail_cache(*warm.thumbnail_cache);
+                if (state.shared_thumbnail_cache) {
+                    clear_remote_thumbnail_cache(*state.shared_thumbnail_cache);
+                }
+                if (warm.inspection_cache) {
+                    clear_web_inspection_cache(warm.inspection_cache);
                 }
             }
             if (transport_changed || key_mode_changed || key_changed ||

@@ -96,38 +96,32 @@ void track_internal_profile_lock(DaemonSessionState& state,
 }
 
 std::shared_ptr<history_storage::CommitCache>
-borrow_warm_commit_cache(DaemonSessionState& state, std::string_view name) {
+borrow_warm_commit_cache(DaemonSessionState& state, std::string_view) {
     std::lock_guard lock(state.mutex);
-    if (auto slot = find_profile_slot(state.profiles, name)) {
-        auto& cache = state.profiles.warm[*slot].commit_cache;
-        if (!cache) {
-            cache = std::make_shared<history_storage::CommitCache>();
-            if (!state.environment.app_data_dir.empty()) {
-                cache->disk_cache_root =
-                    runtime::commit_cache_root(state.environment.app_data_dir);
-            }
+    if (!state.shared_commit_cache) {
+        auto cache = std::make_shared<history_storage::CommitCache>();
+        if (!state.environment.app_data_dir.empty()) {
+            cache->disk_cache_root =
+                runtime::commit_cache_root(state.environment.app_data_dir);
         }
-        return cache;
+        cache->max_memory_bytes = 24U * 1024U * 1024U;
+        cache->max_memory_entries = 128U;
+        cache->max_head_entries = 128U;
+        state.shared_commit_cache = std::move(cache);
     }
-    auto standalone = std::make_shared<history_storage::CommitCache>();
-    if (!state.environment.app_data_dir.empty()) {
-        standalone->disk_cache_root =
-            runtime::commit_cache_root(state.environment.app_data_dir);
-    }
-    return standalone;
+    return state.shared_commit_cache;
 }
 
 std::shared_ptr<daemon_detail::RemoteThumbnailCache>
-borrow_warm_thumbnail_cache(DaemonSessionState& state, std::string_view name) {
+borrow_warm_thumbnail_cache(DaemonSessionState& state, std::string_view) {
     std::lock_guard lock(state.mutex);
-    if (auto slot = find_profile_slot(state.profiles, name)) {
-        auto& cache = state.profiles.warm[*slot].thumbnail_cache;
-        if (!cache) {
-            cache = std::make_shared<daemon_detail::RemoteThumbnailCache>();
-        }
-        return cache;
+    if (!state.shared_thumbnail_cache) {
+        auto cache = std::make_shared<daemon_detail::RemoteThumbnailCache>();
+        cache->max_entries = 256U;
+        cache->max_bytes = 16ULL * 1024ULL * 1024ULL;
+        state.shared_thumbnail_cache = std::move(cache);
     }
-    return std::make_shared<daemon_detail::RemoteThumbnailCache>();
+    return state.shared_thumbnail_cache;
 }
 
 } // namespace
@@ -154,6 +148,25 @@ void clear_web_inspection_cache(
     cache->mutation_epoch.fetch_add(1, std::memory_order_release);
     std::lock_guard lock(cache->mutex);
     cache->entries.clear();
+    cache->entries.rehash(0);
+}
+
+void prune_expired_web_inspection_cache(
+    const std::shared_ptr<WebInspectionCache>& cache,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (!cache) {
+        return;
+    }
+    std::lock_guard lock(cache->mutex);
+    if (cache->entries.empty()) {
+        return;
+    }
+    std::erase_if(cache->entries, [&](const auto& entry) {
+        return now - entry.second.stored_at >= std::chrono::seconds(60);
+    });
+    if (cache->entries.empty()) {
+        cache->entries.rehash(0);
+    }
 }
 
 namespace {
@@ -313,6 +326,7 @@ inspect_web_request(DaemonSessionState& state,
                                .on_progress = std::move(on_progress),
                                .stop_token = stop_tok,
                                .transport_cache = &lease.transport,
+                               .shared_rclone_pool = &state.rclone_pool,
                                .commit_cache = commit_cache.get(),
                                .allow_cached_commit = true});
         if (result) {
@@ -328,7 +342,7 @@ inspect_web_request(DaemonSessionState& state,
                     const auto epoch = inspection_cache->mutation_epoch.load(
                         std::memory_order_acquire);
                     std::lock_guard cache_lock(inspection_cache->mutex);
-                    if (inspection_cache->entries.size() >= 16U) {
+                    if (inspection_cache->entries.size() >= 4U) {
                         inspection_cache->entries.clear();
                     }
                     inspection_cache->entries.insert_or_assign(
@@ -383,7 +397,8 @@ remove_unknown_web_objects(
                                               web_credentials(state, name),
                                               state.environment,
                                               state.master_stop.get_token(),
-                                              &lease.transport);
+                                              &lease.transport,
+                                              &state.rclone_pool);
         if (result) {
             return_warm_transport(state,
                                   name,
@@ -418,6 +433,7 @@ inspect_commit_pair_web_request(DaemonSessionState& state,
          .environment = state.environment,
          .stop_token = state.master_stop.get_token(),
          .transport_cache = &lease.transport,
+         .shared_rclone_pool = &state.rclone_pool,
          .commit_cache = commit_cache.get(),
          .allow_cached_commit = true},
         std::move(from_commit_id),
@@ -450,6 +466,7 @@ open_web_download(DaemonSessionState& state, InspectionRequest request) {
         .stop_token = state.master_stop.get_token(),
         .transport_cache =
             transport::valid(lease.transport) ? &lease.transport : nullptr,
+        .shared_rclone_pool = &state.rclone_pool,
         .commit_cache = commit_cache.get(),
     });
     if (!opened)
@@ -497,6 +514,7 @@ fetch_remote_thumbnail_source_web_request(DaemonSessionState& state,
          .environment = state.environment,
          .stop_token = stop,
          .transport_cache = &lease.transport,
+         .shared_rclone_pool = &state.rclone_pool,
          .commit_cache = commit_cache.get()},
         req);
     if (result) {
@@ -766,6 +784,7 @@ void register_daemon_routes(httplib::Server& server,
             [&state](std::string_view name) {
                 return borrow_warm_commit_cache(state, name);
             },
+        .shared_rclone_pool = &state.rclone_pool,
         .inspect =
             [&state](InspectionRequest request) {
                 return inspect_web_request(state, std::move(request));
@@ -1348,6 +1367,9 @@ std::expected<void, DaemonError> start_ipc_server(DaemonSessionState& state) {
         return std::unexpected(
             DaemonError{DaemonErrorCode::ConfigFailure, config.error()});
     auto server = std::make_unique<httplib::Server>();
+    server->new_task_queue = [] {
+        return new httplib::ThreadPool(2, 6);
+    };
     register_daemon_routes(*server, state);
     const int bound_port = bind_listener(*server, "127.0.0.1", 0);
     if (bound_port <= 0 || bound_port > 65535) {
@@ -1378,6 +1400,9 @@ std::expected<void, DaemonError> start_ipc_server(DaemonSessionState& state) {
     state.ipc_server->wait_until_ready();
     if (separate) {
         auto web = std::make_unique<httplib::Server>();
+        web->new_task_queue = [] {
+            return new httplib::ThreadPool(2, 12);
+        };
         register_daemon_routes(*web, state);
         const int port = bind_listener(*web, config->bind, config->port);
         if (port <= 0)
