@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-21
+
+### Fixed
+
+- Share a single `rclone rcd` process across profiles with compatible configuration and shut down idle `rclone` processes after 60 seconds instead of keeping one persistent process per profile.
+- Share bounded commit and remote thumbnail caches across profiles in the daemon, evict idle in-memory caches and warm observation buffers without breaking fast no-op polls, and avoid allocating an in-memory commit cache for one-shot sync runs.
+- Reuse a fixed daemon worker pool, bound IPC/Web HTTP thread pools, trim SQLite cache/mmap sizing, and tune Linux glibc arenas with periodic idle memory trimming to prevent steady RSS growth.
+
 ## [0.1.3] - 2026-12-17
 
 ### Fixed
@@ -60,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automation and diagnostics tooling: live terminal progress (speeds, ETA, stages), `--quiet`, `--lang en|pt-BR`, `--json`, timestamped `--log-file` (plain text and NDJSON), `kasumi diagnostics`, and shell completions (`bash`, `zsh`, `fish`, `powershell`).
 - Native Windows x86_64 (`.msi`, `.zip`) and Linux x86_64 (`.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`) packages with `SHA256SUMS.txt` and GitHub build provenance attestations (`GPL-3.0-only`).
 
+[0.1.4]: https://github.com/auanK/kasumi/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/auanK/kasumi/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/auanK/kasumi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/auanK/kasumi/compare/v0.1.0...v0.1.1
