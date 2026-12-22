@@ -2,6 +2,7 @@
 
 #include "platform/folder_icon.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -64,6 +65,7 @@ struct RemoteThumbnailCache {
     std::size_t max_entries = 512U;
     std::size_t max_bytes = 32ULL * 1024ULL * 1024ULL;
     std::size_t current_bytes = 0;
+    std::chrono::steady_clock::time_point last_used{};
     std::list<RemoteThumbnailKey> lru_order;
     std::unordered_map<RemoteThumbnailKey,
                        RemoteThumbnailEntry,
@@ -87,6 +89,11 @@ void store_remote_thumbnail(RemoteThumbnailCache& cache,
                             std::string bytes);
 
 void clear_remote_thumbnail_cache(RemoteThumbnailCache& cache) noexcept;
+
+void evict_idle_remote_thumbnail_cache(
+    RemoteThumbnailCache& cache,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds idle_ttl) noexcept;
 
 void try_cache_grid_thumbnail_from_bytes(
     RemoteThumbnailCache& cache,

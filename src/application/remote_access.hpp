@@ -41,12 +41,14 @@ resolve_layout(const Credentials& credentials,
 
 std::expected<transport::Transport, Error>
 open_transport(const runtime::RuntimeData& runtime_data,
-               const std::optional<std::string>& bandwidth_limit);
+               const std::optional<std::string>& bandwidth_limit,
+               transport::SharedRclonePool* shared_rclone_pool = nullptr);
 
 std::expected<transport::Transport, Error>
 borrow_or_open_transport(transport::Transport* cache,
                          const runtime::RuntimeData& runtime_data,
-                         const std::optional<std::string>& bandwidth_limit);
+                         const std::optional<std::string>& bandwidth_limit,
+                         transport::SharedRclonePool* shared_rclone_pool = nullptr);
 
 std::expected<std::vector<std::string>, std::string>
 list_identifiers(transport::Transport& storage,

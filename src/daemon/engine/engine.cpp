@@ -323,14 +323,17 @@ void cleanup_daemon_resources(DaemonSessionState& state,
     state.ipc_server.reset();
     daemon_detail::join_web_jobs(state.web_jobs);
 
-    std::vector<WorkerSlot> remaining_workers;
+    std::vector<std::thread> worker_threads;
     {
-        std::lock_guard lock(state.mutex);
-        remaining_workers = std::move(state.workers);
+        std::lock_guard pool_lock(state.worker_pool.mutex);
+        state.worker_pool.stop = true;
+        state.worker_pool.queue.clear();
+        worker_threads = std::move(state.worker_pool.threads);
     }
-    for (auto& w : remaining_workers) {
-        if (w.thread.joinable()) {
-            w.thread.join();
+    state.worker_pool.cv.notify_all();
+    for (auto& t : worker_threads) {
+        if (t.joinable()) {
+            t.join();
         }
     }
 
@@ -338,6 +341,8 @@ void cleanup_daemon_resources(DaemonSessionState& state,
 
     bool was_running = false;
     ProfileTable moved_profiles;
+    std::shared_ptr<history_storage::CommitCache> commit_cache_to_clear;
+    std::shared_ptr<daemon_detail::RemoteThumbnailCache> thumb_cache_to_clear;
     ExecutionEnvironment env_copy;
     {
         std::lock_guard lock(state.mutex);
@@ -350,12 +355,23 @@ void cleanup_daemon_resources(DaemonSessionState& state,
             }
         }
         moved_profiles = std::move(state.profiles);
+        commit_cache_to_clear = std::move(state.shared_commit_cache);
+        thumb_cache_to_clear = std::move(state.shared_thumbnail_cache);
         state.active_workers = 0;
         state.ipc_port = 0;
         state.web_port = 0;
         state.running = false;
     }
     moved_profiles = {};
+    if (commit_cache_to_clear) {
+        history_storage::clear_memory_cache(*commit_cache_to_clear);
+        commit_cache_to_clear.reset();
+    }
+    if (thumb_cache_to_clear) {
+        daemon_detail::clear_remote_thumbnail_cache(*thumb_cache_to_clear);
+        thumb_cache_to_clear.reset();
+    }
+    transport::shutdown_shared_rclone_pool(state.rclone_pool);
     platform::clear_secure_key_arena(state.key_arena);
     crypto::secure_memory::wipe(state.auth_token.data(),
                                 state.auth_token.size());
@@ -1034,11 +1050,12 @@ lock_session_state(DaemonSessionState& state, std::string_view profile_name) {
             transport_to_close = take_warm_transport_locked(warm);
         }
         warm.warm_observation.history_reads = {};
-        if (warm.commit_cache) {
-            history_storage::clear_memory_cache(*warm.commit_cache);
+        if (state.shared_commit_cache) {
+            history_storage::clear_memory_cache(*state.shared_commit_cache);
         }
-        if (warm.thumbnail_cache) {
-            daemon_detail::clear_remote_thumbnail_cache(*warm.thumbnail_cache);
+        if (state.shared_thumbnail_cache) {
+            daemon_detail::clear_remote_thumbnail_cache(
+                *state.shared_thumbnail_cache);
         }
         if (warm.inspection_cache) {
             daemon_detail::clear_web_inspection_cache(warm.inspection_cache);
@@ -1299,6 +1316,19 @@ std::expected<void, DaemonError> start_session_state(DaemonSessionState& state,
         }
         state.master_stop = std::stop_source{};
         state.key_arena = platform::create_secure_key_arena();
+        state.rclone_pool = transport::create_shared_rclone_pool(
+            state.options.warm_transport_idle_ttl);
+        state.shared_commit_cache =
+            std::make_shared<history_storage::CommitCache>();
+        state.shared_commit_cache->disk_cache_root =
+            runtime::commit_cache_root(env.app_data_dir);
+        state.shared_commit_cache->max_memory_bytes = 24U * 1024U * 1024U;
+        state.shared_commit_cache->max_memory_entries = 128U;
+        state.shared_commit_cache->max_head_entries = 128U;
+        state.shared_thumbnail_cache =
+            std::make_shared<daemon_detail::RemoteThumbnailCache>();
+        state.shared_thumbnail_cache->max_entries = 256U;
+        state.shared_thumbnail_cache->max_bytes = 16ULL * 1024ULL * 1024ULL;
         state.cached_autostart = std::move(initial_autostart);
         state.cached_tray = std::move(initial_tray);
         state.running = true;

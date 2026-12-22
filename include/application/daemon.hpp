@@ -63,7 +63,8 @@ using DaemonEventCallback = std::function<void(const DaemonEvent&)>;
 struct DaemonOptions {
     std::chrono::milliseconds watch_debounce{std::chrono::seconds{3}};
     std::chrono::milliseconds watch_max_wait{std::chrono::seconds{30}};
-    std::chrono::milliseconds warm_transport_idle_ttl{std::chrono::minutes{15}};
+    std::chrono::milliseconds warm_transport_idle_ttl{std::chrono::seconds{60}};
+    std::chrono::milliseconds warm_cache_idle_ttl{std::chrono::seconds{120}};
     std::chrono::milliseconds full_scan_verification_interval{
         std::chrono::minutes{30}};
     std::chrono::milliseconds config_poll_interval{std::chrono::seconds{2}};

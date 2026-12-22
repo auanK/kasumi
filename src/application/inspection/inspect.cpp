@@ -1415,8 +1415,11 @@ run_inspection(InspectionInput& input, InspectionContext& context) {
         }
     }
 
-    if (auto prepared = prepare_inspection_storage(
-            context, input.transport_cache, req.bandwidth_limit, operation);
+    if (auto prepared = prepare_inspection_storage(context,
+                                                   input.transport_cache,
+                                                   req.bandwidth_limit,
+                                                   operation,
+                                                   input.shared_rclone_pool);
         !prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
@@ -1687,8 +1690,11 @@ run_commit_pair_inspection(InspectionInput& input,
             };
         }
     }
-    if (auto prepared = prepare_inspection_storage(
-            context, input.transport_cache, req.bandwidth_limit, operation);
+    if (auto prepared = prepare_inspection_storage(context,
+                                                   input.transport_cache,
+                                                   req.bandwidth_limit,
+                                                   operation,
+                                                   input.shared_rclone_pool);
         !prepared) {
         return std::unexpected(std::move(prepared.error()));
     }

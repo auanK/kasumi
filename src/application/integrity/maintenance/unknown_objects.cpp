@@ -27,7 +27,8 @@ remove_unknown_objects(const RemoveUnknownObjectsRequest& request,
                        Credentials credentials,
                        const ExecutionEnvironment& environment,
                        std::stop_token stop,
-                       transport::Transport* transport_cache) {
+                       transport::Transport* transport_cache,
+                       transport::SharedRclonePool* shared_rclone_pool) {
     struct CredentialWiper {
         Credentials& credentials;
         ~CredentialWiper() {
@@ -63,7 +64,7 @@ remove_unknown_objects(const RemoveUnknownObjectsRequest& request,
             return std::unexpected(std::move(layout.error()));
         }
         auto storage = remote_access::borrow_or_open_transport(
-            transport_cache, *runtime_data, std::nullopt);
+            transport_cache, *runtime_data, std::nullopt, shared_rclone_pool);
         if (!storage) {
             return std::unexpected(std::move(storage.error()));
         }

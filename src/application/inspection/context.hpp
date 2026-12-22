@@ -54,10 +54,12 @@ make_observation_hints(const runtime::RuntimeData& runtime_data,
                        const history_storage::RemoteLayout& layout);
 
 std::expected<void, InspectionError>
-prepare_inspection_storage(InspectionContext& context,
-                           transport::Transport* cache,
-                           const std::optional<std::string>& bandwidth_limit,
-                           InspectionOperation operation);
+prepare_inspection_storage(
+    InspectionContext& context,
+    transport::Transport* cache,
+    const std::optional<std::string>& bandwidth_limit,
+    InspectionOperation operation,
+    transport::SharedRclonePool* shared_rclone_pool = nullptr);
 
 void finish_inspection(InspectionInput& input, InspectionContext& context);
 

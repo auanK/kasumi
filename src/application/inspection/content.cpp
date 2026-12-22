@@ -935,7 +935,8 @@ fetch_remote_thumbnail_source(InspectionInput input,
                 prepare_inspection_storage(context,
                                            input.transport_cache,
                                            input.request.bandwidth_limit,
-                                           operation);
+                                           operation,
+                                           input.shared_rclone_pool);
             !prepared) {
             finish_inspection(input, context);
             return std::unexpected(std::move(prepared.error()));

@@ -136,6 +136,19 @@ struct ThumbnailDecodeGate {
     unsigned active = 0;
 };
 
+struct LocalThumbnailCacheState {
+    std::mutex mutex;
+    std::unordered_map<std::string, CachedThumbEntry> cache;
+    std::list<std::string> cache_order;
+    std::size_t cache_total_bytes = 0;
+    std::chrono::steady_clock::time_point last_used{};
+};
+
+LocalThumbnailCacheState& local_thumbnail_cache_state() {
+    static LocalThumbnailCacheState state;
+    return state;
+}
+
 ThumbnailDecodeGate& thumbnail_decode_gate() {
     static ThumbnailDecodeGate gate;
     return gate;
@@ -279,21 +292,19 @@ bool serve_mapped_thumbnail(const WebContext& ctx,
     const std::int64_t mtime =
         ec ? 0 : static_cast<std::int64_t>(lwt.time_since_epoch().count());
 
-    static std::mutex cache_mutex;
-    static std::unordered_map<std::string, CachedThumbEntry> cache;
-    static std::list<std::string> cache_order;
-    static std::size_t cache_total_bytes = 0;
-    constexpr std::size_t kMaxCacheEntries = 192U;
-    constexpr std::size_t kMaxCacheBytes = 24ULL * 1024ULL * 1024ULL;
+    auto& tcache = local_thumbnail_cache_state();
+    constexpr std::size_t kMaxCacheEntries = 128U;
+    constexpr std::size_t kMaxCacheBytes = 12ULL * 1024ULL * 1024ULL;
 
     const std::string key = platform::path::to_utf8(full_path) + "|" +
                             std::to_string(target_size) + "|" +
                             std::string(expected_hash.value_or(""));
     {
-        std::lock_guard lock(cache_mutex);
-        if (const auto it = cache.find(key);
-            !ec && it != cache.end() && it->second.mtime == mtime &&
+        std::lock_guard lock(tcache.mutex);
+        if (const auto it = tcache.cache.find(key);
+            !ec && it != tcache.cache.end() && it->second.mtime == mtime &&
             it->second.file_size == file->size) {
+            tcache.last_used = std::chrono::steady_clock::now();
             write_thumbnail_response(
                 res, it->second.bytes, it->second.mime, "private, max-age=300");
             return true;
@@ -346,30 +357,31 @@ bool serve_mapped_thumbnail(const WebContext& ctx,
     }
 
     {
-        std::lock_guard lock(cache_mutex);
-        if (const auto old = cache.find(key); old != cache.end()) {
-            cache_total_bytes -= old->second.bytes.size();
-            cache_order.remove(key);
-            cache.erase(old);
+        std::lock_guard lock(tcache.mutex);
+        if (const auto old = tcache.cache.find(key); old != tcache.cache.end()) {
+            tcache.cache_total_bytes -= old->second.bytes.size();
+            tcache.cache_order.remove(key);
+            tcache.cache.erase(old);
         }
-        cache_total_bytes += body.size();
-        cache.insert_or_assign(key,
-                               CachedThumbEntry{
-                                   .mtime = mtime,
-                                   .file_size = file->size,
-                                   .mime = mime,
-                                   .bytes = body,
-                               });
-        cache_order.push_back(key);
-        while ((cache.size() > kMaxCacheEntries ||
-                cache_total_bytes > kMaxCacheBytes) &&
-               !cache_order.empty()) {
-            const auto oldest_key = std::move(cache_order.front());
-            cache_order.pop_front();
-            if (const auto doomed = cache.find(oldest_key);
-                doomed != cache.end()) {
-                cache_total_bytes -= doomed->second.bytes.size();
-                cache.erase(doomed);
+        tcache.cache_total_bytes += body.size();
+        tcache.last_used = std::chrono::steady_clock::now();
+        tcache.cache.insert_or_assign(key,
+                                      CachedThumbEntry{
+                                          .mtime = mtime,
+                                          .file_size = file->size,
+                                          .mime = mime,
+                                          .bytes = body,
+                                      });
+        tcache.cache_order.push_back(key);
+        while ((tcache.cache.size() > kMaxCacheEntries ||
+                tcache.cache_total_bytes > kMaxCacheBytes) &&
+               !tcache.cache_order.empty()) {
+            const auto oldest_key = std::move(tcache.cache_order.front());
+            tcache.cache_order.pop_front();
+            if (const auto doomed = tcache.cache.find(oldest_key);
+                doomed != tcache.cache.end()) {
+                tcache.cache_total_bytes -= doomed->second.bytes.size();
+                tcache.cache.erase(doomed);
             }
         }
     }
@@ -479,6 +491,25 @@ void serve_remote_thumbnail(const WebContext& ctx,
         res, std::move(body), std::move(mime), "private, max-age=3600");
 }
 } // namespace
+
+void evict_idle_local_thumbnail_cache(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds idle_ttl) noexcept {
+    auto& tcache = local_thumbnail_cache_state();
+    std::lock_guard lock(tcache.mutex);
+    if (tcache.cache.empty()) {
+        return;
+    }
+    if (tcache.last_used != std::chrono::steady_clock::time_point{} &&
+        now - tcache.last_used < idle_ttl) {
+        return;
+    }
+    tcache.cache.clear();
+    tcache.cache_order.clear();
+    tcache.cache_total_bytes = 0;
+    tcache.cache.rehash(0);
+    tcache.last_used = {};
+}
 
 void register_local_routes(httplib::Server& server, const WebContext& ctx) {
     server.Get("/v1/local/([^/]+)/tree", json_route([ctx](const auto& req) {

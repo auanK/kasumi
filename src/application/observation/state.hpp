@@ -73,6 +73,11 @@ void refresh_warm_session_db_stamp(
     LocalObservationSession& session,
     const std::filesystem::path& database_path) noexcept;
 
+// Releases heavy observation buffers (file hash cache, history reads, verified
+// heads/retention) while preserving database stamps and accepted_frontier so
+// idle fast no-op polls continue without extra SQLite reads.
+void release_idle_buffers(LocalObservationSession& session) noexcept;
+
 // Managed snapshot and transient physical facts from the same local scan.
 struct LocalTreeObservation {
     Snapshot snapshot;

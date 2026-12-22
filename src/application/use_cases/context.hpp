@@ -95,6 +95,7 @@ make_transport_binding(const runtime::ProfileData& profile) {
 struct WarmExecutionContext {
     transport::Transport* borrowed_transport = nullptr;
     std::optional<TransportBinding> borrowed_transport_binding = std::nullopt;
+    transport::SharedRclonePool* shared_rclone_pool = nullptr;
     observation::LocalObservationSession* warm_observation = nullptr;
     history_storage::CommitCache* commit_cache = nullptr;
     std::function<void()> on_lock_acquired{};

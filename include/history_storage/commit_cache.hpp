@@ -5,6 +5,7 @@
 #include "history_storage/retention.hpp"
 #include "core/history.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <list>
@@ -65,6 +66,7 @@ struct CommitCache {
     std::size_t max_disk_bytes = 256U * 1024U * 1024U;
     std::size_t max_head_entries = 512U;
     std::size_t current_memory_bytes = 0;
+    std::chrono::steady_clock::time_point last_accessed{};
     std::list<CommitCacheKey> lru_order;
     std::unordered_map<CommitCacheKey, CommitCacheEntry, CommitCacheKeyHash>
         memory_entries;
@@ -156,6 +158,12 @@ void prune_unlisted_memory_commits(
 // Clears all in-memory cached commits and HEADs (e.g. on profile lock or key
 // change).
 void clear_memory_cache(CommitCache& cache) noexcept;
+
+// Clears in-memory cached commits and HEADs if untouched for idle_ttl, keeping
+// the encrypted disk cache intact.
+void evict_idle_memory_cache(CommitCache& cache,
+                             std::chrono::steady_clock::time_point now,
+                             std::chrono::milliseconds idle_ttl) noexcept;
 
 } // namespace kasumi::application::history_storage
 

@@ -5,12 +5,17 @@
 #include "application/inspection/inspect.hpp"
 #include "application/integrity/maintenance/unknown_objects.hpp"
 
+#include <chrono>
 #include <functional>
 #include <httplib.h>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
+
+namespace kasumi::transport {
+struct SharedRclonePool;
+}
 
 namespace kasumi::application::history_storage {
 struct CommitCache;
@@ -28,6 +33,7 @@ struct WebContext {
     std::function<std::shared_ptr<history_storage::CommitCache>(
         std::string_view)>
         commit_cache;
+    transport::SharedRclonePool* shared_rclone_pool = nullptr;
     std::function<std::expected<InspectionResponse, InspectionError>(
         InspectionRequest)>
         inspect;
@@ -57,5 +63,9 @@ void register_profile_routes(httplib::Server& server,
                              const WebContext& context);
 void register_remote_routes(httplib::Server& server, const WebContext& context);
 void register_local_routes(httplib::Server& server, const WebContext& context);
+
+void evict_idle_local_thumbnail_cache(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds idle_ttl) noexcept;
 
 } // namespace kasumi::application::daemon_detail

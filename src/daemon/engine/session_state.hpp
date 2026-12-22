@@ -46,6 +46,9 @@ inline constexpr std::size_t kMaxTrackedDirtyPaths = 4096U;
 struct WebInspectionCache;
 void clear_web_inspection_cache(
     const std::shared_ptr<WebInspectionCache>& cache) noexcept;
+void prune_expired_web_inspection_cache(
+    const std::shared_ptr<WebInspectionCache>& cache,
+    std::chrono::steady_clock::time_point now) noexcept;
 
 struct WatcherContext {
     std::mutex mutex;
@@ -145,8 +148,7 @@ struct ProfileWarmSlot {
     platform::DirectoryWatcher watcher;
     std::optional<CachedProfileTransport> warm_transport;
     observation::LocalObservationSession warm_observation;
-    std::shared_ptr<history_storage::CommitCache> commit_cache;
-    std::shared_ptr<daemon_detail::RemoteThumbnailCache> thumbnail_cache;
+    std::chrono::steady_clock::time_point last_full_observation_at{};
     std::shared_ptr<daemon_detail::WebInspectionCache> inspection_cache;
     std::unique_ptr<std::stop_source> task_stop_source;
 };
@@ -160,9 +162,18 @@ struct ProfileTable {
     std::vector<ProfileWarmSlot> warm;
 };
 
-struct WorkerSlot {
-    std::thread thread;
-    std::shared_ptr<std::atomic_bool> finished;
+struct ScheduledWork {
+    std::string name;
+    bool from_timer = false;
+    bool manual = false;
+};
+
+struct DaemonWorkerPool {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<ScheduledWork> queue;
+    std::vector<std::thread> threads;
+    bool stop = false;
 };
 
 } // namespace daemon_detail
@@ -197,6 +208,9 @@ struct DaemonSessionState {
     std::stop_source master_stop;
 
     platform::SecureKeyArena key_arena;
+    transport::SharedRclonePool rclone_pool;
+    std::shared_ptr<history_storage::CommitCache> shared_commit_cache;
+    std::shared_ptr<daemon_detail::RemoteThumbnailCache> shared_thumbnail_cache;
     daemon_detail::ProfileTable profiles;
     std::uint64_t next_profile_config_generation = 1;
     observation::DatabaseMetadataStamp config_stamp{};
@@ -223,7 +237,8 @@ struct DaemonSessionState {
     std::unique_ptr<httplib::Server> web_server;
     std::thread web_thread;
     std::thread scheduler_thread;
-    std::vector<daemon_detail::WorkerSlot> workers;
+    daemon_detail::DaemonWorkerPool worker_pool;
+    std::atomic_bool trim_pending{false};
     std::size_t active_workers = 0;
     std::size_t pending_sync_admit_hooks = 0;
 };

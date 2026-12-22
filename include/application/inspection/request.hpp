@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace kasumi::transport {
+struct SharedRclonePool;
 struct Transport;
 }
 
@@ -75,6 +76,8 @@ struct InspectionInput {
     std::stop_token stop_token{};
     // Optional transport owned exclusively by the caller for this profile.
     transport::Transport* transport_cache = nullptr;
+    // Optional shared rclone rcd pool for opening new transports.
+    transport::SharedRclonePool* shared_rclone_pool = nullptr;
     // Optional thread-safe commit cache shared across inspections.
     history_storage::CommitCache* commit_cache = nullptr;
     // When true, historical tree/pair inspections may be served directly from

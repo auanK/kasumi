@@ -93,11 +93,12 @@ std::expected<void, InspectionError>
 prepare_inspection_storage(InspectionContext& context,
                            transport::Transport* cache,
                            const std::optional<std::string>& bandwidth_limit,
-                           InspectionOperation operation) {
+                           InspectionOperation operation,
+                           transport::SharedRclonePool* shared_rclone_pool) {
     context.hints =
         make_observation_hints(context.runtime, operation, context.layout);
     auto storage = remote_access::borrow_or_open_transport(
-        cache, context.runtime, bandwidth_limit);
+        cache, context.runtime, bandwidth_limit, shared_rclone_pool);
     if (!storage) {
         return std::unexpected(
             inspection_access_error(operation, std::move(storage.error())));

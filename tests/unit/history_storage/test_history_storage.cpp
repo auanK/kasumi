@@ -2717,6 +2717,53 @@ TEST(HistoryStorageTest, CommitCacheRespectsMemoryEvictionAndClear) {
     EXPECT_EQ(cache.current_memory_bytes, 0U);
 }
 
+TEST(HistoryStorageTest, CommitCacheEvictsIdleMemoryEntriesWhileKeepingDisk) {
+    auto workspace = kasumi::test::make_temp_workspace("commit-cache-idle");
+    FakeState* state = nullptr;
+    auto storage = make_fake_transport(state);
+    storage.storage.get_batch = safe_fake_get_batch;
+    storage.storage.get = safe_fake_get;
+    storage.storage.list_prefix = reobservation_locked_list;
+
+    const auto root = kasumi::test::workspace_root(workspace);
+    const auto disk_root = root / "disk-cache";
+    std::filesystem::create_directories(disk_root);
+    auto c0 = make_commit(0, {}, "a.txt", "alpha").value();
+    const auto r0_state = make_test_retention_state(
+        c0.history_root, commit_id(c0), c0.height);
+    const auto r0 = kasumi::application::history_storage::publish_commit(
+                        storage, test_key(), c0, r0_state, root)
+                        .value()
+                        .head;
+
+    kasumi::application::history_storage::CommitCache cache;
+    cache.disk_cache_root = disk_root;
+
+    auto first = kasumi::application::history_storage::load_history(
+        storage, test_key(), root, &cache);
+    ASSERT_TRUE(first) << first.error().detail;
+    ASSERT_FALSE(cache.memory_entries.empty());
+    ASSERT_FALSE(cache.head_entries.empty());
+
+    const auto now = std::chrono::steady_clock::now();
+    // Not yet expired: entries stay in RAM.
+    kasumi::application::history_storage::evict_idle_memory_cache(
+        cache, now, std::chrono::minutes{5});
+    EXPECT_FALSE(cache.memory_entries.empty());
+
+    // Past idle TTL: RAM cleared, disk cache preserved.
+    kasumi::application::history_storage::evict_idle_memory_cache(
+        cache, now + std::chrono::minutes{6}, std::chrono::minutes{5});
+    EXPECT_TRUE(cache.memory_entries.empty());
+    EXPECT_TRUE(cache.head_entries.empty());
+    EXPECT_EQ(cache.current_memory_bytes, 0U);
+    const auto layout =
+        kasumi::application::history_storage::derive_remote_layout(test_key());
+    EXPECT_TRUE(
+        kasumi::application::history_storage::has_cached_commit_or_ciphertext(
+            cache, layout.commit_cache_prefix, r0));
+}
+
 TEST(HistoryStorageTest,
      CommitCacheLookupByIdFindsCachedCommitAcrossNamespaces) {
     auto workspace = kasumi::test::make_temp_workspace("commit-cache-by-id");
