@@ -5,6 +5,7 @@
 #include "transport/types.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -251,11 +252,35 @@ Result validate_transport_location(std::string_view location);
 // Validates a bandwidth limit specification passed to RCLONE_BWLIMIT.
 Result validate_bandwidth_limit(std::string_view spec);
 
+// Opaque handle managing a shared pool of rclone rcd child processes keyed by
+// compatible process configuration (executable, config, bandwidth, working dir).
+struct SharedRclonePoolState;
+void destroy_shared_rclone_pool(SharedRclonePoolState* state) noexcept;
+
+struct SharedRclonePool {
+    std::unique_ptr<SharedRclonePoolState,
+                    void (*)(SharedRclonePoolState*) noexcept>
+        state{nullptr, &destroy_shared_rclone_pool};
+};
+
+SharedRclonePool create_shared_rclone_pool(
+    std::chrono::milliseconds idle_ttl = std::chrono::seconds{60});
+
+void evict_idle_rclone_processes(
+    SharedRclonePool& pool,
+    std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now()) noexcept;
+
+std::size_t active_rclone_process_count(const SharedRclonePool& pool) noexcept;
+
+void shutdown_shared_rclone_pool(SharedRclonePool& pool) noexcept;
+
 struct TransportOptions {
     std::filesystem::path forbidden_executable_root;
     std::optional<std::filesystem::path> rclone_config = std::nullopt;
     std::optional<std::string> bandwidth_limit = std::nullopt;
     std::optional<std::filesystem::path> rclone_working_dir = std::nullopt;
+    SharedRclonePool* shared_rclone_pool = nullptr;
 };
 
 inline constexpr char rclone_start_directory_env[] = "KASUMI_RCLONE_START_DIR";

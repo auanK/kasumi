@@ -95,6 +95,7 @@ Error with_request_context(const State& state,
                            std::chrono::steady_clock::time_point started,
                            int attempt,
                            int attempts) {
+    const auto& proc = rc_process_state(state);
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     error.message = std::format(
@@ -103,7 +104,7 @@ Error with_request_context(const State& state,
         elapsed.count(),
         attempt,
         attempts,
-        platform::path::to_utf8(state.configuration.executable),
+        platform::path::to_utf8(proc.configuration.executable),
         error.message);
     return error;
 }
@@ -132,11 +133,12 @@ struct InFlightRequest {
 std::string rc_error_detail(const State& state,
                             std::string_view message,
                             std::string_view fallback) {
+    const auto& proc = rc_process_state(state);
     const auto contains = [&](std::string_view secret) {
         return !secret.empty() && message.contains(secret);
     };
-    if (message.empty() || message.size() > 2048 || contains(state.username) ||
-        contains(state.password) || contains(state.base_url) ||
+    if (message.empty() || message.size() > 2048 || contains(proc.username) ||
+        contains(proc.password) || contains(proc.base_url) ||
         contains("KASUMI_") || contains("access_token") ||
         contains("refresh_token") || contains("Authorization:")) {
         return std::string{fallback};
@@ -317,9 +319,17 @@ post_rc_impl(State& state,
         return std::unexpected(
             make_error(ErrorCode::ProtocolFailure, "invalid RC endpoint"));
     }
-    const std::string path = state.base_url + "/" + std::string{path_suffix};
-    auto& runtime = ensure_rc_runtime(state);
-    auto client = acquire_client(state, runtime);
+    auto& proc = rc_process_state(state);
+    touch_rc_activity(proc);
+    struct ActivityGuard {
+        State& process;
+        ~ActivityGuard() noexcept {
+            touch_rc_activity(process);
+        }
+    } activity_guard{proc};
+    const std::string path = proc.base_url + "/" + std::string{path_suffix};
+    auto& runtime = ensure_rc_runtime(proc);
+    auto client = acquire_client(proc, runtime);
     client->set_connection_timeout(connection_timeout);
     client->set_read_timeout(read_timeout);
     std::this_thread::sleep_for(artificial_latency());
@@ -724,30 +734,34 @@ std::expected<void, Error> establish_rc_connection(State& state,
     if (!version) {
         return std::unexpected(version.error());
     }
-    state.ready = true;
+    state.ready.store(true, std::memory_order_release);
+    touch_rc_activity(state);
     return {};
 }
 
 Result check_rc_health(State& state) {
-    if (!state.ready || !state.process_started || state.child_pid <= 0) {
+    auto& proc = rc_process_state(state);
+    if (!proc.ready.load(std::memory_order_acquire) || !proc.process_started ||
+        proc.child_pid <= 0) {
         return std::unexpected(
             make_error(ErrorCode::InvalidContext, "RC session is not ready"));
     }
-    if (child_process_exited(state)) {
-        state.ready = false;
+    if (child_process_exited(proc)) {
+        proc.ready.store(false, std::memory_order_release);
         return std::unexpected(make_error(ErrorCode::BackendUnavailable,
                                           "rclone RC process has exited"));
     }
-    return validate_rc_handshake(state, state.child_pid, true);
+    return validate_rc_handshake(proc, proc.child_pid, true);
 }
 
 bool request_core_quit_best_effort(State& state) noexcept {
-    if (!state.ready) {
+    auto& proc = rc_process_state(state);
+    if (!proc.ready.load(std::memory_order_acquire)) {
         return false;
     }
     bool acknowledged = false;
     try {
-        acknowledged = post_rc(state,
+        acknowledged = post_rc(proc,
                                "core/quit",
                                "{}",
                                maximum_response_size,
@@ -756,7 +770,7 @@ bool request_core_quit_best_effort(State& state) noexcept {
                            .has_value();
     } catch (...) {
     }
-    state.ready = false;
+    proc.ready.store(false, std::memory_order_release);
     return acknowledged;
 }
 
